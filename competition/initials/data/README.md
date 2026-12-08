@@ -21,3 +21,21 @@ VLLM_SERVER_URL=http://localhost:8000 python -m competition.initials.data.fill_g
   --input competition/initials/data/general_prompts.jsonl \
   --output /path/to/general_answers.jsonl --model MODEL
 ```
+
+Build the replay prompt pool used for self-distilled general rows:
+
+```bash
+python -m competition.initials.data.distill_prompts --cache /path/to/cache --output-dir /path/to/distill
+```
+
+This writes `distill-prompts.jsonl` and its manifest. With a pinned base model served on an OpenAI-compatible endpoint, write the replay rows and deterministic pilot splits:
+
+```bash
+python -m competition.initials.scripts.self_distill \
+  --input /path/to/distill/distill-prompts.jsonl \
+  --output-dir /path/to/distill \
+  --endpoint http://localhost:8000 \
+  --tokenizer-dir /path/to/cache/raw/nemotron-tokenizer
+```
+
+After the generated `general-sd.jsonl` is published, the main build can fetch that exact file instead of regenerating it by passing `--generated-url <url> --generated-sha256 <sha256>` to `competition.initials.data.build`. Both values must be given together; the build verifies the hash, copies the rows byte-for-byte, and writes the deterministic `general-sd-pilot5.jsonl` and `general-sd-pilot20.jsonl` splits into the processed output.

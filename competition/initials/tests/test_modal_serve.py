@@ -70,6 +70,19 @@ class ModalServeTest(unittest.TestCase):
         self.assertEqual("adapter", command[command.index("--tuned-model") + 1])
         self.assertEqual("2.0", command[command.index("--fail-drop") + 1])
 
+    def test_distill_commands_write_pool_and_call_pinned_base(self):
+        output = Path("/mnt/halo/distill/sd-v1")
+        prompt_command = modal_serve.distill_prompts_command(output)
+        self.assertEqual(["python", "-m", "competition.initials.data.distill_prompts"], prompt_command[:3])
+        self.assertEqual(str(output), prompt_command[prompt_command.index("--output-dir") + 1])
+        command = modal_serve.self_distill_command(output / "distill-prompts.jsonl", output, "http://127.0.0.1:8123")
+        self.assertEqual(["python", "-m", "competition.initials.scripts.self_distill"], command[:3])
+        self.assertEqual(modal_serve.BASE_MODEL, command[command.index("--model") + 1])
+        self.assertEqual(modal_serve.BASE_REVISION, command[command.index("--revision") + 1])
+        self.assertEqual("64", command[command.index("--workers") + 1])
+        self.assertEqual("256", command[command.index("--batch-size") + 1])
+        self.assertIn("nemotron-tokenizer", command[command.index("--tokenizer-dir") + 1])
+
     def test_data_python_install_command_is_pinned_and_binary_only(self):
         target = Path("/mnt/halo/data-cache/python-deps-install-1")
         command = modal_serve.data_python_install_command(target)

@@ -11,6 +11,13 @@ This directory builds training and evaluation rows from public dialogue and mess
 - **SODA**, AllenAI, CC BY 4.0. A deterministic subset of the train split is used and capped at one quarter of the final training rows. Speaker names are reduced to writer and partner roles. Rows with targets over 35 scorer-normalized words are excluded.
 - **OpenAssistant oasst2**, Apache 2.0. English, non-deleted, human-written, review-passed messages are written to `general.jsonl` for general-skills training. Rank-0 first replies are selected first, then rank-0 second-turn replies with their earlier turns as context, then rank-1 first replies. Replies are limited to 300 whitespace-delimited words. Rows are dropped when any message in the chain has a detoxify score of at least 0.5 or the rendered conversation exceeds the recipe length of 1024 tokens. Rows are checked against the held-out general prompts and the Spanish evaluation trees. The pinned oasst1 files are read only to reproduce that Spanish tree exclusion; oasst1 is not a training source.
 
+## Replay prompts and generated rows
+
+- **OpenAssistant oasst2**, Apache 2.0. `distill_prompts.py` reuses the same selected conversations as `general.jsonl` but writes only the turns before the selected reply. Those prompts carry no human-written answer.
+- **GSM8K train**, MIT. Two thousand train questions carry the same numeric-only instruction as the arithmetic evaluation prompts, and two thousand disjoint train questions carry no format instruction. GSM8K test rows remain evaluation-only.
+
+`self_distill.py` answers this prompt pool with the pinned base model at temperature zero and thinking disabled. It drops truncated, empty, thinking-tagged and over-length answers. The resulting `general-sd.jsonl` rows are generated model text, not human-written source text; their metadata keeps the prompt source licences: oasst2 Apache 2.0 and GSM8K MIT. When a generated file is supplied to the main build by pinned URL and SHA-256, the build copies it byte-for-byte as `general-sd.jsonl`, derives the deterministic pilot5 and pilot20 splits, and records the URL in the manifest.
+
 ## Evaluation-only text
 
 - **Taskmaster-1 self-dialogues**, Google, CC BY 4.0. Only dialogue identifiers in the upstream test file are used.

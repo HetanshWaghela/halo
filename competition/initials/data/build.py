@@ -24,8 +24,10 @@ from competition.initials.data.dialogues import (
     iter_soda,
     iter_taskmaster_file,
 )
+from competition.initials.data.distill_split import SPLIT_SEED, SPLIT_SIZES, stratified_split
 from competition.initials.data.general import general_rows_for_cache
 from competition.initials.data.noise import apply_error_rate, apply_noise, stable_int, stable_rng, stable_shuffle
+from competition.initials.evaluation.jsonl import write_jsonl
 
 SEED = 42
 MAX_TRAIN_ROWS = 200_000
@@ -126,6 +128,67 @@ def normalize_words(text: str) -> str:
 
 def source_license(lock: dict, name: str) -> str:
     return str(lock["sources"][name]["license"])
+
+
+def validate_generated_rows(payload: bytes) -> Counter:
+    counts: Counter = Counter()
+    rows = 0
+    for line_number, line in enumerate(payload.decode("utf-8").splitlines(), 1):
+        if not line.strip():
+            continue
+        rows += 1
+        row = json.loads(line)
+        messages = row.get("messages")
+        meta = row.get("meta") or {}
+        if not row.get("id") or not isinstance(messages, list) or not messages:
+            raise ValueError(f"generated row {line_number} needs id and messages")
+        if messages[-1].get("role") != "assistant" or not str(messages[-1].get("content", "")).strip():
+            raise ValueError(f"generated row {line_number} does not end in an answer")
+        if meta.get("split") != "train" or not meta.get("source"):
+            raise ValueError(f"generated row {line_number} needs meta.source and split=train")
+        counts[str(meta["source"])] += 1
+    if not rows:
+        raise ValueError("generated data file is empty")
+    return counts
+
+
+def copied_file_info(path: Path, rows: int) -> dict:
+    return {"path": path.name, "rows": rows, "bytes": path.stat().st_size, "sha256": sha256_file(path)}
+
+
+def generated_split_files(
+    payload: bytes, processed: Path, split_sizes: dict[str, int] | None = None
+) -> dict[str, dict]:
+    rows = [json.loads(line) for line in payload.decode("utf-8").splitlines() if line.strip()]
+    infos = {}
+    for name, target in sorted((split_sizes or SPLIT_SIZES).items()):
+        split_rows = stratified_split(rows, SPLIT_SEED, target)
+        path = processed / f"general-sd-{name}.jsonl"
+        write_jsonl(path, split_rows)
+        infos[f"general-sd-{name}"] = copied_file_info(path, len(split_rows))
+    return infos
+
+
+def fetch_generated_rows(
+    url: str, sha256: str, raw_dir: Path, processed: Path, split_sizes: dict[str, int] | None = None
+) -> tuple[dict, Counter, dict[str, dict]]:
+    source_path = raw_dir / "generated" / "general-sd.jsonl"
+    if not source_path.is_file():
+        download(url, source_path)
+    actual = sha256_file(source_path)
+    if actual != sha256:
+        raise ValueError(f"generated data hash mismatch for {source_path}: expected {sha256}, got {actual}")
+    payload = source_path.read_bytes()
+    counts = validate_generated_rows(payload)
+    output_path = processed / source_path.name
+    temporary = output_path.with_name(output_path.name + ".part")
+    temporary.write_bytes(payload)
+    temporary.replace(output_path)
+    return (
+        copied_file_info(output_path, sum(counts.values())),
+        counts,
+        generated_split_files(payload, processed, split_sizes),
+    )
 
 
 def count_tm2_scenarios(raw_dir: Path, license_name: str) -> tuple[Counter, int]:
@@ -565,6 +628,8 @@ def build(
     seed: int = SEED,
     general_fraction: float = 0.05,
     output_dir: Path | None = None,
+    generated_url: str | None = None,
+    generated_sha256: str | None = None,
 ) -> dict:
     lock_path = Path(__file__).with_name("sources.lock")
     lock = json.loads(lock_path.read_text(encoding="utf-8"))
@@ -795,6 +860,16 @@ def build(
         **panel_infos,
         **noisy_infos,
     }
+    generated_counts: Counter = Counter()
+    if generated_url or generated_sha256:
+        if not generated_url or not generated_sha256:
+            raise ValueError("--generated-url and --generated-sha256 must be given together")
+        generated_info, generated_counts, generated_split_infos = fetch_generated_rows(
+            generated_url, generated_sha256, raw_dir, processed
+        )
+        outputs["general-sd"] = generated_info
+        outputs.update(generated_split_infos)
+
     counts: dict[str, dict[str, int]] = defaultdict(lambda: defaultdict(int))
     noise_counts: Counter = Counter()
     wording_counts: Counter = Counter()
@@ -804,6 +879,8 @@ def build(
         noise_counts[row["meta"]["noise"]] += 1
     for row in general_rows:
         counts[row["meta"]["source"]]["train"] += 1
+    for source, count in sorted(generated_counts.items()):
+        counts[source]["train"] += count
     for row in dev_rows:
         counts[row["meta"]["source"]]["dev"] += 1
     for row, wording, near, _ in base_test_rows:
@@ -825,7 +902,7 @@ def build(
     }
     for name, info in sorted(outputs.items()):
         licence = licences.get(name, "mixed")
-        split_entries[name] = manifest_entry(info, licence, "local build")
+        split_entries[name] = manifest_entry(info, licence, generated_url if name == "general-sd" else "local build")
 
     manifest = {
         "schema": 1,
@@ -883,6 +960,8 @@ def build(
         "artifacts": {"dropped_examples": drop_examples_info},
         "splits": split_entries,
     }
+    if generated_url:
+        manifest["generated"] = {"url": generated_url, "sha256": generated_sha256}
     if audit_info is not None:
         manifest["counts"]["audit_rows"] = audit_info["rows"]
     manifest_path = processed / "manifest.json"
@@ -901,8 +980,18 @@ def main() -> None:
     parser.add_argument(
         "--output", type=Path, default=None, help="processed output directory; defaults to CACHE/processed"
     )
+    parser.add_argument("--generated-url", help="optional pinned URL of generated replay rows")
+    parser.add_argument("--generated-sha256", help="SHA-256 of the file at --generated-url")
     args = parser.parse_args()
-    manifest = build(args.cache, args.audit_copy, args.seed, args.general_fraction, args.output)
+    manifest = build(
+        args.cache,
+        args.audit_copy,
+        args.seed,
+        args.general_fraction,
+        args.output,
+        args.generated_url,
+        args.generated_sha256,
+    )
     counts = manifest["counts"]["rows_by_source_split"]
     for source in sorted(counts):
         for split in sorted(counts[source]):

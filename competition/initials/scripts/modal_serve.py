@@ -401,6 +401,42 @@ def general_command(endpoint: str, tuned_model: str, output_dir: Path) -> list[s
     ]
 
 
+def distill_prompts_command(output_dir: Path) -> list[str]:
+    return [
+        "python",
+        "-m",
+        "competition.initials.data.distill_prompts",
+        "--cache",
+        str(DATA_CACHE),
+        "--output-dir",
+        str(output_dir),
+    ]
+
+
+def self_distill_command(input_path: Path, output_dir: Path, endpoint: str) -> list[str]:
+    return [
+        "python",
+        "-m",
+        "competition.initials.scripts.self_distill",
+        "--input",
+        str(input_path),
+        "--output-dir",
+        str(output_dir),
+        "--endpoint",
+        endpoint,
+        "--model",
+        BASE_MODEL,
+        "--revision",
+        BASE_REVISION,
+        "--tokenizer-dir",
+        str(DATA_CACHE / "raw" / "nemotron-tokenizer"),
+        "--workers",
+        "64",
+        "--batch-size",
+        "256",
+    ]
+
+
 def run_general(endpoint: str, tuned_model: str, output_dir: Path) -> dict[str, Any]:
     if output_dir.exists():
         shutil.rmtree(output_dir)
@@ -578,6 +614,60 @@ def evaluate(model: str, panels: list[str], run_name: str, commit: str, digest: 
 
 
 @app.function(image=image, gpu="H100", volumes={"/mnt/halo": volume}, timeout=2 * 60 * 60)
+def distill(run_name: str, commit: str, digest: str) -> dict[str, Any]:
+    start = time.time()
+    for subdir in ("hf", "tmp", "billing"):
+        (VOLUME_ROOT / subdir).mkdir(parents=True, exist_ok=True)
+    os.chdir("/workspace")
+    run_name = clean_name(run_name, "run name")
+    output_dir = VOLUME_ROOT / "distill" / run_name
+    output_dir.mkdir(parents=True, exist_ok=True)
+    print(f"commit={commit}", flush=True)
+    print(f"serve_image_digest={digest}", flush=True)
+    print(f"results={output_dir}", flush=True)
+    try:
+        rebuild_data(output_dir / "setup")
+        require_success(
+            run_logged(distill_prompts_command(output_dir), output_dir / "distill-prompts"), "distill prompts"
+        )
+        input_path = output_dir / "distill-prompts.jsonl"
+        with vllm_server([], output_dir / "vllm.server.log") as endpoint:
+            require_success(
+                run_logged(self_distill_command(input_path, output_dir, endpoint), output_dir / "self-distill"),
+                "self distill",
+            )
+        manifest = json.loads((output_dir / "general-sd.manifest.json").read_text(encoding="utf-8"))
+        billed = math.ceil(time.time() - start)
+        document: dict[str, Any] = {
+            "schema": 1,
+            "kind": "self-distill",
+            "run_name": run_name,
+            "commit": commit,
+            "image_digest": digest,
+            "seed": SEED,
+            "output_dir": str(output_dir),
+            "manifest": manifest,
+            "billed_seconds": billed,
+        }
+        write_json(output_dir / "distill-summary.json", document)
+        billing_record(
+            "distill",
+            run_name,
+            {
+                "run_name": run_name,
+                "commit": commit,
+                "image_digest": digest,
+                "billed_seconds": billed,
+                "returncode": 0,
+            },
+        )
+        print(f"modal_billed_seconds={billed}", flush=True)
+        return document
+    finally:
+        volume.commit()
+
+
+@app.function(image=image, gpu="H100", volumes={"/mnt/halo": volume}, timeout=2 * 60 * 60)
 def pick(checkpoints: str, run_name: str, commit: str, digest: str) -> dict[str, Any]:
     start = time.time()
     for subdir in ("hf", "tmp", "billing"):
@@ -662,6 +752,20 @@ def print_evaluation_summary(document: dict[str, Any]) -> None:
     print(summary_text(document), end="")
 
 
+def print_distill_summary(document: dict[str, Any]) -> None:
+    manifest = document["manifest"]
+    print(f"output_dir={document['output_dir']}")
+    for source, count in sorted(manifest["counts"]["written_by_source"].items()):
+        print(f"rows {source} {count}")
+    for source, reasons in sorted(manifest["counts"]["dropped_by_source_reason"].items()):
+        for reason, count in sorted(reasons.items()):
+            print(f"dropped {source} {reason} {count}")
+    output = manifest["outputs"]["general-sd"]
+    print(f"file general-sd rows={output['rows']} sha256={output['sha256']}")
+    for name, info in sorted(manifest["outputs"]["splits"].items()):
+        print(f"file general-sd-{name} rows={info['rows']} sha256={info['sha256']}")
+
+
 def print_pick_summary(document: dict[str, Any]) -> None:
     best = document["best"]
     metric = document["metric"]
@@ -699,4 +803,8 @@ def main(
         document = pick.remote(checkpoints, run_name, commit, digest)
         print_pick_summary(document)
         return
-    raise ValueError("mode must be preflight, eval or pick")
+    if mode == "distill":
+        document = distill.remote(run_name, commit, digest)
+        print_distill_summary(document)
+        return
+    raise ValueError("mode must be preflight, eval, pick or distill")

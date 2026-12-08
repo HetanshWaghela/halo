@@ -1,13 +1,19 @@
+import json
+import tempfile
 import unittest
+from pathlib import Path
 
 from competition.initials.data.build import (
     MAX_TARGET_COPIES,
     RowSeed,
     abusive_or_threatening,
     dedupe_and_cap_rows,
+    fetch_generated_rows,
     filter_first_letter_rows,
     first_letter_drop_reason,
     length_percentiles,
+    sha256_file,
+    validate_generated_rows,
     word_count,
 )
 from competition.initials.data.dialogues import clean_personachat_text
@@ -77,6 +83,51 @@ class DataBuildTest(unittest.TestCase):
         self.assertEqual(stats["bracketed_text_dropped"], 1)
         self.assertEqual(stats["empty_or_punctuation_dropped"], 1)
         self.assertEqual(len(examples["bracketed_text"]), 1)
+
+    def test_generated_rows_validate_copy_and_hash(self):
+        rows = [
+            {
+                "id": "g1",
+                "messages": [{"role": "user", "content": "q"}, {"role": "assistant", "content": "a"}],
+                "meta": {"source": "oasst2", "split": "train"},
+            },
+            {
+                "id": "g2",
+                "messages": [{"role": "user", "content": "math"}, {"role": "assistant", "content": "4"}],
+                "meta": {"source": "gsm8k-numeric", "split": "train"},
+            },
+        ]
+        payload = "".join(json.dumps(row, separators=(",", ":")) + "\n" for row in rows).encode()
+        counts = validate_generated_rows(payload)
+        self.assertEqual({"oasst2": 1, "gsm8k-numeric": 1}, dict(counts))
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            source = root / "raw" / "generated" / "general-sd.jsonl"
+            source.parent.mkdir(parents=True)
+            source.write_bytes(payload)
+            processed = root / "processed"
+            processed.mkdir()
+            info, copied_counts, split_infos = fetch_generated_rows(
+                "https://example.invalid/general-sd.jsonl",
+                sha256_file(source),
+                root / "raw",
+                processed,
+                {"pilot5": 1, "pilot20": 2},
+            )
+            self.assertEqual(counts, copied_counts)
+            self.assertEqual(2, info["rows"])
+            self.assertEqual(payload, (processed / "general-sd.jsonl").read_bytes())
+            self.assertEqual({"general-sd-pilot5", "general-sd-pilot20"}, set(split_infos))
+            self.assertEqual(1, split_infos["general-sd-pilot5"]["rows"])
+            self.assertEqual(2, split_infos["general-sd-pilot20"]["rows"])
+            with self.assertRaises(ValueError):
+                fetch_generated_rows("https://example.invalid/general-sd.jsonl", "0" * 64, root / "raw", processed)
+        with self.assertRaises(ValueError):
+            validate_generated_rows(b"")
+        bad = dict(rows[0])
+        bad["meta"] = {"source": "oasst2", "split": "test"}
+        with self.assertRaises(ValueError):
+            validate_generated_rows((json.dumps(bad) + "\n").encode())
 
 
 if __name__ == "__main__":
