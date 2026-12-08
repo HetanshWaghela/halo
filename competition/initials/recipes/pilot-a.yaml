@@ -31,7 +31,6 @@ lr_scheduler_type: cosine
 warmup_steps: 13
 seed: 42
 data_seed: 42
-train_sampling_strategy: group_by_length
 
 save_strategy: steps
 save_steps: 75

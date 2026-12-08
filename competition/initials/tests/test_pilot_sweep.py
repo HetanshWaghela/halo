@@ -22,7 +22,8 @@ class PilotSweepTest(unittest.TestCase):
                 self.assertEqual(output_dir, recipe["output_dir"])
                 self.assertEqual(0.01, recipe["weight_decay"])
                 self.assertEqual(0.95, recipe["adam_beta2"])
-                self.assertEqual("group_by_length", recipe["train_sampling_strategy"])
+                # Transformers' length-grouped sampler needs pre-tokenized rows; Halo tokenizes in the collator.
+                self.assertNotIn("train_sampling_strategy", recipe)
                 self.assertEqual(
                     [
                         "competition/initials/data/processed/pilot-5k.jsonl",
