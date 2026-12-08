@@ -24,7 +24,7 @@ class RecipesTest(unittest.TestCase):
         self.assertEqual(
             [
                 "competition/initials/data/processed/train.jsonl",
-                "competition/initials/data/processed/general.jsonl",
+                "/mnt/halo/distill/sd-v1/general-sd.jsonl",
             ],
             main["dataset"],
         )
@@ -32,6 +32,10 @@ class RecipesTest(unittest.TestCase):
             self.assertTrue(recipe["output_dir"].startswith("/tmp/initials-checkpoints/"))
             self.assertEqual(42, recipe["seed"])
             self.assertFalse(recipe["packing"])
+        self.assertEqual(2e-4, main["learning_rate"])
+        self.assertEqual(0.01, main["weight_decay"])
+        self.assertEqual(0.95, main["adam_beta2"])
+        self.assertNotIn("train_sampling_strategy", main)
 
 
 if __name__ == "__main__":
