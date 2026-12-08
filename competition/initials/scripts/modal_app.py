@@ -68,8 +68,8 @@ def halo_image(tag: str) -> modal.Image:
     return (
         modal.Image.from_registry(tag)
         .entrypoint([])
-        .add_local_dir(str(REPO_ROOT), "/workspace", ignore=IGNORE)
         .env(ENV)
+        .add_local_dir(str(REPO_ROOT), "/workspace", ignore=IGNORE)
     )
 
 
