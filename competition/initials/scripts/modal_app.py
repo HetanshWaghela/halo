@@ -13,7 +13,6 @@ import modal
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 IMAGE_TAG = "public.ecr.aws/whitecircle/halo:hopper-1.3.0"
-SERVE_IMAGE_TAG = "public.ecr.aws/whitecircle/halo:vllm-0.32.0-1.3.0"
 VOLUME_NAME = "initials-halo-runs"
 
 
@@ -74,7 +73,6 @@ def halo_image(tag: str) -> modal.Image:
 
 
 image = halo_image(IMAGE_TAG)
-serve_image = halo_image(SERVE_IMAGE_TAG)
 
 
 def print_identity(commit: str, digest: str) -> None:
@@ -180,33 +178,6 @@ def preflight(recipe: str, data: str, commit: str, digest: str) -> int:
     return rc
 
 
-@app.function(image=serve_image, gpu="H100", volumes={"/mnt/halo": volume}, timeout=60 * 60)
-def preflight_serve(recipe: str, commit: str, digest: str) -> int:
-    start = time.time()
-    os.chdir("/workspace")
-    print(f"commit={commit}", flush=True)
-    print(f"serve_image_digest={digest}", flush=True)
-    rc = run_checked(
-        [
-            "python",
-            "competition/initials/scripts/preflight_gpu.py",
-            "--recipe",
-            recipe,
-            "--work-dir",
-            "/mnt/halo/preflight",
-            "--stage",
-            "serve",
-        ]
-    )
-    billed = math.ceil(time.time() - start)
-    print(f"modal_billed_seconds={billed}", flush=True)
-    record = {"recipe": recipe, "commit": commit, "image_digest": digest, "billed_seconds": billed, "returncode": rc}
-    name = time.strftime("preflight-serve-%Y%m%dT%H%M%SZ", time.gmtime()) + ".json"
-    Path("/mnt/halo/billing", name).write_text(json.dumps(record, sort_keys=True) + "\n")
-    volume.commit()
-    return rc
-
-
 @app.local_entrypoint()
 def main(
     recipe: str = "competition/initials/recipes/pilot.yaml",
@@ -217,12 +188,8 @@ def main(
     digest = image_digest()
     if mode == "preflight":
         rc = preflight.remote(recipe, data, commit, digest)
-        if rc == 0:
-            rc = preflight_serve.remote(recipe, commit, image_digest(SERVE_IMAGE_TAG))
-    elif mode == "preflight-serve":
-        rc = preflight_serve.remote(recipe, commit, image_digest(SERVE_IMAGE_TAG))
     elif mode == "train":
         rc = train.remote(recipe, commit, digest)
     else:
-        raise ValueError("mode must be preflight, preflight-serve or train")
+        raise ValueError("mode must be preflight or train")
     raise SystemExit(rc)
