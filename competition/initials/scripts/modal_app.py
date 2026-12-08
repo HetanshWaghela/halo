@@ -1,0 +1,157 @@
+"""Modal launcher for the first-letter SFT jobs."""
+
+import hashlib
+import json
+import math
+import os
+import subprocess
+import time
+import urllib.request
+from pathlib import Path
+
+import modal
+
+REPO_ROOT = Path(__file__).resolve().parents[3]
+IMAGE_TAG = "public.ecr.aws/whitecircle/halo:hopper-1.3.0"
+VOLUME_NAME = "initials-halo-runs"
+
+
+def repo_commit() -> str:
+    return subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=REPO_ROOT, text=True).strip()
+
+
+def image_digest() -> str:
+    try:
+        repo = "whitecircle/halo"
+        tag = IMAGE_TAG.rsplit(":", 1)[1]
+        with urllib.request.urlopen(f"https://public.ecr.aws/token?scope=repository:{repo}:pull") as response:
+            token = json.load(response)["token"]
+        request = urllib.request.Request(
+            f"https://public.ecr.aws/v2/{repo}/manifests/{tag}",
+            headers={
+                "Authorization": f"Bearer {token}",
+                "Accept": "application/vnd.docker.distribution.manifest.v2+json",
+            },
+        )
+        with urllib.request.urlopen(request) as response:
+            return "sha256:" + hashlib.sha256(response.read()).hexdigest()
+    except Exception as error:
+        return f"unresolved:{type(error).__name__}"
+
+
+app = modal.App("initials-training")
+volume = modal.Volume.from_name(VOLUME_NAME, create_if_missing=True, version=2)
+image = (
+    modal.Image.from_registry(IMAGE_TAG)
+    .entrypoint([])
+    .add_local_dir(
+        str(REPO_ROOT),
+        "/workspace",
+        ignore=[
+            ".git",
+            ".venv",
+            "__pycache__",
+            "*.pyc",
+            "checkpoints",
+            "results",
+            "*.log",
+        ],
+    )
+    .env(
+        {
+            "PYTHONPATH": "/workspace",
+            "CUDA_DEVICE_MAX_CONNECTIONS": "1",
+            "PYTORCH_CUDA_ALLOC_CONF": "expandable_segments:True",
+            "HF_HOME": "/mnt/halo/hf",
+            "HF_DATASETS_CACHE": "/mnt/halo/hf/datasets",
+            "TMPDIR": "/mnt/halo/tmp",
+            "HALO_DATA_ROOT": "/mnt/halo",
+        }
+    )
+)
+
+
+def print_identity(commit: str, digest: str) -> None:
+    import torch  # noqa: PLC0415 - runs inside the training image
+
+    import halo  # noqa: PLC0415 - the checkout mounted in the training image
+
+    print(f"commit={commit}", flush=True)
+    print(f"halo_import={halo.__file__}", flush=True)
+    print(f"image_digest={digest}", flush=True)
+    print(f"cuda_available={torch.cuda.is_available()}", flush=True)
+    if torch.cuda.is_available():
+        print(f"gpu={torch.cuda.get_device_name(0)}", flush=True)
+    if not halo.__file__.startswith("/workspace/"):
+        raise RuntimeError(f"Halo imported outside the mounted checkout: {halo.__file__}")
+
+
+def run_checked(command: list[str], workdir: str = "/workspace") -> int:
+    print("command=" + " ".join(command), flush=True)
+    return subprocess.run(command, cwd=workdir).returncode
+
+
+@app.function(image=image, gpu="H100", volumes={"/mnt/halo": volume}, timeout=24 * 3600)
+def train(recipe: str, commit: str, digest: str) -> int:
+    start = time.time()
+    for subdir in ("hf", "hf/datasets", "tmp", "checkpoints", "billing"):
+        (Path("/mnt/halo") / subdir).mkdir(parents=True, exist_ok=True)
+    os.chdir("/workspace")
+    print_identity(commit, digest)
+    rc = run_checked(["bash", "competition/initials/scripts/train.sh", recipe])
+    elapsed = time.time() - start
+    billed = math.ceil(elapsed)
+    print(f"modal_billed_seconds={billed}", flush=True)
+    record = {"recipe": recipe, "commit": commit, "image_digest": digest, "billed_seconds": billed, "returncode": rc}
+    name = time.strftime("train-%Y%m%dT%H%M%SZ", time.gmtime()) + ".json"
+    Path("/mnt/halo/billing", name).write_text(json.dumps(record, sort_keys=True) + "\n")
+    volume.commit()
+    return rc
+
+
+@app.function(image=image, gpu="H100", volumes={"/mnt/halo": volume}, timeout=4 * 3600)
+def preflight(recipe: str, data: str, commit: str, digest: str) -> int:
+    start = time.time()
+    for subdir in ("hf", "hf/datasets", "tmp", "preflight", "billing"):
+        (Path("/mnt/halo") / subdir).mkdir(parents=True, exist_ok=True)
+    os.chdir("/workspace")
+    print_identity(commit, digest)
+    rc = run_checked(
+        [
+            "python",
+            "competition/initials/scripts/preflight_gpu.py",
+            "--recipe",
+            recipe,
+            "--data",
+            data,
+            "--work-dir",
+            "/mnt/halo/preflight",
+            "--image-digest",
+            digest,
+        ]
+    )
+    elapsed = time.time() - start
+    billed = math.ceil(elapsed)
+    print(f"modal_billed_seconds={billed}", flush=True)
+    record = {"recipe": recipe, "commit": commit, "image_digest": digest, "billed_seconds": billed, "returncode": rc}
+    name = time.strftime("preflight-%Y%m%dT%H%M%SZ", time.gmtime()) + ".json"
+    Path("/mnt/halo/billing", name).write_text(json.dumps(record, sort_keys=True) + "\n")
+    volume.commit()
+    return rc
+
+
+@app.local_entrypoint()
+def main(
+    recipe: str = "competition/initials/recipes/pilot.yaml",
+    data: str = "competition/initials/data/pilot-5k.jsonl",
+    mode: str = "preflight",
+) -> None:
+    commit = repo_commit()
+    digest = image_digest()
+    if mode == "preflight":
+        rc = preflight.remote(recipe, data, commit, digest)
+    elif mode == "train":
+        rc = train.remote(recipe, commit, digest)
+    else:
+        raise ValueError("mode must be preflight or train")
+    raise SystemExit(rc)

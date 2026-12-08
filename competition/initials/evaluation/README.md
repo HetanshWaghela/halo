@@ -1,0 +1,94 @@
+# Evaluation
+
+Offline evaluation and reference systems for first-letter typing. The runner uses only prepared, hash-checked input files. It does not download data.
+
+## Prepare inputs
+
+`prepare.py` reads the data build manifest. Training files in that manifest are ignored; test and dev files are copied into the evaluation cache and their SHA-256 hashes are checked. The Taskmaster-1 test file is published inside the cache as the `public-v1` split.
+
+```bash
+python -m evaluation.prepare \
+  --manifest /path/to/processed/manifest.json \
+  --cache /path/to/evaluation-cache
+```
+
+The command writes `<cache>/prepared.json` and `<cache>/inputs/<split>.jsonl`. Turk Dialogues is deliberately separate as `turk-optional` when that input exists.
+
+## Run a model
+
+With a server already running:
+
+```bash
+VLLM_SERVER_URL=http://127.0.0.1:8000 \
+python -m evaluation.run --model MODEL_OR_ADAPTER --seed 42 --split public-v1 \
+  --cache /path/to/evaluation-cache
+```
+
+Without `VLLM_SERVER_URL`, the runner starts `vllm serve` itself. For a LoRA adapter:
+
+```bash
+python -m evaluation.run --model /path/to/adapter --base-model BASE_MODEL \
+  --seed 42 --split public-v1 --cache /path/to/evaluation-cache
+```
+
+The equivalent documented server launch is:
+
+```bash
+vllm serve BASE_MODEL --host 127.0.0.1 --port 8000 \
+  --enable-lora --max-lora-rank 64 --lora-modules initials=/path/to/adapter
+```
+
+Every request uses 8 draws, temperature 0.7, top-p 0.9, 40 new tokens, and `chat_template_kwargs={"enable_thinking": False}`. The runner writes `per-item.jsonl` before scoring, then `scored-items.jsonl` and `summary.json` under `results/<split>/<model>/seed-<seed>/` unless `--output-dir` is given.
+
+## Fresh items
+
+Input JSONL rows have `id`, `history` and `sentence`. History turns are `[speaker, text]` pairs already labelled `A` and `B`; the writer is `B`.
+
+```bash
+python -m evaluation.fresh --dialogs NEW.jsonl --seed 24
+```
+
+This writes `results/fresh/seed-24/model-input.jsonl`, `hidden-answers.jsonl` and `manifest.json`. Score the input with `--answers results/fresh/seed-24/hidden-answers.jsonl`.
+
+## Reference systems
+
+Train the trigram system, then evaluate it:
+
+```bash
+python -m evaluation.baselines.trigram train \
+  --input TRAIN.jsonl --output trigram.json.gz
+python -m evaluation.baselines.trigram evaluate \
+  --model trigram.json.gz --items ITEMS.jsonl --output-dir OUT --label trigram-training-pool
+```
+
+The word keyboard has the same two commands in `evaluation.baselines.word_keyboard`. It reports actions and suggestions read. `evaluation.baselines.literal` measures full-text typing effort. `evaluation.baselines.phrase_list` scores the fixed saved-phrase list. `evaluation.interaction` applies the first-letter effort rules to stored predictions. A hit in the visible three costs the letter keys, one request and one selection. On a miss, those letters and the request are already spent and every remaining character is completed in place; the simulator does not assume an unrecorded second model reply.
+
+## Aggregation and general skills
+
+```bash
+python -m evaluation.aggregate \
+  --results RESULT_DIR_OR_JSONL [...] --output-dir OUT \
+  --tuned TUNED_SYSTEM_NAME --reference BASE_SYSTEM_NAME
+python -m evaluation.general \
+  --input GENERAL.jsonl --base-model BASE --tuned-model TUNED --output-dir OUT
+```
+
+Aggregation averages seeds within an item and uses a fixed-seed bootstrap over whole conversations. For first-letter systems, pass the interaction output (`interaction-items.jsonl`) so the table carries both exact metrics and effort. The general check is greedy and fails when any category drops by more than 2 points.
+
+## Stand-in servers
+
+Unit tests use the deterministic standard-library server:
+
+```bash
+python -m evaluation.mock_server --port 8765
+```
+
+A small local GGUF can be served for end-to-end tests with:
+
+```bash
+flock /data/home/r3-heavy.lock llama-server \
+  --model /path/to/model.gguf --host 127.0.0.1 --port 8899 \
+  --threads 2 --ctx-size 8192 --parallel 8
+```
+
+`--parallel 8` is required because one evaluation request asks for 8 draws.

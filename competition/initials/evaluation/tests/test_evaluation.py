@@ -1,0 +1,164 @@
+import argparse
+import json
+import tempfile
+import threading
+import unittest
+from pathlib import Path
+
+from evaluation._compat import letters_for
+from evaluation.baselines.ngram import beam_search, load_model, save_model, train_from_sentences
+from evaluation.fresh import build_files
+from evaluation.interaction import static_interaction
+from evaluation.jsonl import read_jsonl
+from evaluation.mock_server import Handler, serve
+from evaluation.prepare import prepare
+from evaluation.run import run
+from evaluation.scoring import rank_draws
+from evaluation.text_units import scan_units, symbols_for_units
+
+
+class EvaluationTest(unittest.TestCase):
+    def test_unit_scan_matches_letter_rule(self) -> None:
+        sentences = [
+            "I have to go to the bathroom.",
+            "can't",
+            "I'm ready.",
+            "Version 2.5 is out.",
+            "No... not now.",
+            "email@example.com",
+            "well-known fact",
+        ]
+        for sentence in sentences:
+            units = scan_units(sentence, keep_final_punctuation=False)
+            self.assertEqual(letters_for(sentence), " ".join(symbols_for_units(units)))
+
+    def test_ranking_votes_then_letter_fit(self) -> None:
+        draws = [
+            "I have to get to the bathroom.",
+            "I have to go to the store.",
+            "I have to go to the bathroom.",
+            "I have to go to the bathroom.",
+            "I have to go to the store.",
+        ]
+        ranked = rank_draws(draws, "i h t g t t b")
+        self.assertEqual("I have to go to the bathroom.", ranked[0]["text"])
+        self.assertEqual(2, ranked[0]["votes"])
+        self.assertEqual("I have to go to the store.", ranked[1]["text"])
+
+    def test_static_interaction_hit_and_miss_costs(self) -> None:
+        target = "I have to go to the bathroom."
+        letters = "i h t g t t b"
+        hit = static_interaction(target, letters, [{"text": target}])
+        self.assertEqual(9, hit["actions"])
+        miss = static_interaction(target, letters, [])
+        self.assertGreater(miss["actions"], hit["actions"])
+        self.assertEqual(0, miss["suggestions_read"])
+
+    def test_trigram_beam_and_deterministic_save(self) -> None:
+        model = train_from_sentences(
+            [
+                "I have to go to the bathroom.",
+                "I have to go to the store.",
+                "Can I have some water?",
+            ]
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            first = Path(directory) / "first.gz"
+            second = Path(directory) / "second.gz"
+            save_model(model, first)
+            save_model(model, second)
+            self.assertEqual(first.read_bytes(), second.read_bytes())
+            loaded = load_model(first)
+        ranked = beam_search(loaded, "i h t g t t b", beam_width=8, max_candidates=3)
+        self.assertEqual("i have to go to the bathroom.", ranked[0]["text"])
+
+    def test_fresh_separates_input_and_answer(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            source = root / "new.jsonl"
+            source.write_text(
+                json.dumps(
+                    {
+                        "id": "x",
+                        "history": [["A", "What should I bring?"]],
+                        "sentence": "I have to go to the bathroom.",
+                    }
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            output = root / "out"
+            build_files(source, output, 24)
+            model_rows = read_jsonl(output / "model-input.jsonl")
+            answer_rows = read_jsonl(output / "hidden-answers.jsonl")
+            self.assertEqual(1, len(model_rows))
+            self.assertNotIn("bathroom", json.dumps(model_rows))
+            self.assertEqual("I have to go to the bathroom.", answer_rows[0]["answer"])
+
+    def test_prepare_refuses_hash_mismatch(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            row = {
+                "id": "x",
+                "messages": [{"role": "user", "content": "Letters: x"}, {"role": "assistant", "content": "x"}],
+                "meta": {"letters": "x"},
+            }
+            data = root / "rows.jsonl"
+            data.write_text(json.dumps(row) + "\n", encoding="utf-8")
+            manifest = root / "manifest.json"
+            manifest.write_text(
+                json.dumps({"splits": {"bad": {"path": "rows.jsonl", "sha256": "0" * 64}}}),
+                encoding="utf-8",
+            )
+            with self.assertRaises(ValueError):
+                prepare(manifest, root / "cache")
+
+    def test_mock_server_end_to_end(self) -> None:
+        server = serve("127.0.0.1", 0)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            port = server.server_address[1]
+            with tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                prompt = "Conversation so far: (none)\n\nLetters: i h t g t t b"
+                row = {
+                    "id": "x",
+                    "messages": [
+                        {"role": "user", "content": prompt},
+                        {"role": "assistant", "content": "I have to go to the bathroom."},
+                    ],
+                    "meta": {"letters": "i h t g t t b", "group": "g", "wording": "new", "noise": "clean"},
+                }
+                items = root / "items.jsonl"
+                items.write_text(json.dumps(row) + "\n", encoding="utf-8")
+                args = argparse.Namespace(
+                    input_file=items,
+                    input_sha256=None,
+                    answers=None,
+                    cache=None,
+                    split="test",
+                    max_items=None,
+                    output_dir=root / "out",
+                    endpoint=f"http://127.0.0.1:{port}",
+                    model="mock",
+                    base_model=None,
+                    server_command=None,
+                    seed=42,
+                    batch_size=1,
+                    workers=1,
+                    timeout=10.0,
+                )
+                summary = run(args)
+                self.assertEqual(1.0, summary["scores"]["all"]["exact_words@1"]["rate"])
+                self.assertTrue((root / "out" / "per-item.jsonl").is_file())
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=5)
+            with Handler.state.lock:
+                Handler.state.requests.clear()
+
+
+if __name__ == "__main__":
+    unittest.main()

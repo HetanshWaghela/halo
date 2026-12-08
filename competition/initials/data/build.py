@@ -1,0 +1,652 @@
+"""Build the deterministic first-letter training and evaluation rows."""
+
+import argparse
+import hashlib
+import json
+import shutil
+import unicodedata
+import urllib.request
+from collections import Counter, defaultdict
+from collections.abc import Iterable, Iterator
+from dataclasses import dataclass
+from pathlib import Path
+
+from competition.initials.common.letters import letters_for
+from competition.initials.common.prompt import build_prompt
+from competition.initials.data.dialogues import (
+    Dialogue,
+    iter_imagine,
+    iter_multiwoz_file,
+    iter_personachat,
+    iter_soda,
+    iter_taskmaster_file,
+)
+from competition.initials.data.noise import apply_error_rate, apply_noise, stable_int, stable_rng, stable_shuffle
+
+SEED = 42
+MAX_TRAIN_ROWS = 200_000
+HUMAN_TRAIN_ROWS = 150_000
+DEV_TARGET_ROWS = 500
+TM3_TARGET_ROWS = 500
+TM2_DEV_TURN_TARGET = 1_500
+ERROR_RATES = ((3, "003", 0.03), (7, "007", 0.07), (13, "013", 0.13))
+TM2_DOMAINS = ("flights", "food-ordering", "hotels", "movies", "music", "restaurant-search", "sports")
+PREFIXES = {
+    "taskmaster2": "tm2",
+    "taskmaster1": "tm1",
+    "taskmaster3": "tm3",
+    "multiwoz22": "mw",
+    "personachat": "pc",
+    "imagine-train": "imtr",
+    "imagine-test": "imte",
+    "soda": "soda",
+}
+
+
+@dataclass(frozen=True)
+class RowSeed:
+    source: str
+    license_name: str
+    group: str
+    split: str
+    scenario_group: str
+    dialogue_id: str
+    turn_index: int
+    target: str
+    history: tuple[tuple[str, str], ...]
+    letters: str
+
+    @property
+    def key(self) -> str:
+        return f"{self.group}-t{self.turn_index:02d}"
+
+
+def sha256_file(path: Path) -> str:
+    digest = hashlib.sha256()
+    with open(path, "rb") as handle:
+        for block in iter(lambda: handle.read(1024 * 1024), b""):
+            digest.update(block)
+    return digest.hexdigest()
+
+
+def download(url: str, target: Path) -> None:
+    target.parent.mkdir(parents=True, exist_ok=True)
+    temporary = target.with_name(target.name + ".part")
+    with urllib.request.urlopen(url, timeout=180.0) as response, open(temporary, "wb") as handle:
+        shutil.copyfileobj(response, handle, length=1024 * 1024)
+    temporary.replace(target)
+
+
+def ensure_source_files(lock: dict, raw_dir: Path) -> int:
+    checked = 0
+    for source in lock["sources"].values():
+        for entry in source["files"]:
+            path = raw_dir / entry["path"]
+            if not path.is_file():
+                download(entry["url"], path)
+            actual = sha256_file(path)
+            if actual != entry["sha256"]:
+                raise ValueError(f"source hash mismatch for {path}: expected {entry['sha256']}, got {actual}")
+            if path.stat().st_size != entry["bytes"]:
+                raise ValueError(f"source size mismatch for {path}")
+            checked += 1
+    return checked
+
+
+def normalize_words(text: str) -> str:
+    chars = []
+    for char in text.lower():
+        category = unicodedata.category(char)
+        chars.append(" " if category.startswith(("P", "S")) else char)
+    return " ".join("".join(chars).split())
+
+
+def source_license(lock: dict, name: str) -> str:
+    return str(lock["sources"][name]["license"])
+
+
+def count_tm2_scenarios(raw_dir: Path, license_name: str) -> tuple[Counter, int]:
+    counts: Counter = Counter()
+    movie_dialogues = 0
+    for domain in TM2_DOMAINS:
+        path = raw_dir / "taskmaster2" / f"{domain}.json"
+        if domain == "movies":
+            movie_dialogues = sum(1 for _ in iter_taskmaster_file(path, "taskmaster2", license_name, domain))
+            continue
+        for dialogue in iter_taskmaster_file(path, "taskmaster2", license_name, domain):
+            writer_turns = sum(1 for speaker, _ in dialogue.turns if speaker == "writer")
+            counts[dialogue.scenario] += writer_turns
+    return counts, movie_dialogues
+
+
+def choose_dev_scenarios(counts: Counter, seed: int) -> set[str]:
+    ordered = sorted(counts, key=lambda item: (stable_int(seed, "tm2-dev-scenario", item), item))
+    selected: set[str] = set()
+    total = 0
+    for scenario in ordered:
+        selected.add(scenario)
+        total += counts[scenario]
+        if total >= TM2_DEV_TURN_TARGET and len(selected) >= 3:
+            break
+    return selected
+
+
+def row_seeds_from_dialogue(
+    dialogue: Dialogue,
+    group: str,
+    split: str,
+    source_label: str | None = None,
+) -> Iterator[RowSeed]:
+    history: list[tuple[str, str]] = []
+    writer_turn = 0
+    source = source_label or dialogue.source
+    scenario_group = f"{dialogue.source}:{dialogue.scenario}"
+    for speaker, text in dialogue.turns:
+        if speaker == "writer":
+            letters = letters_for(text)
+            if any(part.isalnum() for part in letters.split()):
+                yield RowSeed(
+                    source=source,
+                    license_name=dialogue.license,
+                    group=group,
+                    split=split,
+                    scenario_group=scenario_group,
+                    dialogue_id=dialogue.dialogue_id,
+                    turn_index=writer_turn,
+                    target=text,
+                    history=tuple(history[-6:]),
+                    letters=letters,
+                )
+            writer_turn += 1
+        history.append(("B" if speaker == "writer" else "A", text))
+
+
+def collect_rows(
+    dialogues: Iterable[Dialogue],
+    prefix: str,
+    split: str,
+    counters: defaultdict[str, int],
+    source_label: str | None = None,
+) -> list[RowSeed]:
+    rows: list[RowSeed] = []
+    for dialogue in dialogues:
+        counters[prefix] += 1
+        group = f"{prefix}-{counters[prefix]:06d}"
+        rows.extend(row_seeds_from_dialogue(dialogue, group, split, source_label))
+    return rows
+
+
+def limited_by_hash(rows: list[RowSeed], limit: int, seed: int, label: str) -> list[RowSeed]:
+    if len(rows) <= limit:
+        return list(rows)
+    ordered = sorted(rows, key=lambda row: (stable_int(seed, label, row.key), row.key))
+    return ordered[:limit]
+
+
+def noise_kind(position: int, total: int) -> str:
+    clean_count = (total * 65) // 100
+    error_count = (total * 20) // 100
+    if position < clean_count:
+        return "clean"
+    if position < clean_count + error_count:
+        bucket = ((position - clean_count) * 3) // error_count if error_count else 0
+        return ("neighbour", "skipped", "doubled")[min(bucket, 2)]
+    extra_count = total - clean_count - error_count
+    bucket = ((position - clean_count - error_count) * 2) // extra_count if extra_count else 0
+    return ("extra", "spelled")[min(bucket, 1)]
+
+
+def row_object(
+    seed_row: RowSeed,
+    letters: str,
+    noise: str,
+    row_id: str,
+    panel: str,
+    wording: str,
+    near_duplicate: bool = False,
+    noise_rate: float | None = None,
+) -> dict:
+    meta = {
+        "source": seed_row.source,
+        "license": seed_row.license_name,
+        "group": seed_row.group,
+        "split": seed_row.split,
+        "letters": letters,
+        "noise": noise,
+        "wording": wording,
+        "panel": panel,
+        "clean_letters": seed_row.letters,
+        "dialogue_id": seed_row.dialogue_id,
+        "turn_index": seed_row.turn_index,
+        "scenario_group": seed_row.scenario_group,
+        "near_duplicate": near_duplicate,
+    }
+    if noise_rate is not None:
+        meta["noise_rate"] = noise_rate
+    return {
+        "id": row_id,
+        "messages": [
+            {"role": "user", "content": build_prompt(seed_row.history, letters)},
+            {"role": "assistant", "content": seed_row.target},
+        ],
+        "meta": meta,
+    }
+
+
+def training_rows(seed_rows: list[RowSeed], seed: int) -> list[dict]:
+    ordered = stable_shuffle(seed, seed_rows, "train-order")
+    total = len(ordered)
+    rows = []
+    for position, seed_row in enumerate(ordered):
+        kind = noise_kind(position, total)
+        noisy = apply_noise(
+            seed_row.letters,
+            seed_row.target,
+            kind,
+            stable_rng(seed, "train-noise", seed_row.key, kind),
+        )
+        rows.append(row_object(seed_row, noisy, kind, f"{seed_row.key}-{kind}", "train", "new"))
+    return rows
+
+
+def json_line(row: dict) -> str:
+    return json.dumps(row, ensure_ascii=False, separators=(",", ":"))
+
+
+def write_rows(path: Path, rows: Iterable[dict]) -> dict:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    digest = hashlib.sha256()
+    count = 0
+    size = 0
+    with open(path, "wb") as handle:
+        for row in rows:
+            payload = (json_line(row) + "\n").encode("utf-8")
+            handle.write(payload)
+            digest.update(payload)
+            size += len(payload)
+            count += 1
+    return {"path": path.name, "rows": count, "sha256": digest.hexdigest(), "bytes": size}
+
+
+def copy_selected_lines(source: Path, target: Path, indices: list[int]) -> dict:
+    wanted = set(indices)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    digest = hashlib.sha256()
+    count = 0
+    size = 0
+    with open(source, "rb") as inp, open(target, "wb") as out:
+        for index, line in enumerate(inp):
+            if index not in wanted:
+                continue
+            out.write(line)
+            digest.update(line)
+            size += len(line)
+            count += 1
+            if len(wanted) == count:
+                break
+    return {"path": target.name, "rows": count, "sha256": digest.hexdigest(), "bytes": size}
+
+
+def unique_token_sets(texts: set[str]) -> tuple[list[frozenset[str]], dict[str, list[int]]]:
+    variants: list[frozenset[str]] = []
+    seen: set[frozenset[str]] = set()
+    for text in sorted(texts):
+        tokens = frozenset(text.split())
+        if tokens and tokens not in seen:
+            seen.add(tokens)
+            variants.append(tokens)
+    index: dict[str, list[int]] = defaultdict(list)
+    for row_id, tokens in enumerate(variants):
+        for token in tokens:
+            index[token].append(row_id)
+    return variants, dict(index)
+
+
+def wording_label(
+    text: str,
+    training_texts: set[str],
+    variants: list[frozenset[str]],
+    index: dict[str, list[int]],
+) -> tuple[str, bool]:
+    normalized = normalize_words(text)
+    exact = normalized in training_texts
+    tokens = frozenset(normalized.split())
+    near = exact
+    if tokens and not near:
+        size = len(tokens)
+        shortest = (4 * size + 4) // 5
+        longest = (5 * size) // 4
+        minimum_overlap = (4 * (size + shortest) + 8) // 9
+        missing_limit = size - minimum_overlap
+        frequencies = {token: len(index.get(token, ())) for token in tokens}
+        absent = sum(1 for token in tokens if frequencies[token] == 0)
+        candidates: set[int] = set()
+        if absent <= missing_limit:
+            probe_count = missing_limit - absent + 1
+            present = sorted(
+                (token for token in tokens if frequencies[token]),
+                key=lambda token: (frequencies[token], token),
+            )
+            for token in present[:probe_count]:
+                candidates.update(index[token])
+        for candidate in candidates:
+            other = variants[candidate]
+            other_size = len(other)
+            if other_size < shortest or other_size > longest:
+                continue
+            overlap = len(tokens & other)
+            union = size + other_size - overlap
+            if union and 5 * overlap >= 4 * union:
+                near = True
+                break
+    return ("repeated" if exact else "new"), near
+
+
+def label_test_rows(
+    rows: list[RowSeed],
+    training_texts: set[str],
+    variants: list[frozenset[str]],
+    index: dict[str, list[int]],
+) -> list[tuple[RowSeed, str, bool]]:
+    labelled = []
+    for row in rows:
+        wording, near = wording_label(row.target, training_texts, variants, index)
+        labelled.append((row, wording, near))
+    return labelled
+
+
+def rows_for_tm2(
+    raw_dir: Path,
+    license_name: str,
+    dev_scenarios: set[str],
+    counters: defaultdict[str, int],
+) -> tuple[list[RowSeed], list[RowSeed]]:
+    train: list[RowSeed] = []
+    dev: list[RowSeed] = []
+    for domain in TM2_DOMAINS:
+        if domain == "movies":
+            continue
+        path = raw_dir / "taskmaster2" / f"{domain}.json"
+        dialogues = iter_taskmaster_file(path, "taskmaster2", license_name, domain)
+        train_dialogues = (dialogue for dialogue in dialogues if dialogue.scenario not in dev_scenarios)
+        train.extend(collect_rows(train_dialogues, PREFIXES["taskmaster2"], "train", counters))
+    for domain in TM2_DOMAINS:
+        if domain == "movies":
+            continue
+        path = raw_dir / "taskmaster2" / f"{domain}.json"
+        dialogues = iter_taskmaster_file(path, "taskmaster2", license_name, domain)
+        dev_dialogues = (dialogue for dialogue in dialogues if dialogue.scenario in dev_scenarios)
+        dev.extend(collect_rows(dev_dialogues, "tm2d", "dev", counters))
+    return train, dev
+
+
+def select_tm3_dialogues(dialogues: list[Dialogue], seed: int) -> set[str]:
+    ordered = stable_shuffle(seed, dialogues, "tm3-sealed")
+    selected: set[str] = set()
+    turns = 0
+    for dialogue in ordered:
+        selected.add(dialogue.dialogue_id)
+        turns += sum(1 for speaker, _ in dialogue.turns if speaker == "writer")
+        if turns >= TM3_TARGET_ROWS:
+            break
+    return selected
+
+
+def manifest_entry(info: dict, license_name: str, source: str) -> dict:
+    return {
+        "path": info["path"],
+        "rows": info["rows"],
+        "sha256": info["sha256"],
+        "bytes": info["bytes"],
+        "license": license_name,
+        "source": source,
+    }
+
+
+def build(cache: Path, audit_copy: Path | None = None, seed: int = SEED) -> dict:
+    lock_path = Path(__file__).with_name("sources.lock")
+    lock = json.loads(lock_path.read_text(encoding="utf-8"))
+    raw_dir = cache / "raw"
+    processed = cache / "processed"
+    processed.mkdir(parents=True, exist_ok=True)
+    checked = ensure_source_files(lock, raw_dir)
+
+    tm2_license = source_license(lock, "taskmaster2")
+    scenario_counts, movie_dialogues = count_tm2_scenarios(raw_dir, tm2_license)
+    dev_scenarios = choose_dev_scenarios(scenario_counts, seed)
+    counters: defaultdict[str, int] = defaultdict(int)
+    tm2_train, tm2_dev = rows_for_tm2(raw_dir, tm2_license, dev_scenarios, counters)
+
+    human_rows = list(tm2_train)
+    multiwoz_license = source_license(lock, "multiwoz22")
+    for shard in sorted((raw_dir / "multiwoz22").glob("dialogues_*.json")):
+        human_rows.extend(
+            collect_rows(
+                iter_multiwoz_file(shard, multiwoz_license),
+                PREFIXES["multiwoz22"],
+                "train",
+                counters,
+            )
+        )
+    human_rows.extend(
+        collect_rows(
+            iter_personachat(raw_dir / "personachat" / "personachat.tgz", source_license(lock, "personachat")),
+            PREFIXES["personachat"],
+            "train",
+            counters,
+        )
+    )
+    human_rows.extend(
+        collect_rows(
+            iter_imagine(raw_dir / "imagine" / "sent_train_aac.txt", source_license(lock, "imagine"), "train"),
+            PREFIXES["imagine-train"],
+            "train",
+            counters,
+            source_label="imagine",
+        )
+    )
+
+    human_rows_before_cap = len(human_rows)
+    human_rows = limited_by_hash(human_rows, HUMAN_TRAIN_ROWS, seed, "human-train-limit")
+
+    soda_candidates = collect_rows(
+        iter_soda(raw_dir / "soda" / "train.parquet", source_license(lock, "soda"), seed),
+        PREFIXES["soda"],
+        "train",
+        counters,
+    )
+    soda_limit = min(len(soda_candidates), len(human_rows) // 3)
+    soda_rows = limited_by_hash(soda_candidates, soda_limit, seed, "soda-train-limit")
+
+    train_candidates = [*human_rows, *soda_rows]
+    if len(train_candidates) > MAX_TRAIN_ROWS:
+        train_candidates = limited_by_hash(train_candidates, MAX_TRAIN_ROWS, seed, "train-limit")
+    training_texts = set()
+    for row in train_candidates:
+        training_texts.add(normalize_words(row.target))
+        for _, text in row.history:
+            normalized = normalize_words(text)
+            if normalized:
+                training_texts.add(normalized)
+    training_texts.discard("")
+    token_variants, token_index = unique_token_sets(training_texts)
+
+    train_rows = training_rows(train_candidates, seed)
+    train_info = write_rows(processed / "train.jsonl", train_rows)
+
+    train_line_count = train_info["rows"]
+    pilot_order = stable_shuffle(seed, list(range(train_line_count)), "pilot-order")
+    pilot25_indices = sorted(pilot_order[: min(25_000, train_line_count)])
+    pilot5_indices = sorted(pilot_order[: min(5_000, train_line_count)])
+    pilot5_info = copy_selected_lines(processed / "train.jsonl", processed / "pilot-5k.jsonl", pilot5_indices)
+    pilot25_info = copy_selected_lines(processed / "train.jsonl", processed / "pilot-25k.jsonl", pilot25_indices)
+    audit_info = None
+    if audit_copy is not None:
+        audit_indices = sorted(
+            stable_shuffle(seed, list(range(train_line_count)), "audit-200")[: min(200, train_line_count)]
+        )
+        audit_info = copy_selected_lines(processed / "train.jsonl", audit_copy, audit_indices)
+
+    dev_candidates = sorted(tm2_dev, key=lambda row: (stable_int(seed, "dev-panel", row.key), row.key))
+    dev_selected = []
+    for row in dev_candidates:
+        if normalize_words(row.target) not in training_texts:
+            dev_selected.append(row)
+        if len(dev_selected) >= DEV_TARGET_ROWS:
+            break
+    if len(dev_selected) < DEV_TARGET_ROWS:
+        raise RuntimeError(f"dev panel has {len(dev_selected)} new-wording rows, expected {DEV_TARGET_ROWS}")
+    dev_rows = [
+        row_object(row, row.letters, "clean", f"{row.key}-clean", "dev", "new", near)
+        for row, _, near in label_test_rows(dev_selected, training_texts, token_variants, token_index)
+    ]
+    dev_info = write_rows(processed / "dev.jsonl", dev_rows)
+
+    tm1_license = source_license(lock, "taskmaster1")
+    with open(raw_dir / "taskmaster1" / "test.csv", encoding="utf-8") as handle:
+        test_ids = {line.strip().rstrip(",") for line in handle if line.strip()}
+    tm1_dialogues = (
+        dialogue
+        for dialogue in iter_taskmaster_file(raw_dir / "taskmaster1" / "self-dialogs.json", "taskmaster1", tm1_license)
+        if dialogue.dialogue_id in test_ids
+    )
+    tm1_test = collect_rows(tm1_dialogues, PREFIXES["taskmaster1"], "test", counters)
+
+    tm3_license = source_license(lock, "taskmaster3")
+    tm3_dialogues = []
+    for shard in sorted((raw_dir / "taskmaster3").glob("data_*.json")):
+        tm3_dialogues.extend(iter_taskmaster_file(shard, "taskmaster3", tm3_license))
+    tm3_selected = select_tm3_dialogues(tm3_dialogues, seed)
+    tm3_test = collect_rows(
+        (dialogue for dialogue in tm3_dialogues if dialogue.dialogue_id in tm3_selected),
+        PREFIXES["taskmaster3"],
+        "test",
+        counters,
+    )
+
+    imagine_test = collect_rows(
+        iter_imagine(raw_dir / "imagine" / "sent_test_aac.txt", source_license(lock, "imagine"), "test"),
+        PREFIXES["imagine-test"],
+        "test",
+        counters,
+        source_label="imagine",
+    )
+
+    panel_infos = {"dev": dev_info}
+    base_test_rows: list[tuple[RowSeed, str, bool, str]] = []
+    panels = (("taskmaster1-test", tm1_test), ("taskmaster3-test", tm3_test), ("imagine-test", imagine_test))
+    for panel, rows in panels:
+        labelled = label_test_rows(rows, training_texts, token_variants, token_index)
+        output_rows = [
+            row_object(row, row.letters, "clean", f"{row.key}-clean", panel, wording, near)
+            for row, wording, near in labelled
+        ]
+        filename = f"{panel}.jsonl"
+        panel_infos[panel] = write_rows(processed / filename, output_rows)
+        base_test_rows.extend((row, wording, near, panel) for row, wording, near in labelled)
+
+    noisy_infos = {}
+    for _rate_digits, suffix, rate in ERROR_RATES:
+        noisy_rows = []
+        for row, wording, near, panel in base_test_rows:
+            rng = stable_rng(seed, "test-noise", row.key, suffix)
+            noisy = apply_error_rate(row.letters, rate, rng)
+            noisy_rows.append(
+                row_object(
+                    row,
+                    noisy,
+                    f"error-{suffix}",
+                    f"{row.key}-e{suffix}",
+                    panel,
+                    wording,
+                    near,
+                    noise_rate=rate,
+                )
+            )
+        noisy_infos[f"test-noisy-{suffix}"] = write_rows(processed / f"test-noisy-{suffix}.jsonl", noisy_rows)
+
+    outputs = {
+        "train": train_info,
+        "pilot-5k": pilot5_info,
+        "pilot-25k": pilot25_info,
+        **panel_infos,
+        **noisy_infos,
+    }
+    counts: dict[str, dict[str, int]] = defaultdict(lambda: defaultdict(int))
+    noise_counts: Counter = Counter()
+    wording_counts: Counter = Counter()
+    near_count = 0
+    for row in train_rows:
+        counts[row["meta"]["source"]]["train"] += 1
+        noise_counts[row["meta"]["noise"]] += 1
+    for row in dev_rows:
+        counts[row["meta"]["source"]]["dev"] += 1
+    for row, wording, near, _ in base_test_rows:
+        counts[row.source]["test"] += 1
+        wording_counts[wording] += 1
+        near_count += int(near)
+
+    split_entries = {}
+    licences = {
+        "train": "mixed",
+        "pilot-5k": "mixed",
+        "pilot-25k": "mixed",
+        "dev": tm2_license,
+        "taskmaster1-test": tm1_license,
+        "taskmaster3-test": tm3_license,
+        "imagine-test": source_license(lock, "imagine"),
+    }
+    for name, info in sorted(outputs.items()):
+        licence = licences.get(name, "mixed")
+        split_entries[name] = manifest_entry(info, licence, "local build")
+
+    manifest = {
+        "schema": 1,
+        "seed": seed,
+        "source_files_verified": checked,
+        "counts": {
+            "rows_by_source_split": {source: dict(values) for source, values in sorted(counts.items())},
+            "training_noise": dict(sorted(noise_counts.items())),
+            "test_wording": dict(sorted(wording_counts.items())),
+            "test_near_duplicate_rows": near_count,
+            "taskmaster2_movie_dialogues_excluded": movie_dialogues,
+            "taskmaster2_dev_scenarios": sorted(dev_scenarios),
+            "soda_rows_before_cap": len(soda_candidates),
+            "human_rows_before_cap": human_rows_before_cap,
+        },
+        "limits": {
+            "max_train_rows": MAX_TRAIN_ROWS,
+            "human_train_rows": HUMAN_TRAIN_ROWS,
+            "dev_rows": DEV_TARGET_ROWS,
+            "taskmaster3_rows_minimum": TM3_TARGET_ROWS,
+        },
+        "splits": split_entries,
+    }
+    if audit_info is not None:
+        manifest["counts"]["audit_rows"] = audit_info["rows"]
+    manifest_path = processed / "manifest.json"
+    manifest_payload = json.dumps(manifest, ensure_ascii=False, sort_keys=True, indent=2) + "\n"
+    manifest_path.write_text(manifest_payload, encoding="utf-8")
+    manifest["manifest_sha256"] = hashlib.sha256(manifest_payload.encode("utf-8")).hexdigest()
+    return manifest
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Build deterministic first-letter data")
+    parser.add_argument("--cache", required=True, type=Path, help="cache directory outside the repository")
+    parser.add_argument("--audit-copy", type=Path, default=None, help="optional path for 200 training rows")
+    parser.add_argument("--seed", type=int, default=SEED)
+    args = parser.parse_args()
+    manifest = build(args.cache, args.audit_copy, args.seed)
+    counts = manifest["counts"]["rows_by_source_split"]
+    for source in sorted(counts):
+        for split in sorted(counts[source]):
+            print(f"rows {source} {split} {counts[source][split]}")
+    print(f"taskmaster2 movie dialogues excluded {manifest['counts']['taskmaster2_movie_dialogues_excluded']}")
+    for name, entry in sorted(manifest["splits"].items()):
+        print(f"file {name} rows={entry['rows']} sha256={entry['sha256']}")
+    print(f"manifest_sha256 {manifest['manifest_sha256']}")
+
+
+if __name__ == "__main__":
+    main()

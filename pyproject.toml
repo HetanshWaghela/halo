@@ -178,6 +178,8 @@ ignore = [
 "tests/**" = ["E402", "T20", "E741", "B007", "B023", "SIM117"]
 # Scripts are CLIs — prints are the interface.
 "scripts/**" = ["T20"]
+# Competition entry: its data, evaluation and export tools are CLIs, so prints are the interface.
+"competition/initials/**" = ["T20"]
 # Build-time image checks: printing each result is their interface.
 "docker/**/verify_*.py" = ["T20"]
 # Build-time config-parity gate + its fixture generator: printed results are the interface.
