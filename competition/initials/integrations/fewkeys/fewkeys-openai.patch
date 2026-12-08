@@ -1,0 +1,196 @@
+diff --git a/fewkeys.py b/fewkeys.py
+index 83dabd7..3aa2a80 100644
+--- a/fewkeys.py
++++ b/fewkeys.py
+@@ -29,6 +29,11 @@ import urllib.error
+ import urllib.request
+ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+ 
++try:
++    from competition.initials.integrations.fewkeys.initials_client import InitialsClient
++except ImportError:
++    InitialsClient = None
++
+ __version__ = "0.5.1"
+ 
+ DEFAULT_MODEL = "auto"
+@@ -490,11 +495,15 @@ def expand(text, context=(), bank=None, client=None, limit=8, rounds=DEFAULT_ROU
+     constrained = False
+     if client is not None and len(out) < limit:
+         examples = bank.examples() if bank is not None else ()
+-        schema = sentence_schema(abbrev) if constrain else None
++        use_schema = constrain and not getattr(client, "openai_compatible", False)
++        schema = sentence_schema(abbrev) if use_schema else None
+         votes = {}  # normalized sentence -> {"text", "rounds", "best"}, in first-seen order
+         r = 0
+         while r < rounds:
+-            prompt = build_prompt(abbrev, context, examples=examples, as_json=schema is not None)
++            if getattr(client, "openai_compatible", False):
++                prompt = client.prepare_prompt(text, context)
++            else:
++                prompt = build_prompt(abbrev, context, examples=examples, as_json=schema is not None)
+             try:
+                 reply = client.generate(prompt, temperature=0.2 + 0.5 * r, schema=schema)
+             except ModelError as e:
+@@ -504,7 +513,7 @@ def expand(text, context=(), bank=None, client=None, limit=8, rounds=DEFAULT_ROU
+                     continue
+                 error = str(e) or e.__class__.__name__
+                 break
+-            except (OSError, ValueError) as e:
++            except (OSError, RuntimeError, ValueError) as e:
+                 error = str(e) or e.__class__.__name__
+                 break
+             if schema is not None:
+@@ -515,7 +524,11 @@ def expand(text, context=(), bank=None, client=None, limit=8, rounds=DEFAULT_ROU
+             this_round = []
+             for candidate in candidates:
+                 key = normalize(candidate)
+-                if key not in this_round and matches(candidate, abbrev):
++                if getattr(client, "openai_compatible", False):
++                    fits = client.matches_letters(candidate, text, abbrev.keywords)
++                else:
++                    fits = matches(candidate, abbrev)
++                if key not in this_round and fits:
+                     this_round.append(key)
+                     vote = votes.setdefault(key, {"text": candidate, "rounds": 0,
+                                                   "best": len(this_round) - 1})
+@@ -768,7 +781,7 @@ PAGE = """<!doctype html>
+ <body>
+ <main>
+ <h1>fewkeys</h1>
+-<p>Type the first letter of each word, then press Enter. You can add a whole word after a slash, like <kbd>ishpitb/bedroom</kbd>.</p>
++<p>Type the first letter of each word, then press Enter. Letters can be together (<kbd>iwsw</kbd>) or separated by spaces (<kbd>i w s w</kbd>). You can add a whole word after a slash, like <kbd>ishpitb/bedroom</kbd>.</p>
+ <form id="ask">
+   <label for="partner">What they just said (optional)</label>
+   <input id="partner" autocomplete="off">
+@@ -777,6 +790,9 @@ PAGE = """<!doctype html>
+   <button type="submit">Show sentences</button>
+   <label class="inline"><input type="checkbox" id="copy"> Also copy the sentence I choose, to paste into another app</label>
+ </form>
++<label for="preview">Sentence to speak. Type it directly here, or choose a suggestion and edit it first.</label>
++<input id="preview" autocomplete="off" autocapitalize="off" spellcheck="false">
++<button id="speak" type="button">Speak</button>
+ <p id="status" role="status" aria-live="polite"></p>
+ <h2 id="choices-heading">Sentences</h2>
+ <div id="choices" role="group" aria-labelledby="choices-heading"></div>
+@@ -786,9 +802,11 @@ PAGE = """<!doctype html>
+ <script>
+ const turns = [];
+ const $ = (id) => document.getElementById(id);
++let requestNumber = 0;
+ 
+ $("copy").checked = localStorage.getItem("fewkeys-copy") === "1";
+ $("copy").addEventListener("change", () => localStorage.setItem("fewkeys-copy", $("copy").checked ? "1" : "0"));
++$("letters").addEventListener("input", () => { requestNumber += 1; });
+ 
+ function post(path, body) {
+   return fetch(path, {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify(body)});
+@@ -810,6 +828,7 @@ async function say(text) {
+   post("/said", {text});
+   $("choices").replaceChildren();
+   $("letters").value = "";
++  $("preview").value = "";
+   let spoken = false;
+   try {
+     const r = await post("/speak", {text});
+@@ -826,12 +845,22 @@ async function say(text) {
+   $("letters").focus();
+ }
+ 
++$("speak").addEventListener("click", () => {
++  const text = $("preview").value.trim();
++  if (!text) {
++    $("status").textContent = "Type or choose a sentence first.";
++    return;
++  }
++  say(text);
++});
++
+ $("ask").addEventListener("submit", async (ev) => {
+   ev.preventDefault();
+   const partner = $("partner").value.trim();
+   if (partner) { addTurn("Them", partner); $("partner").value = ""; }
+   const text = $("letters").value.trim();
+   if (!text) return;
++  const request = ++requestNumber;
+   $("status").textContent = "Thinking…";
+   let data;
+   try {
+@@ -842,6 +871,10 @@ $("ask").addEventListener("submit", async (ev) => {
+     $("status").textContent = "fewkeys is not running.";
+     return;
+   }
++  if (request !== requestNumber) {
++    $("status").textContent = "Letters changed; keeping the sentences already shown.";
++    return;
++  }
+   const box = $("choices");
+   box.replaceChildren();
+   const labels = {mine: "(said before)", common: "(common)", model: "(suggested)"};
+@@ -853,7 +886,11 @@ $("ask").addEventListener("submit", async (ev) => {
+     tag.className = "source";
+     tag.textContent = labels[s.source] || "";
+     b.appendChild(tag);
+-    b.addEventListener("click", () => say(s.text));
++    b.addEventListener("click", () => {
++      $("preview").value = s.text;
++      $("status").textContent = "Edit if needed, then press Speak.";
++      $("speak").focus();
++    });
+     box.appendChild(b);
+   });
+   let msg = data.suggestions.length + " sentences.";
+@@ -880,6 +917,10 @@ def main(argv=None):
+                    help='Ollama model name; "auto" (default) picks a small installed model; '
+                         "pass an empty string to work without a model")
+     p.add_argument("--ollama", default=DEFAULT_OLLAMA, help="Ollama server URL")
++    p.add_argument("--openai-url", help="local OpenAI-compatible server URL")
++    p.add_argument("--draws", type=int, default=4,
++                   help="parallel draws requested from an OpenAI-compatible server")
++    p.add_argument("--suggestions", type=int, default=3, help="sentences shown per expansion")
+     p.add_argument("--plain", action="store_true",
+                    help="do not hold the model to the letters with a grammar")
+     p.add_argument("--rounds", type=int, default=DEFAULT_ROUNDS,
+@@ -912,9 +953,21 @@ def main(argv=None):
+     args = p.parse_args(argv)
+ 
+     bank = PhraseBank(args.bank)
+-    client = OllamaClient(args.ollama, args.model) if args.model else None
++    if args.openai_url:
++        if InitialsClient is None:
++            print("fewkeys: the initials integration module is not importable", file=sys.stderr)
++            return 2
++        try:
++            client = InitialsClient(args.openai_url, args.model, draws=args.draws)
++        except ValueError as err:
++            print("fewkeys: %s" % err, file=sys.stderr)
++            return 2
++    else:
++        client = OllamaClient(args.ollama, args.model) if args.model else None
+     constrain = not args.plain
+     rounds = max(1, args.rounds)
++    if InitialsClient is not None and isinstance(client, InitialsClient) and args.rounds == DEFAULT_ROUNDS:
++        rounds = 1
+ 
+     if args.cmd == "add":
+         bank.add(" ".join(args.phrase))
+@@ -923,7 +976,7 @@ def main(argv=None):
+     if args.cmd == "expand":
+         try:
+             result = expand(args.letters, args.context, bank=bank, client=client,
+-                            rounds=rounds, constrain=constrain)
++                            limit=max(1, args.suggestions), rounds=rounds, constrain=constrain)
+         except ValueError as err:
+             print("fewkeys: %s" % err, file=sys.stderr)
+             return 2
+@@ -960,8 +1013,8 @@ def main(argv=None):
+         return 0
+     piper = Piper(args.piper_model, args.piper) if args.piper_model else None
+     loopback = args.host in ("127.0.0.1", "localhost", "::1")
+-    app = App(bank, client, piper, allow_any_host=not loopback, constrain=constrain,
+-              rounds=rounds)
++    app = App(bank, client, piper, limit=max(1, args.suggestions), allow_any_host=not loopback,
++              constrain=constrain, rounds=rounds)
+     try:
+         server = make_server_near(app, args.host, args.port)
+     except (OSError, OverflowError) as err:
