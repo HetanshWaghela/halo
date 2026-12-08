@@ -384,24 +384,39 @@ def main() -> int:
     parser.add_argument("--work-dir", type=Path, default=Path("/tmp/initials-preflight"))
     parser.add_argument("--image-digest", default=os.environ.get("INITIALS_IMAGE_DIGEST", "unknown"))
     parser.add_argument("--require-fix", action="store_true")
+    parser.add_argument(
+        "--stage",
+        choices=("all", "train", "serve"),
+        default="all",
+        help="train runs every check except vLLM; serve runs the vLLM check on the train stage's saved outputs",
+    )
     args = parser.parse_args()
     args.repo = Path(__file__).resolve().parents[3]
     args.recipe = (args.repo / args.recipe).resolve() if not args.recipe.is_absolute() else args.recipe
     args.work_dir.mkdir(parents=True, exist_ok=True)
+
+    artifacts = args.work_dir / "artifacts.json"
+    if args.stage == "serve":
+        saved = json.loads(artifacts.read_text())
+        vllm_check(args, Path(saved["adapter"]), Path(saved["merged"]))
+        print("PREFLIGHT SERVE PASS", flush=True)
+        return 0
 
     identity(args)
     config_and_targets(args)
     labels_check(args)
     adapter = overfit_check(args)
     merged = save_reload_merge(args, adapter)
-    vllm_check(args, adapter, merged)
+    artifacts.write_text(json.dumps({"adapter": str(adapter), "merged": str(merged)}) + "\n")
+    if args.stage == "all":
+        vllm_check(args, adapter, merged)
     thinking_off_check(args)
     throughput_check(args)
     cfg = yaml.safe_load(args.recipe.read_text())
     if cfg.get("packing") is not False or cfg.get("padding_free") is not False:
         fail("B9 packing-enabled-before-unpacked-validation")
     passed("B9", "packing-disabled")
-    print("PREFLIGHT PASS", flush=True)
+    print("PREFLIGHT TRAIN PASS" if args.stage == "train" else "PREFLIGHT PASS", flush=True)
     return 0
 
 
