@@ -15,7 +15,9 @@ from pathlib import Path
 
 import modal
 
-REPO_ROOT = Path(__file__).resolve().parents[3]
+_HERE = Path(__file__).resolve()
+# Locally this file sits in <repo>/competition/initials/scripts/; inside a Modal container it is /root/<name>.py.
+REPO_ROOT = _HERE.parents[3] if len(_HERE.parents) > 3 else Path("/workspace")
 IMAGE_TAG = "public.ecr.aws/whitecircle/halo:vllm-0.32.0-1.3.0"
 VOLUME_NAME = "initials-halo-runs"
 # The image's own PYTHONPATH carries Halo's vLLM patches, so the checkout goes in front of it, not instead of it.
@@ -62,7 +64,15 @@ def image_digest() -> str:
 app = modal.App("initials-serve")
 volume = modal.Volume.from_name(VOLUME_NAME, create_if_missing=True, version=2)
 image = (
-    modal.Image.from_registry(IMAGE_TAG)
+    modal.Image.from_registry(
+        IMAGE_TAG,
+        # Modal needs `python` and `pip` on PATH; the upstream vLLM image installs with uv and may ship no pip.
+        setup_dockerfile_commands=[
+            'RUN command -v python || ln -s "$(command -v python3)" /usr/local/bin/python',
+            "RUN python -m pip --version || python -m ensurepip --upgrade"
+            " || (curl -fsSL https://bootstrap.pypa.io/get-pip.py | python - --break-system-packages)",
+        ],
+    )
     .entrypoint([])
     .env(ENV)
     .add_local_dir(str(REPO_ROOT), "/workspace", ignore=IGNORE)

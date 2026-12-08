@@ -11,7 +11,9 @@ from pathlib import Path
 
 import modal
 
-REPO_ROOT = Path(__file__).resolve().parents[3]
+_HERE = Path(__file__).resolve()
+# Locally this file sits in <repo>/competition/initials/scripts/; inside a Modal container it is /root/<name>.py.
+REPO_ROOT = _HERE.parents[3] if len(_HERE.parents) > 3 else Path("/workspace")
 IMAGE_TAG = "public.ecr.aws/whitecircle/halo:hopper-1.3.0"
 VOLUME_NAME = "initials-halo-runs"
 
