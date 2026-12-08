@@ -13,7 +13,5 @@ python scripts/after_training/merge_peft_adapters.py \
   --adapter_dir "$1" \
   --output_dir "$2" \
   --task causal_lm \
-  --dtype bfloat16 \
-  --device_map cuda \
   --base_revision a72c56a64fbff24246ca8ffb44e7e445c1d08631 \
   --streaming

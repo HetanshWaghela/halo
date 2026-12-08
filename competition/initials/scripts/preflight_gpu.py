@@ -227,7 +227,11 @@ def save_reload_merge(args, adapter: Path) -> Path:
     run(["bash", "competition/initials/export/merge.sh", str(adapter), str(merged)], args.repo)
     third = greedy_outputs(args, adapter=None, merged=merged, tag="merged-hf")
     if first != third:
-        fail("B5 merged-output-diff")
+        same = sum(a == b for a, b in zip(first, third, strict=False))
+        for index, (a, b) in enumerate(zip(first, third, strict=False)):
+            if a != b:
+                print(f"merged_diff row={index} adapter={a!r} merged={b!r}", flush=True)
+        fail(f"B5 merged-output-diff {same}/{len(first)} identical")
     print(f"greedy_outputs_identical={len(first)}/{len(first)}")
     passed("B5")
     return merged
