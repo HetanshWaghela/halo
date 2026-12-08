@@ -21,8 +21,12 @@ REPO_ROOT = _HERE.parents[3] if len(_HERE.parents) > 3 else Path("/workspace")
 IMAGE_TAG = "public.ecr.aws/whitecircle/halo:vllm-0.32.0-1.3.0"
 VOLUME_NAME = "initials-halo-runs"
 # The image's own PYTHONPATH carries Halo's vLLM patches, so the checkout goes in front of it, not instead of it.
+SERVE_PYTHONPATH = "/workspace:/opt/vllm_patches:/opt/nccl_compat"
+# Halo's training image ships Modal's client libraries; this one does not, so they go in a separate folder that only
+# Modal's own runtime sees. The vLLM subprocess gets SERVE_PYTHONPATH without it, so nothing shadows vLLM's packages.
+MODAL_CLIENT_DIR = "/opt/modal-client"
 ENV = {
-    "PYTHONPATH": "/workspace:/opt/vllm_patches:/opt/nccl_compat",
+    "PYTHONPATH": f"{SERVE_PYTHONPATH}:{MODAL_CLIENT_DIR}",
     "HF_HOME": "/mnt/halo/hf",
     "TMPDIR": "/mnt/halo/tmp",
 }
@@ -71,6 +75,7 @@ image = (
             'RUN command -v python || ln -s "$(command -v python3)" /usr/local/bin/python',
             "RUN python -m pip --version || python -m ensurepip --upgrade"
             " || (curl -fsSL https://bootstrap.pypa.io/get-pip.py | python - --break-system-packages)",
+            f"RUN python -m pip install --no-cache-dir --target {MODAL_CLIENT_DIR} modal=={modal.__version__}",
         ],
     )
     .entrypoint([])
@@ -96,7 +101,9 @@ def preflight_serve(recipe: str, commit: str, digest: str) -> int:
         "serve",
     ]
     print("command=" + " ".join(command), flush=True)
-    rc = subprocess.run(command, cwd="/workspace").returncode
+    env = os.environ.copy()
+    env["PYTHONPATH"] = SERVE_PYTHONPATH
+    rc = subprocess.run(command, cwd="/workspace", env=env).returncode
     billed = math.ceil(time.time() - start)
     print(f"modal_billed_seconds={billed}", flush=True)
     record = {"recipe": recipe, "commit": commit, "image_digest": digest, "billed_seconds": billed, "returncode": rc}
