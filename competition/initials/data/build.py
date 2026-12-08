@@ -21,11 +21,14 @@ from competition.initials.data.dialogues import (
     iter_soda,
     iter_taskmaster_file,
 )
+from competition.initials.data.general import general_rows_for_cache
 from competition.initials.data.noise import apply_error_rate, apply_noise, stable_int, stable_rng, stable_shuffle
 
 SEED = 42
 MAX_TRAIN_ROWS = 200_000
 HUMAN_TRAIN_ROWS = 150_000
+MAX_TARGET_COPIES = 5
+SODA_MAX_WORDS = 35
 DEV_TARGET_ROWS = 500
 TM3_TARGET_ROWS = 500
 TM2_DEV_TURN_TARGET = 1_500
@@ -182,6 +185,51 @@ def limited_by_hash(rows: list[RowSeed], limit: int, seed: int, label: str) -> l
         return list(rows)
     ordered = sorted(rows, key=lambda row: (stable_int(seed, label, row.key), row.key))
     return ordered[:limit]
+
+
+def word_count(text: str) -> int:
+    return len(normalize_words(text).split())
+
+
+def length_percentiles(rows: list[RowSeed]) -> dict[str, int]:
+    if not rows:
+        return {"p50": 0, "p90": 0, "p99": 0, "max": 0}
+    lengths = sorted(word_count(row.target) for row in rows)
+
+    def nearest_rank(percent: int) -> int:
+        index = (percent * len(lengths) + 99) // 100 - 1
+        return lengths[max(0, index)]
+
+    return {"p50": nearest_rank(50), "p90": nearest_rank(90), "p99": nearest_rank(99), "max": lengths[-1]}
+
+
+def dedupe_and_cap_rows(rows: list[RowSeed], seed: int, label: str) -> tuple[list[RowSeed], dict[str, int]]:
+    """Drop repeated prompt-target pairs, then keep at most five copies of each normalized target."""
+    ordered = sorted(rows, key=lambda row: (stable_int(seed, label, row.key), row.key))
+    seen_pairs = set()
+    target_counts: Counter = Counter()
+    kept = []
+    duplicates = 0
+    capped = 0
+    for row in ordered:
+        pair = (build_prompt(row.history, row.letters), row.target)
+        if pair in seen_pairs:
+            duplicates += 1
+            continue
+        seen_pairs.add(pair)
+        normalized = normalize_words(row.target)
+        if target_counts[normalized] >= MAX_TARGET_COPIES:
+            capped += 1
+            continue
+        target_counts[normalized] += 1
+        kept.append(row)
+    return kept, {
+        "before": len(rows),
+        "after": len(kept),
+        "exact_prompt_target_duplicates_dropped": duplicates,
+        "target_cap_rows_dropped": capped,
+        "unique_normalized_targets": len(target_counts),
+    }
 
 
 def noise_kind(position: int, total: int) -> str:
@@ -404,11 +452,17 @@ def manifest_entry(info: dict, license_name: str, source: str) -> dict:
     }
 
 
-def build(cache: Path, audit_copy: Path | None = None, seed: int = SEED) -> dict:
+def build(
+    cache: Path,
+    audit_copy: Path | None = None,
+    seed: int = SEED,
+    general_fraction: float = 0.05,
+    output_dir: Path | None = None,
+) -> dict:
     lock_path = Path(__file__).with_name("sources.lock")
     lock = json.loads(lock_path.read_text(encoding="utf-8"))
     raw_dir = cache / "raw"
-    processed = cache / "processed"
+    processed = output_dir or cache / "processed"
     processed.mkdir(parents=True, exist_ok=True)
     checked = ensure_source_files(lock, raw_dir)
 
@@ -447,8 +501,12 @@ def build(cache: Path, audit_copy: Path | None = None, seed: int = SEED) -> dict
         )
     )
 
+    human_length_before = length_percentiles(human_rows)
+    human_rows, human_filter = dedupe_and_cap_rows(human_rows, seed, "human-target-cap")
+    human_length_after_filter = length_percentiles(human_rows)
     human_rows_before_cap = len(human_rows)
     human_rows = limited_by_hash(human_rows, HUMAN_TRAIN_ROWS, seed, "human-train-limit")
+    human_length_after_cap = length_percentiles(human_rows)
 
     soda_candidates = collect_rows(
         iter_soda(raw_dir / "soda" / "train.parquet", source_license(lock, "soda"), seed),
@@ -456,10 +514,19 @@ def build(cache: Path, audit_copy: Path | None = None, seed: int = SEED) -> dict
         "train",
         counters,
     )
+    soda_length_before = length_percentiles(soda_candidates)
+    soda_candidates_before_length_filter = len(soda_candidates)
+    soda_candidates = [row for row in soda_candidates if word_count(row.target) <= SODA_MAX_WORDS]
+    soda_over_length_dropped = soda_candidates_before_length_filter - len(soda_candidates)
+    soda_length_after_filter = length_percentiles(soda_candidates)
+    soda_candidates, soda_filter = dedupe_and_cap_rows(soda_candidates, seed, "soda-target-cap")
     soda_limit = min(len(soda_candidates), len(human_rows) // 3)
     soda_rows = limited_by_hash(soda_candidates, soda_limit, seed, "soda-train-limit")
+    soda_length_after_cap = length_percentiles(soda_rows)
 
     train_candidates = [*human_rows, *soda_rows]
+    train_candidates_before_dedup = len(train_candidates)
+    train_candidates, train_filter = dedupe_and_cap_rows(train_candidates, seed, "train-target-cap")
     if len(train_candidates) > MAX_TRAIN_ROWS:
         train_candidates = limited_by_hash(train_candidates, MAX_TRAIN_ROWS, seed, "train-limit")
     training_texts = set()
@@ -481,6 +548,31 @@ def build(cache: Path, audit_copy: Path | None = None, seed: int = SEED) -> dict
     pilot5_indices = sorted(pilot_order[: min(5_000, train_line_count)])
     pilot5_info = copy_selected_lines(processed / "train.jsonl", processed / "pilot-5k.jsonl", pilot5_indices)
     pilot25_info = copy_selected_lines(processed / "train.jsonl", processed / "pilot-25k.jsonl", pilot25_indices)
+
+    if not 0 <= general_fraction < 1:
+        raise ValueError("--general-fraction must be at least 0 and less than 1")
+    general_target_rows = (
+        int(train_info["rows"] * general_fraction / (1 - general_fraction)) if general_fraction else 0
+    )
+    general_rows, general_stats = general_rows_for_cache(
+        [raw_dir / "general" / "oasst1-train.parquet", raw_dir / "general" / "oasst1-validation.parquet"],
+        Path(__file__).with_name("general_prompts.jsonl"),
+        general_target_rows,
+        seed,
+    )
+    general_info = write_rows(processed / "general.jsonl", general_rows)
+    requested_pilot_rows = (
+        int(pilot5_info["rows"] * general_fraction / (1 - general_fraction)) if general_fraction else 0
+    )
+    mixture_scaled_rows = (
+        round(pilot5_info["rows"] * general_info["rows"] / train_info["rows"]) if train_info["rows"] else 0
+    )
+    general_pilot_target = min(requested_pilot_rows, mixture_scaled_rows)
+    general_pilot_indices = list(range(min(general_pilot_target, general_info["rows"])))
+    general_pilot_info = copy_selected_lines(
+        processed / "general.jsonl", processed / "general-pilot.jsonl", general_pilot_indices
+    )
+
     audit_info = None
     if audit_copy is not None:
         audit_indices = sorted(
@@ -570,6 +662,8 @@ def build(cache: Path, audit_copy: Path | None = None, seed: int = SEED) -> dict
         "train": train_info,
         "pilot-5k": pilot5_info,
         "pilot-25k": pilot25_info,
+        "general": general_info,
+        "general-pilot": general_pilot_info,
         **panel_infos,
         **noisy_infos,
     }
@@ -580,6 +674,8 @@ def build(cache: Path, audit_copy: Path | None = None, seed: int = SEED) -> dict
     for row in train_rows:
         counts[row["meta"]["source"]]["train"] += 1
         noise_counts[row["meta"]["noise"]] += 1
+    for row in general_rows:
+        counts[row["meta"]["source"]]["train"] += 1
     for row in dev_rows:
         counts[row["meta"]["source"]]["dev"] += 1
     for row, wording, near, _ in base_test_rows:
@@ -592,6 +688,8 @@ def build(cache: Path, audit_copy: Path | None = None, seed: int = SEED) -> dict
         "train": "mixed",
         "pilot-5k": "mixed",
         "pilot-25k": "mixed",
+        "general": source_license(lock, "openassistant-oasst1"),
+        "general-pilot": source_license(lock, "openassistant-oasst1"),
         "dev": tm2_license,
         "taskmaster1-test": tm1_license,
         "taskmaster3-test": tm3_license,
@@ -614,6 +712,34 @@ def build(cache: Path, audit_copy: Path | None = None, seed: int = SEED) -> dict
             "taskmaster2_dev_scenarios": sorted(dev_scenarios),
             "soda_rows_before_cap": len(soda_candidates),
             "human_rows_before_cap": human_rows_before_cap,
+            "human_rows_before_dedup": human_filter["before"],
+            "human_rows_after_dedup_cap": human_filter["after"],
+            "human_exact_prompt_target_duplicates_dropped": human_filter["exact_prompt_target_duplicates_dropped"],
+            "human_target_cap_rows_dropped": human_filter["target_cap_rows_dropped"],
+            "human_unique_normalized_targets_after_cap": human_filter["unique_normalized_targets"],
+            "human_target_words_before": human_length_before,
+            "human_target_words_after_dedup_cap": human_length_after_filter,
+            "human_target_words_after_cap": human_length_after_cap,
+            "soda_rows_before_length_filter": soda_candidates_before_length_filter,
+            "soda_rows_over_35_words_dropped": soda_over_length_dropped,
+            "soda_exact_prompt_target_duplicates_dropped": soda_filter["exact_prompt_target_duplicates_dropped"],
+            "soda_target_cap_rows_dropped": soda_filter["target_cap_rows_dropped"],
+            "soda_unique_normalized_targets_after_cap": soda_filter["unique_normalized_targets"],
+            "train_rows_before_final_dedup_cap": train_candidates_before_dedup,
+            "train_exact_prompt_target_duplicates_dropped": train_filter["exact_prompt_target_duplicates_dropped"],
+            "train_target_cap_rows_dropped": train_filter["target_cap_rows_dropped"],
+            "train_unique_normalized_targets_after_cap": train_filter["unique_normalized_targets"],
+            "soda_target_words_before": soda_length_before,
+            "soda_target_words_after_length_filter": soda_length_after_filter,
+            "soda_target_words_after_cap": soda_length_after_cap,
+            "general_rows_requested": general_target_rows,
+            "general_rows_written": general_info["rows"],
+            "general_rows_shortfall": max(0, general_target_rows - general_info["rows"]),
+            "general_pilot_rows_requested": requested_pilot_rows,
+            "general_fraction_of_main_mixture": (
+                general_info["rows"] / (train_info["rows"] + general_info["rows"]) if general_info["rows"] else 0.0
+            ),
+            "general_selection": general_stats,
         },
         "limits": {
             "max_train_rows": MAX_TRAIN_ROWS,
@@ -637,13 +763,20 @@ def main() -> None:
     parser.add_argument("--cache", required=True, type=Path, help="cache directory outside the repository")
     parser.add_argument("--audit-copy", type=Path, default=None, help="optional path for 200 training rows")
     parser.add_argument("--seed", type=int, default=SEED)
+    parser.add_argument("--general-fraction", type=float, default=0.05)
+    parser.add_argument(
+        "--output", type=Path, default=None, help="processed output directory; defaults to CACHE/processed"
+    )
     args = parser.parse_args()
-    manifest = build(args.cache, args.audit_copy, args.seed)
+    manifest = build(args.cache, args.audit_copy, args.seed, args.general_fraction, args.output)
     counts = manifest["counts"]["rows_by_source_split"]
     for source in sorted(counts):
         for split in sorted(counts[source]):
             print(f"rows {source} {split} {counts[source][split]}")
     print(f"taskmaster2 movie dialogues excluded {manifest['counts']['taskmaster2_movie_dialogues_excluded']}")
+    shortfall = manifest["counts"]["general_rows_shortfall"]
+    if shortfall:
+        print(f"general rows shortfall {shortfall} below requested fraction")
     for name, entry in sorted(manifest["splits"].items()):
         print(f"file {name} rows={entry['rows']} sha256={entry['sha256']}")
     print(f"manifest_sha256 {manifest['manifest_sha256']}")

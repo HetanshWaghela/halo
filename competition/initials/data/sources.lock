@@ -268,6 +268,28 @@
       "revision": "fe0c8e65cfcd8462bd33c86e35f21addc84ca82b",
       "role": "train"
     },
+    "openassistant-oasst1": {
+      "files": [
+        {
+          "bytes": 39516251,
+          "path": "general/oasst1-train.parquet",
+          "sha256": "bbfadf5ed1278ba2208c837fdcad865adf65f5df55d80abadab2745db13fcb5e",
+          "url": "https://huggingface.co/datasets/OpenAssistant/oasst1/resolve/fdf72ae0827c1cda404aff25b6603abec9e3399b/data/train-00000-of-00001-b42a775f407cee45.parquet"
+        },
+        {
+          "bytes": 2080179,
+          "path": "general/oasst1-validation.parquet",
+          "sha256": "24002597bb13a7edd42d92f773762f25e285f72c31a70449393d0ded1dc7b416",
+          "url": "https://huggingface.co/datasets/OpenAssistant/oasst1/resolve/fdf72ae0827c1cda404aff25b6603abec9e3399b/data/validation-00000-of-00001-134b8fd0c89408b6.parquet"
+        }
+      ],
+      "license": "Apache-2.0",
+      "license_finding": "The dataset card and repository license state Apache License 2.0.",
+      "license_text_location": "LICENSE in the pinned Hugging Face dataset revision",
+      "notes": "English single-turn top-ranked human assistant replies are used for general-skills training rows; Spanish rows are evaluation-only through the Spanish card build.",
+      "revision": "fdf72ae0827c1cda404aff25b6603abec9e3399b",
+      "role": "general-train"
+    },
     "personachat": {
       "files": [
         {

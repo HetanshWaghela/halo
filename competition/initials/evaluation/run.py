@@ -9,9 +9,11 @@ import time
 from pathlib import Path
 from typing import Any
 
-os.environ.setdefault("HF_HUB_OFFLINE", "1")
-os.environ.setdefault("TRANSFORMERS_OFFLINE", "1")
-os.environ.setdefault("HF_DATASETS_OFFLINE", "1")
+if os.environ.get("INITIALS_OFFLINE") == "1":
+    # Only for runs whose model files are already cached; a clean image must be free to download them.
+    os.environ.setdefault("HF_HUB_OFFLINE", "1")
+    os.environ.setdefault("TRANSFORMERS_OFFLINE", "1")
+    os.environ.setdefault("HF_DATASETS_OFFLINE", "1")
 
 from .client import ChatClient, completion_texts
 from .jsonl import read_jsonl, sha256_file, sha256_text, write_json, write_jsonl

@@ -14,7 +14,6 @@ import modal
 REPO_ROOT = Path(__file__).resolve().parents[3]
 IMAGE_TAG = "public.ecr.aws/whitecircle/halo:hopper-1.3.0"
 VOLUME_NAME = "initials-halo-runs"
-PROCESSED_DATA_DIR = "/mnt/halo/data/processed"
 
 
 def repo_commit() -> str:
@@ -67,6 +66,7 @@ image = (
             "HF_DATASETS_CACHE": "/mnt/halo/hf/datasets",
             "TMPDIR": "/mnt/halo/tmp",
             "HALO_DATA_ROOT": "/mnt/halo",
+            "INITIALS_DATA_CACHE": "/mnt/halo/data-cache",
         }
     )
 )
@@ -92,6 +92,33 @@ def run_checked(command: list[str], workdir: str = "/workspace") -> int:
     return subprocess.run(command, cwd=workdir).returncode
 
 
+def rebuild_data() -> None:
+    rc = run_checked(
+        [
+            "python",
+            "-m",
+            "competition.initials.data.build",
+            "--cache",
+            "/mnt/halo/data-cache",
+            "--output",
+            "/workspace/competition/initials/data/processed",
+        ]
+    )
+    if rc:
+        raise RuntimeError(f"data rebuild exited {rc}")
+
+
+def link_checkpoints(commit: str) -> Path:
+    """Point the recipes' checkpoint folder at the run volume, so a crash keeps every saved step."""
+    target = Path("/mnt/halo/checkpoints") / commit[:12]
+    target.mkdir(parents=True, exist_ok=True)
+    link = Path("/tmp/initials-checkpoints")
+    if link.is_symlink() or link.exists():
+        link.unlink()
+    link.symlink_to(target, target_is_directory=True)
+    return target
+
+
 @app.function(image=image, gpu="H100", volumes={"/mnt/halo": volume}, timeout=24 * 3600)
 def train(recipe: str, commit: str, digest: str) -> int:
     start = time.time()
@@ -99,8 +126,8 @@ def train(recipe: str, commit: str, digest: str) -> int:
         (Path("/mnt/halo") / subdir).mkdir(parents=True, exist_ok=True)
     os.chdir("/workspace")
     print_identity(commit, digest)
-    if not Path(PROCESSED_DATA_DIR).is_dir():
-        raise FileNotFoundError(f"processed data is not in the run volume at {PROCESSED_DATA_DIR}")
+    checkpoints = link_checkpoints(commit)
+    print(f"checkpoints={checkpoints}", flush=True)
     rc = run_checked(["bash", "competition/initials/scripts/train.sh", recipe])
     elapsed = time.time() - start
     billed = math.ceil(elapsed)
@@ -119,8 +146,9 @@ def preflight(recipe: str, data: str, commit: str, digest: str) -> int:
         (Path("/mnt/halo") / subdir).mkdir(parents=True, exist_ok=True)
     os.chdir("/workspace")
     print_identity(commit, digest)
+    rebuild_data()
     if not Path(data).is_file():
-        raise FileNotFoundError(f"processed data file is not in the run volume: {data}")
+        raise FileNotFoundError(f"processed data file is missing after rebuild: {data}")
     rc = run_checked(
         [
             "python",
@@ -148,7 +176,7 @@ def preflight(recipe: str, data: str, commit: str, digest: str) -> int:
 @app.local_entrypoint()
 def main(
     recipe: str = "competition/initials/recipes/pilot.yaml",
-    data: str = f"{PROCESSED_DATA_DIR}/pilot-5k.jsonl",
+    data: str = "competition/initials/data/processed/pilot-5k.jsonl",
     mode: str = "preflight",
 ) -> None:
     commit = repo_commit()

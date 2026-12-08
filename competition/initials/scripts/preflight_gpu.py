@@ -30,6 +30,15 @@ def passed(name: str, detail: str = "") -> None:
     print(f"{name} PASS{suffix}", flush=True)
 
 
+def reject_render_mismatch(output: str) -> None:
+    if "generation prompt opens a reply" in output or "reply it renders for training opens" in output:
+        fail("B10 render-mismatch-warning")
+
+
+def thinking_payload_off(text: str) -> bool:
+    return '"chat_template_kwargs"' in text and '"enable_thinking": False' in text
+
+
 def run(command: list[str], cwd: Path, timeout: int | None = None) -> subprocess.CompletedProcess:
     print("run=" + " ".join(command), flush=True)
     result = subprocess.run(command, cwd=cwd, text=True, capture_output=True, timeout=timeout)
@@ -169,7 +178,8 @@ def train_overfit(args) -> Path:
     data = write_overfit_data(args)
     recipe = tune_recipe(args, data)
     before = time.time()
-    run(["python", "scripts/training/sft.py", str(recipe)], args.repo)
+    result = run(["python", "scripts/training/sft.py", str(recipe)], args.repo)
+    reject_render_mismatch(result.stdout + result.stderr)
     (args.work_dir / "train-seconds.txt").write_text(f"{time.time() - before:.3f}\n")
     output = Path(yaml.safe_load(recipe.read_text())["output_dir"])
     candidates = sorted(output.glob("checkpoint-*"), key=lambda p: int(p.name.rsplit("-", 1)[1]))
@@ -194,6 +204,7 @@ def greedy_outputs(args, adapter: Path | None, merged: Path | None, tag: str) ->
 
 def overfit_check(args) -> Path:
     adapter = train_overfit(args)
+    passed("B10", "no-render-mismatch-warning")
     outputs = greedy_outputs(args, adapter=adapter, merged=None, tag="adapter")
     rows = [json.loads(line) for line in (args.work_dir / "overfit-16.jsonl").read_text().splitlines()]
     targets = [row["messages"][-1]["content"].strip() for row in rows]
@@ -279,8 +290,12 @@ def vllm_check(args, adapter: Path, merged: Path) -> None:
                     data=json.dumps(payload).encode(),
                     headers={"Content-Type": "application/json"},
                 )
+                if payload["chat_template_kwargs"].get("enable_thinking") is not False:
+                    fail("B11 vllm-thinking-enabled")
                 data = json.load(urllib.request.urlopen(request, timeout=60))
                 outputs.append(data["choices"][0]["message"]["content"])
+            if any("<|think|>" in output or "<think>" in output for output in outputs):
+                fail(f"B11 vllm-thinking-visible-{name}")
             results[name] = outputs
         finally:
             proc.terminate()
@@ -295,6 +310,35 @@ def vllm_check(args, adapter: Path, merged: Path) -> None:
         fail(f"B6b vllm-parity {same}/16")
     passed("B6")
     passed("B6b")
+
+
+def thinking_off_check(args) -> None:
+    cfg = yaml.safe_load(args.recipe.read_text())
+    if cfg.get("interleaved_thinking", False) is not False:
+        fail("B11 training-interleaved-thinking")
+    from transformers import AutoTokenizer  # noqa: PLC0415 - the GPU image carries transformers
+
+    tokenizer = AutoTokenizer.from_pretrained(MODEL, revision=REVISION)
+    row = json.loads((args.work_dir / "overfit-16.jsonl").read_text().splitlines()[0])
+    messages = row["messages"]
+    default_render = tokenizer.apply_chat_template(messages, tokenize=False, add_generation_prompt=False)
+    off_render = tokenizer.apply_chat_template(
+        messages, tokenize=False, add_generation_prompt=False, enable_thinking=False
+    )
+    if default_render != off_render or "<|think|>" in default_render:
+        fail("B11 training-thinking-render")
+    checked = []
+    for relative in (
+        "competition/initials/evaluation/run.py",
+        "competition/initials/evaluation/general.py",
+        "competition/initials/integrations/fewkeys/initials_client.py",
+        "competition/initials/export/parity.py",
+    ):
+        text = (args.repo / relative).read_text(encoding="utf-8")
+        if not thinking_payload_off(text):
+            fail(f"B11 thinking-payload-missing {relative}")
+        checked.append(relative.rsplit("/", 1)[-1])
+    passed("B11", "thinking-off " + ",".join(checked))
 
 
 def throughput_check(args) -> None:
@@ -336,7 +380,7 @@ def labels_check(args) -> None:
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--recipe", type=Path, default=Path("competition/initials/recipes/pilot.yaml"))
-    parser.add_argument("--data", type=Path, default=Path("competition/initials/data/pilot-5k.jsonl"))
+    parser.add_argument("--data", type=Path, default=Path("competition/initials/data/processed/pilot-5k.jsonl"))
     parser.add_argument("--work-dir", type=Path, default=Path("/tmp/initials-preflight"))
     parser.add_argument("--image-digest", default=os.environ.get("INITIALS_IMAGE_DIGEST", "unknown"))
     parser.add_argument("--require-fix", action="store_true")
@@ -351,6 +395,7 @@ def main() -> int:
     adapter = overfit_check(args)
     merged = save_reload_merge(args, adapter)
     vllm_check(args, adapter, merged)
+    thinking_off_check(args)
     throughput_check(args)
     cfg = yaml.safe_load(args.recipe.read_text())
     if cfg.get("packing") is not False or cfg.get("padding_free") is not False:

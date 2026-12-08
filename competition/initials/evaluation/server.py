@@ -103,7 +103,9 @@ def managed_server(
     stdout_path = output_dir / "server.stdout.log"
     stderr_path = output_dir / "server.stderr.log"
     env = os.environ.copy()
-    env.update({"HF_HUB_OFFLINE": "1", "TRANSFORMERS_OFFLINE": "1", "HF_DATASETS_OFFLINE": "1"})
+    if os.environ.get("INITIALS_OFFLINE") == "1":
+        # Only for runs whose model files are already cached; a clean image must be free to download them.
+        env.update({"HF_HUB_OFFLINE": "1", "TRANSFORMERS_OFFLINE": "1", "HF_DATASETS_OFFLINE": "1"})
     with open(stdout_path, "wb") as stdout, open(stderr_path, "wb") as stderr:
         process = subprocess.Popen(command, stdout=stdout, stderr=stderr, env=env)
         url = f"http://127.0.0.1:{port}"

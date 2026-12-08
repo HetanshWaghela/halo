@@ -3,7 +3,8 @@ model_name_or_path: nvidia/NVIDIA-Nemotron-3.5-Bolt-E2B-BF16
 model_revision: a72c56a64fbff24246ca8ffb44e7e445c1d08631
 
 dataset:
-- /mnt/halo/data/processed/pilot-5k.jsonl
+- competition/initials/data/processed/pilot-5k.jsonl
+- competition/initials/data/processed/general-pilot.jsonl
 conversation_field: messages
 train_on_completions_only: true
 assistant_message_template: "<|turn>model\n"
@@ -30,10 +31,10 @@ seed: 42
 data_seed: 42
 
 save_strategy: steps
-save_steps: 500
-save_total_limit: 4
+save_steps: 75
+save_total_limit: 5
 save_only_model: false
-output_dir: checkpoints/initials-pilot
+output_dir: /tmp/initials-checkpoints/initials-pilot
 eval_strategy: "no"
 
 logging_steps: 1

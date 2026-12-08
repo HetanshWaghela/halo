@@ -8,7 +8,8 @@ This directory builds training and evaluation rows from public dialogue and mess
 - **Persona-Chat**, ParlAI upstream, CC BY 4.0. The file `train_both_original.txt` inside the pinned archive is used. Numbered exchange lines are converted to alternating turns. Persona description lines are not written as conversation turns.
 - **MultiWOZ 2.2**, Apache 2.0 by the dataset card; the upstream repository also carries an MIT license file. Both readings are recorded in `sources.lock`. The upstream train shards are used. User turns are the writer turns; service combinations are retained as scenario metadata.
 - **Vertanen and Kristensson "imagine" corpus**, CC BY 4.0. Only `sent_train_aac.txt` is used for training. Each message has no conversation history.
-- **SODA**, AllenAI, CC BY 4.0. A deterministic subset of the train split is used and capped at one quarter of the final training rows. Speaker names are reduced to writer and partner roles.
+- **SODA**, AllenAI, CC BY 4.0. A deterministic subset of the train split is used and capped at one quarter of the final training rows. Speaker names are reduced to writer and partner roles. Rows with targets over 35 scorer-normalized words are excluded.
+- **OpenAssistant oasst1**, Apache 2.0. English, non-deleted, human-written rank-0 assistant replies to root prompter messages are written to `general.jsonl` for general-skills training. Replies are limited to about 300 whitespace-delimited words. Rows are checked against the held-out general prompts and the Spanish evaluation trees.
 
 ## Evaluation-only text
 
@@ -26,7 +27,7 @@ This directory builds training and evaluation rows from public dialogue and mess
 
 ## Transformations
 
-The target text is otherwise unchanged. Each row stores the source, licence, dialogue group, split, clean letters, applied input noise, wording label and panel. Training input noise is deterministic: 65% clean, 20% one neighbouring-key, skipped-letter or doubled-letter error, and 15% an extra letter or one spelled-out word. Test copies at 3%, 7% and 13% per-letter error rates are separate files. Punctuation and casing are not corrected.
+The target text is otherwise unchanged. Each first-letter row stores the source, licence, dialogue group, split, clean letters, applied input noise, wording label and panel. Training input noise is deterministic: 65% clean, 20% one neighbouring-key, skipped-letter or doubled-letter error, and 15% an extra letter or one spelled-out word. Test copies at 3%, 7% and 13% per-letter error rates are separate files. Punctuation and casing are not corrected. Exact prompt-target duplicates are removed and each scorer-normalized target is limited to five copies in the training build.
 
 Rows marked `repeated` exactly match training text after lowercasing, punctuation removal and whitespace collapsing. Rows marked `new` do not. Near duplicates use token Jaccard similarity of at least 0.8 against training text.
 
