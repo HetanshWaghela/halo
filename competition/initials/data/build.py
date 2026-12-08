@@ -4,7 +4,9 @@ import argparse
 import hashlib
 import json
 import shutil
+import time
 import unicodedata
+import urllib.error
 import urllib.request
 from collections import Counter, defaultdict
 from collections.abc import Iterable, Iterator
@@ -72,13 +74,28 @@ def sha256_file(path: Path) -> str:
     return digest.hexdigest()
 
 
-def download(url: str, target: Path) -> None:
+def download(url: str, target: Path, attempts: int = 6) -> None:
+    """Download one source file, retrying server errors and dropped connections with backoff."""
     target.parent.mkdir(parents=True, exist_ok=True)
     temporary = target.with_name(target.name + ".part")
     request = urllib.request.Request(url, headers={"User-Agent": "halo-data-builder/1.0"})
-    with urllib.request.urlopen(request, timeout=180.0) as response, open(temporary, "wb") as handle:
-        shutil.copyfileobj(response, handle, length=1024 * 1024)
-    temporary.replace(target)
+    for attempt in range(1, attempts + 1):
+        try:
+            with urllib.request.urlopen(request, timeout=180.0) as response, open(temporary, "wb") as handle:
+                shutil.copyfileobj(response, handle, length=1024 * 1024)
+            temporary.replace(target)
+            return
+        except urllib.error.HTTPError as error:
+            if (error.code < 500 and error.code != 429) or attempt == attempts:
+                raise
+            reason = f"HTTP {error.code}"
+        except (urllib.error.URLError, TimeoutError, ConnectionError) as error:
+            if attempt == attempts:
+                raise
+            reason = type(error).__name__
+        wait = min(60, 2**attempt)
+        print(f"retrying {url} after {reason} (attempt {attempt} of {attempts}, waiting {wait}s)", flush=True)
+        time.sleep(wait)
 
 
 def ensure_source_files(lock: dict, raw_dir: Path) -> int:
