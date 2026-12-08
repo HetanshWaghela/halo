@@ -134,6 +134,35 @@ class Handler(BaseHTTPRequestHandler):
             return
         with self.state.lock:
             self.state.requests.append(payload)
+        if payload.get("tools"):
+            function = payload["tools"][0].get("function", {}) if payload.get("tools") else {}
+            arguments = json.dumps({}, separators=(",", ":"))
+            response = {
+                "id": "chatcmpl-mock",
+                "object": "chat.completion",
+                "created": 0,
+                "model": str(payload.get("model", "mock")),
+                "choices": [
+                    {
+                        "index": 0,
+                        "message": {
+                            "role": "assistant",
+                            "content": "",
+                            "tool_calls": [
+                                {
+                                    "id": "call-mock",
+                                    "type": "function",
+                                    "function": {"name": function.get("name", ""), "arguments": arguments},
+                                }
+                            ],
+                        },
+                        "finish_reason": "tool_calls",
+                    }
+                ],
+                "usage": {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0},
+            }
+            self._send(200, response)
+            return
         texts = draw_texts(payload)
         response = {
             "id": "chatcmpl-mock",

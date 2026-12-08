@@ -57,35 +57,41 @@
           "path": "general/gsm8k-README.md",
           "sha256": "a17e882503578c9e324560630e31017617714ee025c87cf4fea6fd916895f3c1",
           "url": "https://huggingface.co/datasets/openai/gsm8k/resolve/740312add88f781978c0658806c59bc2815b9866/README.md"
+        },
+        {
+          "bytes": 419088,
+          "path": "general/gsm8k-test.parquet",
+          "sha256": "ee7b8da9e381df27b9e3f7758a159ab2bdaa4dbaa910546cbbc47e0cb44e4f59",
+          "url": "https://huggingface.co/datasets/openai/gsm8k/resolve/740312add88f781978c0658806c59bc2815b9866/main/test-00000-of-00001.parquet"
         }
       ],
       "license": "MIT",
       "license_finding": "The dataset card declares mit.",
       "license_text_location": "README.md license field in the pinned dataset revision; full text at https://opensource.org/license/mit",
-      "notes": "One hundred training questions are adapted as arithmetic prompts.",
+      "notes": "One hundred test questions are used with a numeric-only instruction, and fifty variants omit that instruction.",
       "revision": "740312add88f781978c0658806c59bc2815b9866",
       "role": "general-prompts"
     },
-    "general-h4-instructions": {
+    "general-ifeval": {
       "files": [
         {
-          "bytes": 461234,
-          "path": "general/h4-step3-eval.jsonl",
-          "sha256": "0111856e00a8cb645ed7e21b826930185a1416046d3f0468e0cc0f4de5397021",
-          "url": "https://huggingface.co/datasets/HuggingFaceH4/instruction-dataset/resolve/fc50699d275ed86a072f1166f7390473176719fd/step3-eval.jsonl"
+          "bytes": 207111,
+          "path": "general/ifeval-input.jsonl",
+          "sha256": "6a85310ca8ce15eff755aa08a3a4ff931c7e273e7515ebb3c492ea85fd8288f2",
+          "url": "https://huggingface.co/datasets/google/IFEval/resolve/966cd89545d6b6acfd7638bc708b98261ca58e84/ifeval_input_data.jsonl"
         },
         {
-          "bytes": 199,
-          "path": "general/h4-instruction-README.md",
-          "sha256": "3d22f6ea4825ae457158a866ad9cf8ecda23e367478fd00b5edd0e370923e8c9",
-          "url": "https://huggingface.co/datasets/HuggingFaceH4/instruction-dataset/resolve/fc50699d275ed86a072f1166f7390473176719fd/README.md"
+          "bytes": 5523,
+          "path": "general/ifeval-README.md",
+          "sha256": "c3e2d7da8286ae27649f526e3153cc72f071c21a6a7702d06f09cef5f9c114f1",
+          "url": "https://huggingface.co/datasets/google/IFEval/resolve/966cd89545d6b6acfd7638bc708b98261ca58e84/README.md"
         }
       ],
       "license": "Apache-2.0",
       "license_finding": "The dataset card declares apache-2.0.",
       "license_text_location": "README.md license field in the pinned dataset revision; full text at https://www.apache.org/licenses/LICENSE-2.0",
-      "notes": "One hundred human-written instruction prompts are used; reference completions are not copied.",
-      "revision": "fc50699d275ed86a072f1166f7390473176719fd",
+      "notes": "One hundred prompts whose constraints are all implemented by the deterministic checker.",
+      "revision": "966cd89545d6b6acfd7638bc708b98261ca58e84",
       "role": "general-prompts"
     },
     "general-qasc": {
@@ -101,12 +107,18 @@
           "path": "general/qasc-README.md",
           "sha256": "c90ae4776b98cd6fc0a22558784c43b07e1f0b00a090dda99797d6b6efab4a3e",
           "url": "https://huggingface.co/datasets/allenai/qasc/resolve/a34ba204eb9a33b919c10cc08f4f1c8dae5ec070/README.md"
+        },
+        {
+          "bytes": 223553,
+          "path": "general/qasc-validation.parquet",
+          "sha256": "d1ae34ae13c5fce2c55305372c203c6cdb789728d0d7e5ea2956d55bc33f40ae",
+          "url": "https://huggingface.co/datasets/allenai/qasc/resolve/a34ba204eb9a33b919c10cc08f4f1c8dae5ec070/data/validation-00000-of-00001.parquet"
         }
       ],
       "license": "CC-BY-4.0",
       "license_finding": "The dataset card declares cc-by-4.0 and its licensing section says the dataset is released under CC BY 4.0.",
       "license_text_location": "README.md license field and licensing section in the pinned dataset revision; full text at https://creativecommons.org/licenses/by/4.0/",
-      "notes": "One hundred train questions are reformatted as short-knowledge prompts; answer keys are not copied.",
+      "notes": "One hundred validation questions are used with the gold answer text as a containment check.",
       "revision": "a34ba204eb9a33b919c10cc08f4f1c8dae5ec070",
       "role": "general-prompts"
     },
@@ -268,6 +280,34 @@
       "revision": "fe0c8e65cfcd8462bd33c86e35f21addc84ca82b",
       "role": "train"
     },
+    "nemotron-tokenizer": {
+      "files": [
+        {
+          "bytes": 32169626,
+          "path": "nemotron-tokenizer/tokenizer.json",
+          "sha256": "cc8d3a0ce36466ccc1278bf987df5f71db1719b9ca6b4118264f45cb627bfe0f",
+          "url": "https://huggingface.co/nvidia/NVIDIA-Nemotron-3.5-Bolt-E2B-BF16/resolve/a72c56a64fbff24246ca8ffb44e7e445c1d08631/tokenizer.json"
+        },
+        {
+          "bytes": 20555,
+          "path": "nemotron-tokenizer/chat_template.jinja",
+          "sha256": "eb6e372b1e1dbdb3782d3c264a292afb446df162d3afaed6a8d7052c570fb571",
+          "url": "https://huggingface.co/nvidia/NVIDIA-Nemotron-3.5-Bolt-E2B-BF16/resolve/a72c56a64fbff24246ca8ffb44e7e445c1d08631/chat_template.jinja"
+        },
+        {
+          "bytes": 23132,
+          "path": "nemotron-tokenizer/tokenizer_config.json",
+          "sha256": "c18e76268a8eaaf3a0014531eeb294f7651272bc89a3941e7577af130b3ad7ee",
+          "url": "https://huggingface.co/nvidia/NVIDIA-Nemotron-3.5-Bolt-E2B-BF16/resolve/a72c56a64fbff24246ca8ffb44e7e445c1d08631/tokenizer_config.json"
+        }
+      ],
+      "license": "NVIDIA Open Model License",
+      "license_finding": "The model repository distributes these tokenizer artifacts at the pinned revision.",
+      "license_text_location": "Pinned model revision README and license files on the model page",
+      "notes": "Tokenizer and chat template used only to count rendered training rows against max_length=1024.",
+      "revision": "a72c56a64fbff24246ca8ffb44e7e445c1d08631",
+      "role": "tokenizer"
+    },
     "openassistant-oasst1": {
       "files": [
         {
@@ -286,8 +326,36 @@
       "license": "Apache-2.0",
       "license_finding": "The dataset card and repository license state Apache License 2.0.",
       "license_text_location": "LICENSE in the pinned Hugging Face dataset revision",
-      "notes": "English single-turn top-ranked human assistant replies are used for general-skills training rows; Spanish rows are evaluation-only through the Spanish card build.",
+      "notes": "Not a training source. Read only to reproduce the Spanish card tree selection so oasst2 training rows can exclude those trees.",
       "revision": "fdf72ae0827c1cda404aff25b6603abec9e3399b",
+      "role": "spanish-disjointness"
+    },
+    "openassistant-oasst2": {
+      "files": [
+        {
+          "bytes": 63494018,
+          "path": "general/oasst2-train.parquet",
+          "sha256": "9638227b41b0a4fb69afa5d5c4b52e3fb6abfd56c9870d81bae32c9981e769b1",
+          "url": "https://huggingface.co/datasets/OpenAssistant/oasst2/resolve/179dd21fc55192153d94adb0e0ce8f69e222bf75/data/train-00000-of-00001-88ba0162028a73fc.parquet"
+        },
+        {
+          "bytes": 3180111,
+          "path": "general/oasst2-validation.parquet",
+          "sha256": "fd46c63babc0756909a957ee40975bcf5610d58c5d1ab5ff2c57c0f57be1f273",
+          "url": "https://huggingface.co/datasets/OpenAssistant/oasst2/resolve/179dd21fc55192153d94adb0e0ce8f69e222bf75/data/validation-00000-of-00001-1deeef95c3248fe0.parquet"
+        },
+        {
+          "bytes": 10606,
+          "path": "general/oasst2-README.md",
+          "sha256": "52bd472cf3cae04a4b21ecd5316f929741c47d991d4763b041c3a94de072dc31",
+          "url": "https://huggingface.co/datasets/OpenAssistant/oasst2/resolve/179dd21fc55192153d94adb0e0ce8f69e222bf75/README.md"
+        }
+      ],
+      "license": "Apache-2.0",
+      "license_finding": "The dataset card declares apache-2.0.",
+      "license_text_location": "README.md license field in the pinned dataset revision; full text at https://www.apache.org/licenses/LICENSE-2.0",
+      "notes": "English human-written review-passed messages. Rank-0 first replies are used first, then rank-0 second-turn replies with context, then rank-1 first replies. Rows with any detoxify score at or above 0.5 or rendered length over 1024 tokens are excluded.",
+      "revision": "179dd21fc55192153d94adb0e0ce8f69e222bf75",
       "role": "general-train"
     },
     "personachat": {

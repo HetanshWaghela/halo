@@ -23,6 +23,19 @@ class PickCheckpointTest(unittest.TestCase):
         self.assertEqual([75, 150, 225], [row["step"] for row in ranked])
         self.assertEqual([1, 2, 3], [row["rank"] for row in ranked])
 
+    def test_failed_general_gate_ranks_last(self):
+        rows = [
+            {"step": 75, "exact_words@1": {"rate": 0.0}, "exact_words@3": {"hits": 1, "rate": 0.5}},
+            {
+                "step": 150,
+                "exact_words@1": {"rate": 1.0},
+                "exact_words@3": {"hits": 2, "rate": 1.0},
+                "general_rejected": True,
+            },
+        ]
+        ranked = rank_results(rows)
+        self.assertEqual([75, 150], [row["step"] for row in ranked])
+
 
 if __name__ == "__main__":
     unittest.main()

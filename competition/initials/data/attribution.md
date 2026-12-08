@@ -9,7 +9,7 @@ This directory builds training and evaluation rows from public dialogue and mess
 - **MultiWOZ 2.2**, Apache 2.0 by the dataset card; the upstream repository also carries an MIT license file. Both readings are recorded in `sources.lock`. The upstream train shards are used. User turns are the writer turns; service combinations are retained as scenario metadata.
 - **Vertanen and Kristensson "imagine" corpus**, CC BY 4.0. Only `sent_train_aac.txt` is used for training. Each message has no conversation history.
 - **SODA**, AllenAI, CC BY 4.0. A deterministic subset of the train split is used and capped at one quarter of the final training rows. Speaker names are reduced to writer and partner roles. Rows with targets over 35 scorer-normalized words are excluded.
-- **OpenAssistant oasst1**, Apache 2.0. English, non-deleted, human-written rank-0 assistant replies to root prompter messages are written to `general.jsonl` for general-skills training. Replies are limited to about 300 whitespace-delimited words. Rows are checked against the held-out general prompts and the Spanish evaluation trees.
+- **OpenAssistant oasst2**, Apache 2.0. English, non-deleted, human-written, review-passed messages are written to `general.jsonl` for general-skills training. Rank-0 first replies are selected first, then rank-0 second-turn replies with their earlier turns as context, then rank-1 first replies. Replies are limited to 300 whitespace-delimited words. Rows are dropped when any message in the chain has a detoxify score of at least 0.5 or the rendered conversation exceeds the recipe length of 1024 tokens. Rows are checked against the held-out general prompts and the Spanish evaluation trees. The pinned oasst1 files are read only to reproduce that Spanish tree exclusion; oasst1 is not a training source.
 
 ## Evaluation-only text
 
@@ -20,14 +20,14 @@ This directory builds training and evaluation rows from public dialogue and mess
 
 ## General-skills prompts
 
-- **HuggingFaceH4 instruction dataset**, Apache 2.0. One hundred human-written instruction prompts are used. The reference completions distributed with that evaluation file are not copied.
-- **QASC**, AllenAI, CC BY 4.0. One hundred train questions are reformatted as short-knowledge prompts. Answer keys and supporting facts are not copied.
-- **GSM8K**, MIT. One hundred training questions are reformatted as arithmetic prompts.
-- **Function-argument prompts**, written for this project and dedicated with CC0 1.0. One hundred fixed prompts ask for JSON arguments. Their reference answers are intentionally blank until filled by the model-serving script.
+- **GSM8K**, MIT. One hundred test questions are arithmetic prompts with gold final numbers. Fifty variants omit the numeric-only instruction and are scored on the last number in the reply.
+- **QASC**, AllenAI, CC BY 4.0. One hundred validation questions are short-knowledge prompts with gold answer text.
+- **IFEval**, Google, Apache 2.0. One hundred prompts whose constraints are implemented exactly by the deterministic checker are used for instruction following.
+- **Function-argument prompts**, written for this project and dedicated with CC0 1.0. One hundred fixed prompts ask for JSON arguments and carry hand-written gold objects. Thirty native tool-call prompts carry gold function names and arguments.
 
 ## Transformations
 
-The target text is otherwise unchanged. Each first-letter row stores the source, licence, dialogue group, split, clean letters, applied input noise, wording label and panel. Training input noise is deterministic: 65% clean, 20% one neighbouring-key, skipped-letter or doubled-letter error, and 15% an extra letter or one spelled-out word. Test copies at 3%, 7% and 13% per-letter error rates are separate files. Punctuation and casing are not corrected. Exact prompt-target duplicates are removed and each scorer-normalized target is limited to five copies in the training build.
+The target text is otherwise unchanged. Each first-letter row stores the source, licence, dialogue group, split, clean letters, applied input noise, wording label and panel. Training input noise is deterministic: 65% clean, 20% one neighbouring-key, skipped-letter or doubled-letter error, and 15% an extra letter or one spelled-out word. Test copies at 3%, 7% and 13% per-letter error rates are separate files. Persona-Chat is detokenized: spaces before punctuation and around apostrophes are closed, sentence starts and the word I are capitalized, and other words keep the source casing. Targets containing bracketed text, threats or slurs, no letters or digits, or more than 25 scorer-normalized words are dropped. Exact prompt-target duplicates are removed and each scorer-normalized target is limited to five copies in the training build.
 
 Rows marked `repeated` exactly match training text after lowercasing, punctuation removal and whitespace collapsing. Rows marked `new` do not. Near duplicates use token Jaccard similarity of at least 0.8 against training text.
 

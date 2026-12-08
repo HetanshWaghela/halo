@@ -1,8 +1,11 @@
-"""Build the fixed general-skills prompt set."""
+"""Build the fixed general-skills check with gold answers and constraints."""
 
 import argparse
+import hashlib
 import json
+import re
 from pathlib import Path
+from typing import Any
 
 import pyarrow.parquet as pq
 
@@ -20,22 +23,30 @@ BANNED = tuple(
         ("assist", "ant"),
     )
 )
-H4_REVISION = "fc50699d275ed86a072f1166f7390473176719fd"
 QASC_REVISION = "a34ba204eb9a33b919c10cc08f4f1c8dae5ec070"
 GSM8K_REVISION = "740312add88f781978c0658806c59bc2815b9866"
+IFEVAL_REVISION = "966cd89545d6b6acfd7638bc708b98261ca58e84"
+
+
+def canonical(row: dict[str, Any]) -> str:
+    return json.dumps(row, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+
+
+def write_jsonl(path: Path, rows: list[dict[str, Any]]) -> dict[str, Any]:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    payload = "".join(canonical(row) + "\n" for row in rows).encode("utf-8")
+    path.write_bytes(payload)
+    return {"path": path.name, "rows": len(rows), "bytes": len(payload), "sha256": hashlib.sha256(payload).hexdigest()}
+
+
+def write_manifest(path: Path, manifest: dict[str, Any]) -> None:
+    payload = json.dumps(manifest, ensure_ascii=False, sort_keys=True, indent=2) + "\n"
+    path.write_text(payload, encoding="utf-8")
 
 
 def acceptable(text: str) -> bool:
     lowered = text.lower()
-    return 20 <= len(text) <= 1600 and not any(word in lowered for word in BANNED)
-
-
-def write_jsonl(path: Path, rows: list[dict]) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    payload = "".join(
-        json.dumps(row, ensure_ascii=False, sort_keys=True, separators=(",", ":")) + "\n" for row in rows
-    )
-    path.write_text(payload, encoding="utf-8")
+    return 10 <= len(text) <= 3000 and not any(word in lowered for word in BANNED)
 
 
 def clean_prompt(text: object) -> str:
@@ -43,236 +54,439 @@ def clean_prompt(text: object) -> str:
     return "\n".join(" ".join(line.split()) for line in lines).strip()
 
 
-def read_h4_instructions(path: Path, seed: int) -> list[dict]:
-    with open(path, encoding="utf-8") as handle:
-        rows = [json.loads(line) for line in handle]
-    rows = stable_shuffle(seed, list(enumerate(rows)), "h4-instructions")
-    selected = []
-    for index, row in rows:
-        prompt = clean_prompt(row.get("prompt", ""))
-        if not acceptable(prompt):
-            continue
-        selected.append({"prompt": prompt, "source_item": f"h4-step3-{index}"})
-        if len(selected) == 100:
-            return selected
-    raise RuntimeError("not enough usable instruction rows")
+def gold_number(answer: str) -> str:
+    tail = answer.rsplit("####", 1)[-1].strip().replace(",", "")
+    match = re.search(r"[-+]?(?:\d+(?:\.\d*)?|\.\d+)", tail)
+    if not match:
+        raise ValueError(f"GSM8K answer has no final number: {answer!r}")
+    return match.group(0)
 
 
-def read_qasc(path: Path, seed: int) -> list[dict]:
-    table = pq.read_table(path, columns=["id", "question"])
-    rows = stable_shuffle(seed, table.to_pylist(), "qasc-knowledge")
-    selected = []
-    for row in rows:
-        question = clean_prompt(row["question"])
-        if not acceptable(question):
-            continue
-        prompt = question + "\n\nAnswer briefly in one sentence or phrase."
-        selected.append({"prompt": prompt, "source_item": f"qasc-train-{row['id']}"})
-        if len(selected) == 100:
-            return selected
-    raise RuntimeError("not enough usable knowledge rows")
-
-
-def read_gsm8k(path: Path, seed: int) -> list[dict]:
-    table = pq.read_table(path, columns=["question"])
-    rows = list(enumerate(table.to_pylist()))
-    rows = stable_shuffle(seed, rows, "gsm8k-general")
+def read_gsm8k(path: Path, seed: int) -> list[dict[str, Any]]:
+    rows = list(enumerate(pq.read_table(path, columns=["question", "answer"]).to_pylist()))
+    rows = stable_shuffle(seed, rows, "gsm8k-test-general")
     selected = []
     for index, row in rows:
         question = " ".join(str(row["question"]).split())
         if not acceptable(question):
             continue
+        answer = gold_number(str(row["answer"]))
         selected.append(
-            {"prompt": question + "\n\nAnswer with only the final number.", "source_item": f"gsm8k-train-{index}"}
+            {
+                "prompt": question + "\n\nAnswer with only the final number.",
+                "answer": answer,
+                "scoring": "numeric",
+                "source_item": f"gsm8k-test-{index}",
+                "variant": "numeric-only",
+            }
+        )
+        if len(selected) == 100:
+            break
+    if len(selected) < 100:
+        raise RuntimeError("not enough usable GSM8K rows")
+    variants = []
+    for row in selected[:50]:
+        prompt = row["prompt"].removesuffix("\n\nAnswer with only the final number.")
+        variants.append(
+            {
+                "prompt": prompt,
+                "answer": row["answer"],
+                "scoring": "last_numeric",
+                "source_item": row["source_item"],
+                "variant": "free-response",
+            }
+        )
+    return selected + variants
+
+
+def read_qasc(path: Path, seed: int) -> list[dict[str, Any]]:
+    rows = stable_shuffle(seed, pq.read_table(path).to_pylist(), "qasc-validation-general")
+    selected = []
+    for row in rows:
+        choices = row["choices"]
+        labels = list(choices["label"])
+        texts = list(choices["text"])
+        key = str(row["answerKey"])
+        if key not in labels:
+            continue
+        answer = clean_prompt(texts[labels.index(key)])
+        question = clean_prompt(row["question"])
+        if not answer or not acceptable(question) or not acceptable(answer):
+            continue
+        options = " ".join(f"({label}) {text}" for label, text in zip(labels, texts, strict=True))
+        prompt = f"{question}\n\nChoices: {options}\n\nAnswer with only the correct choice text."
+        selected.append(
+            {
+                "prompt": prompt,
+                "answer": answer,
+                "scoring": "containment",
+                "source_item": f"qasc-validation-{row['id']}",
+            }
         )
         if len(selected) == 100:
             return selected
-    raise RuntimeError("not enough usable arithmetic rows")
+    raise RuntimeError("not enough usable QASC rows")
 
 
-def tool_rows() -> list[dict]:
-    def choose(values: tuple[str, ...], index: int) -> str:
-        return values[index % len(values)]
+def _kwargs(item: dict[str, Any]) -> dict[str, Any]:
+    return {key: value for key, value in item.items() if value is not None}
 
-    def date_variant(index: int) -> str:
-        month = ("March", "April")[(index // 5) % 2]
-        return f"{18 + index % 5} {month}"
 
-    times = ("9:30 AM", "noon", "2:15 PM", "5:45 PM", "7:00 PM")
-    people = ("Maya", "Jordan", "Sam", "Riley", "Alex")
-    places = ("Leeds", "Boston", "Austin", "Portland", "Chicago")
-    events = ("a budget review", "a team check-in", "a dentist visit", "a project planning session", "a family dinner")
-    messages = (
-        "the meeting moved",
-        "I am running late",
-        "the package arrived",
-        "please call home",
-        "the document is signed",
-    )
-    restaurants = ("Olive Grove", "River Cafe", "The Cedar Room", "Mesa Kitchen", "Juniper Grill")
-    ride_types = ("standard", "shared", "large", "accessible", "premium")
-    destinations = ("the airport", "the station", "downtown", "the hospital", "the office")
-    reminders = ("call the dentist", "water the plants", "pay the rent", "pick up medicine", "send the invoice")
-    note_titles = ("shopping ideas", "meeting notes", "travel checklist", "repair contacts", "book ideas")
-    folders = ("personal", "work", "home", "shared", "archive")
-    note_bodies = (
-        "confirm the booking",
-        "compare two prices",
-        "renew the prescription",
-        "check the train time",
-        "email the landlord",
-        "print the tickets",
-        "measure the window",
-        "back up the photos",
-        "return the library book",
-        "update the packing list",
-    )
-    songs = ("River Song", "Morning Light", "Blue Train", "Northern Sky", "Silent Road")
-    artists = ("Ari Vale", "The Copper Pines", "Nadia Stone", "Grey Harbor", "June Rivers")
-    devices = ("kitchen speaker", "living room speaker", "bedroom speaker", "headphones", "portable speaker")
-    groceries = ("cartons of milk", "boxes of eggs", "loaves of bread", "bags of rice", "bottles of water")
-    lists = ("weekly", "shared", "party", "camping", "office")
-    specs = [
-        (
-            "create_calendar_event",
-            "title: string, date: string, time: string, attendees: array<string>",
-            lambda i: (
-                f"schedule {choose(events, i)} with {choose(people, i + 1)} "
-                f"on {date_variant(i)} at {choose(times, i + 2)}"
-            ),
-        ),
-        (
-            "send_message",
-            "recipient: string, body: string, urgent: boolean",
-            lambda i: (
-                f"send {choose(people, i)} a message saying '{choose(messages, i)}'; "
-                f"urgent is {str(i % 2 == 0).lower()}"
-            ),
-        ),
-        (
-            "book_table",
-            "restaurant: string, people: integer, date: string, time: string",
-            lambda i: (
-                f"book a table for {(2, 3, 4, 5, 6)[i % 5]} at {choose(restaurants, i)} "
-                f"on {date_variant(i)} at {choose(times, i)}"
-            ),
-        ),
-        (
-            "order_ride",
-            "pickup: string, destination: string, ride_type: string",
-            lambda i: (
-                f"order a {choose(ride_types, i)} ride from {12 + i} Cedar Street in "
-                f"{choose(places, i)} to {choose(destinations, i)}"
-            ),
-        ),
-        (
-            "set_reminder",
-            "text: string, date: string, time: string",
-            lambda i: (f"remind me to {choose(reminders, i)} on {date_variant(i)} at {choose(times, i + 1)}"),
-        ),
-        (
-            "create_note",
-            "title: string, body: string, folder: string",
-            lambda i: (
-                f"create a note titled {choose(note_titles, i)} in the {choose(folders, i)} "
-                f"folder with the text '{note_bodies[i]}'"
-            ),
-        ),
-        (
-            "search_flights",
-            "origin: string, destination: string, date: string, passengers: integer",
-            lambda i: (
-                f"find flights from {choose(places, i)} to {choose(places, i + 2)} "
-                f"on {date_variant(i)} for {(1, 2, 1, 3, 2)[i % 5]} passengers"
-            ),
-        ),
-        (
-            "play_music",
-            "artist: string, song: string, device: string",
-            lambda i: (f"play {choose(songs, i)} by {choose(artists, i + i // 5)} on the {choose(devices, i)}"),
-        ),
-        (
-            "weather_lookup",
-            "place: string, date: string, units: string",
-            lambda i: (
-                f"what is the weather in {choose(places, i)} on {date_variant(i)} "
-                f"in {('celsius', 'fahrenheit')[i % 2]}"
-            ),
-        ),
-        (
-            "shopping_list",
-            "item: string, quantity: number, list_name: string",
-            lambda i: (
-                f"add {(1, 2, 3, 4, 6)[(i + i // 5) % 5]} {choose(groceries, i)} to the {choose(lists, i)} list"
-            ),
-        ),
+def ifeval_checks(instruction_ids: list[str], kwargs: list[dict[str, Any]]) -> list[dict[str, Any]] | None:
+    checks = []
+    supported = {
+        "punctuation:no_comma",
+        "length_constraints:number_words",
+        "keywords:existence",
+        "keywords:forbidden_words",
+        "keywords:frequency",
+        "keywords:letter_frequency",
+        "detectable_format:number_bullet_lists",
+        "length_constraints:number_paragraphs",
+        "change_case:english_lowercase",
+        "change_case:english_capital",
+        "change_case:capital_word_frequency",
+        "startend:end_checker",
+        "detectable_format:number_highlighted_sections",
+        "detectable_format:multiple_sections",
+    }
+    for instruction, values in zip(instruction_ids, kwargs, strict=True):
+        if instruction not in supported:
+            return None
+        values = _kwargs(values)
+        check = {"type": instruction, **values}
+        required = {
+            "length_constraints:number_words": {"relation", "num_words"},
+            "keywords:existence": {"keywords"},
+            "keywords:forbidden_words": {"forbidden_words"},
+            "keywords:frequency": {"keyword", "frequency", "relation"},
+            "keywords:letter_frequency": {"letter", "let_frequency", "let_relation"},
+            "detectable_format:number_bullet_lists": {"num_bullets"},
+            "length_constraints:number_paragraphs": {"num_paragraphs"},
+            "change_case:capital_word_frequency": {"capital_frequency", "capital_relation"},
+            "startend:end_checker": {"end_phrase"},
+            "detectable_format:number_highlighted_sections": {"num_highlights"},
+            "detectable_format:multiple_sections": {"section_spliter", "num_sections"},
+        }.get(instruction, set())
+        if not required.issubset(check):
+            return None
+        checks.append(check)
+    return checks
+
+
+def read_ifeval(path: Path, seed: int) -> list[dict[str, Any]]:
+    with open(path, encoding="utf-8") as handle:
+        rows = stable_shuffle(seed, [json.loads(line) for line in handle], "ifeval-general")
+    selected = []
+    for row in rows:
+        prompt = clean_prompt(row["prompt"])
+        checks = ifeval_checks(list(row["instruction_id_list"]), list(row["kwargs"]))
+        if checks is None or not acceptable(prompt):
+            continue
+        selected.append(
+            {
+                "prompt": prompt,
+                "answer": canonical({"checks": checks}),
+                "scoring": "ifeval",
+                "checks": checks,
+                "source_item": f"ifeval-{row['key']}",
+            }
+        )
+        if len(selected) == 100:
+            return selected
+    raise RuntimeError("not enough usable IFEval rows")
+
+
+def choose(values: tuple[str, ...], index: int) -> str:
+    return values[index % len(values)]
+
+
+def date_variant(index: int) -> str:
+    month = ("March", "April")[(index // 5) % 2]
+    return f"{18 + index % 5} {month}"
+
+
+TIMES = ("9:30 AM", "noon", "2:15 PM", "5:45 PM", "7:00 PM")
+PEOPLE = ("Maya", "Jordan", "Sam", "Riley", "Alex")
+PLACES = ("Leeds", "Boston", "Austin", "Portland", "Chicago")
+EVENTS = ("a budget review", "a team check-in", "a dentist visit", "a project planning session", "a family dinner")
+MESSAGES = (
+    "the meeting moved",
+    "I am running late",
+    "the package arrived",
+    "please call home",
+    "the document is signed",
+)
+RESTAURANTS = ("Olive Grove", "River Cafe", "The Cedar Room", "Mesa Kitchen", "Juniper Grill")
+RIDES = ("standard", "shared", "large", "accessible", "premium")
+DESTINATIONS = ("the airport", "the station", "downtown", "the hospital", "the office")
+REMINDERS = ("call the dentist", "water the plants", "pay the rent", "pick up medicine", "send the invoice")
+NOTE_TITLES = ("shopping ideas", "meeting notes", "travel checklist", "repair contacts", "book ideas")
+FOLDERS = ("personal", "work", "home", "shared", "archive")
+NOTE_BODIES = (
+    "confirm the booking",
+    "compare two prices",
+    "renew the prescription",
+    "check the train time",
+    "email the landlord",
+    "print the tickets",
+    "measure the window",
+    "back up the photos",
+    "return the library book",
+    "update the packing list",
+)
+SONGS = ("River Song", "Morning Light", "Blue Train", "Northern Sky", "Silent Road")
+ARTISTS = ("Ari Vale", "The Copper Pines", "Nadia Stone", "Grey Harbor", "June Rivers")
+DEVICES = ("kitchen speaker", "living room speaker", "bedroom speaker", "headphones", "portable speaker")
+GROCERIES = ("cartons of milk", "boxes of eggs", "loaves of bread", "bags of rice", "bottles of water")
+LISTS = ("weekly", "shared", "party", "camping", "office")
+
+
+def properties(fields: list[tuple[str, str]]) -> dict[str, Any]:
+    types = {
+        "string": "string",
+        "integer": "integer",
+        "number": "number",
+        "boolean": "boolean",
+        "array<string>": "array",
+    }
+    result = {}
+    for name, kind in fields:
+        item: dict[str, Any] = {"type": types[kind]}
+        if kind == "array<string>":
+            item["items"] = {"type": "string"}
+        result[name] = item
+    return result
+
+
+def make_tool_specs() -> list[dict[str, Any]]:
+    return [
+        {
+            "name": "create_calendar_event",
+            "fields": [("title", "string"), ("date", "string"), ("time", "string"), ("attendees", "array<string>")],
+            "values": lambda i: {
+                "title": choose(EVENTS, i),
+                "date": date_variant(i),
+                "time": choose(TIMES, i + 2),
+                "attendees": [choose(PEOPLE, i + 1)],
+            },
+            "request": lambda v: f"schedule {v['title']} with {v['attendees'][0]} on {v['date']} at {v['time']}",
+        },
+        {
+            "name": "send_message",
+            "fields": [("recipient", "string"), ("body", "string"), ("urgent", "boolean")],
+            "values": lambda i: {"recipient": choose(PEOPLE, i), "body": choose(MESSAGES, i), "urgent": i % 2 == 0},
+            "request": lambda v: f"send {v['recipient']} a message saying '{v['body']}'; urgent is {str(v['urgent']).lower()}",
+        },
+        {
+            "name": "book_table",
+            "fields": [("restaurant", "string"), ("people", "integer"), ("date", "string"), ("time", "string")],
+            "values": lambda i: {
+                "restaurant": choose(RESTAURANTS, i),
+                "people": (2, 3, 4, 5, 6)[i % 5],
+                "date": date_variant(i),
+                "time": choose(TIMES, i),
+            },
+            "request": lambda v: f"book a table for {v['people']} at {v['restaurant']} on {v['date']} at {v['time']}",
+        },
+        {
+            "name": "order_ride",
+            "fields": [("pickup", "string"), ("destination", "string"), ("ride_type", "string")],
+            "values": lambda i: {
+                "pickup": f"{12 + i} Cedar Street in {choose(PLACES, i)}",
+                "destination": choose(DESTINATIONS, i),
+                "ride_type": choose(RIDES, i),
+            },
+            "request": lambda v: f"order a {v['ride_type']} ride from {v['pickup']} to {v['destination']}",
+        },
+        {
+            "name": "set_reminder",
+            "fields": [("text", "string"), ("date", "string"), ("time", "string")],
+            "values": lambda i: {"text": choose(REMINDERS, i), "date": date_variant(i), "time": choose(TIMES, i + 1)},
+            "request": lambda v: f"remind me to {v['text']} on {v['date']} at {v['time']}",
+        },
+        {
+            "name": "create_note",
+            "fields": [("title", "string"), ("body", "string"), ("folder", "string")],
+            "values": lambda i: {
+                "title": choose(NOTE_TITLES, i),
+                "body": NOTE_BODIES[i],
+                "folder": choose(FOLDERS, i),
+            },
+            "request": lambda v: f"create a note titled {v['title']} in the {v['folder']} folder with the text '{v['body']}'",
+        },
+        {
+            "name": "search_flights",
+            "fields": [("origin", "string"), ("destination", "string"), ("date", "string"), ("passengers", "integer")],
+            "values": lambda i: {
+                "origin": choose(PLACES, i),
+                "destination": choose(PLACES, i + 2),
+                "date": date_variant(i),
+                "passengers": (1, 2, 1, 3, 2)[i % 5],
+            },
+            "request": lambda v: f"find flights from {v['origin']} to {v['destination']} on {v['date']} for {v['passengers']} passengers",
+        },
+        {
+            "name": "play_music",
+            "fields": [("artist", "string"), ("song", "string"), ("device", "string")],
+            "values": lambda i: {
+                "artist": choose(ARTISTS, i + i // 5),
+                "song": choose(SONGS, i),
+                "device": choose(DEVICES, i),
+            },
+            "request": lambda v: f"play {v['song']} by {v['artist']} on the {v['device']}",
+        },
+        {
+            "name": "weather_lookup",
+            "fields": [("place", "string"), ("date", "string"), ("units", "string")],
+            "values": lambda i: {
+                "place": choose(PLACES, i),
+                "date": date_variant(i),
+                "units": ("celsius", "fahrenheit")[i % 2],
+            },
+            "request": lambda v: f"what is the weather in {v['place']} on {v['date']} in {v['units']}",
+        },
+        {
+            "name": "shopping_list",
+            "fields": [("item", "string"), ("quantity", "number"), ("list_name", "string")],
+            "values": lambda i: {
+                "item": choose(GROCERIES, i),
+                "quantity": (1, 2, 3, 4, 6)[(i + i // 5) % 5],
+                "list_name": choose(LISTS, i),
+            },
+            "request": lambda v: f"add {v['quantity']} {v['item']} to the {v['list_name']} list",
+        },
     ]
-    rows = []
-    for tool_index, (name, signature, make_request) in enumerate(specs):
-        for variant in range(10):
-            index = tool_index * 10 + variant
-            prompt = (
-                "Format the arguments for this function as one JSON object. "
-                f"Function: {name}({signature}). Request: {make_request(variant)}. Return JSON only."
-            )
-            rows.append({"prompt": prompt, "source_item": f"project-tool-{index:03d}"})
-    return rows
 
 
-def row(
-    category: str,
-    index: int,
-    prompt: str,
-    source: str,
-    license_name: str,
-    revision: str,
-    source_item: str,
-) -> dict:
+def signature(fields: list[tuple[str, str]]) -> str:
+    return ", ".join(f"{name}: {kind}" for name, kind in fields)
+
+
+def schema_for(spec: dict[str, Any]) -> dict[str, Any]:
+    fields = spec["fields"]
     return {
-        "id": f"general-{category}-{index:03d}",
-        "category": category,
-        "prompt": prompt,
-        "answer": "",
-        "meta": {
-            "source": source,
-            "license": license_name,
-            "source_revision": revision,
-            "source_item": source_item,
+        "type": "function",
+        "function": {
+            "name": spec["name"],
+            "description": f"Format and execute the {spec['name'].replace('_', ' ')} request.",
+            "parameters": {
+                "type": "object",
+                "properties": properties(fields),
+                "required": [name for name, _ in fields],
+            },
         },
     }
 
 
-def build(cache: Path, output: Path, seed: int) -> list[dict]:
-    general = cache / "raw" / "general"
-    instructions = read_h4_instructions(general / "h4-step3-eval.jsonl", seed)
-    knowledge = read_qasc(general / "qasc-train.parquet", seed)
-    arithmetic = read_gsm8k(general / "gsm8k-train.parquet", seed)
+def tool_rows() -> list[dict[str, Any]]:
     rows = []
-    for category, source_rows, source, license_name, revision in (
-        ("instruction", instructions, "h4-instruction-dataset", "Apache-2.0", H4_REVISION),
-        ("knowledge", knowledge, "qasc", "CC-BY-4.0", QASC_REVISION),
-        ("arithmetic", arithmetic, "gsm8k", "MIT", GSM8K_REVISION),
-        ("tool", tool_rows(), "project-written", "CC0-1.0", "1"),
-    ):
-        for index, item in enumerate(source_rows):
-            rows.append(row(category, index, item["prompt"], source, license_name, revision, item["source_item"]))
-    write_jsonl(output, rows)
+    specs = make_tool_specs()
+    for tool_index, spec in enumerate(specs):
+        for variant in range(10):
+            index = tool_index * 10 + variant
+            values = spec["values"](variant)
+            prompt = (
+                "Format the arguments for this function as one JSON object. "
+                f"Function: {spec['name']}({signature(spec['fields'])}). Request: {spec['request'](values)}. Return JSON only."
+            )
+            rows.append(
+                {
+                    "prompt": prompt,
+                    "answer": canonical(values),
+                    "scoring": "json",
+                    "source_item": f"project-tool-{index:03d}",
+                    "variant": "json-arguments",
+                }
+            )
+    for tool_index, spec in enumerate(specs):
+        for variant in range(3):
+            values = spec["values"](variant)
+            index = tool_index * 3 + variant
+            rows.append(
+                {
+                    "prompt": spec["request"](values),
+                    "answer": canonical({"name": spec["name"], "arguments": values}),
+                    "scoring": "tool_call",
+                    "tools": [schema_for(spec)],
+                    "source_item": f"project-native-tool-{index:03d}",
+                    "variant": "native-tool-call",
+                }
+            )
     return rows
 
 
+def row(
+    category: str, index: int, item: dict[str, Any], source: str, license_name: str, revision: str
+) -> dict[str, Any]:
+    value = {
+        "id": f"general-{category}-{index:03d}",
+        "category": category,
+        "prompt": item["prompt"],
+        "answer": item["answer"],
+        "scoring": item["scoring"],
+        "meta": {
+            "source": source,
+            "license": license_name,
+            "source_revision": revision,
+            "source_item": item["source_item"],
+            "variant": item.get("variant", "standard"),
+        },
+    }
+    for key in ("checks", "tools"):
+        if key in item:
+            value[key] = item[key]
+    return value
+
+
+def build(cache: Path, output: Path, seed: int) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    general = cache / "raw" / "general"
+    arithmetic = read_gsm8k(general / "gsm8k-test.parquet", seed)
+    knowledge = read_qasc(general / "qasc-validation.parquet", seed)
+    instructions = read_ifeval(general / "ifeval-input.jsonl", seed)
+    tools = tool_rows()
+    rows = []
+    inputs = (
+        ("arithmetic", arithmetic, "gsm8k", "MIT", GSM8K_REVISION),
+        ("knowledge", knowledge, "qasc", "CC-BY-4.0", QASC_REVISION),
+        ("instruction", instructions, "IFEval", "Apache-2.0", IFEVAL_REVISION),
+        ("tool", tools, "project-written", "CC0-1.0", "1"),
+    )
+    counts = {}
+    for category, source_rows, source, license_name, revision in inputs:
+        counts[category] = len(source_rows)
+        for index, item in enumerate(source_rows):
+            rows.append(row(category, index, item, source, license_name, revision))
+    output_info = write_jsonl(output, rows)
+    manifest = {
+        "schema": 1,
+        "seed": seed,
+        "counts": counts,
+        "total_rows": len(rows),
+        "output": output_info,
+        "sources": {
+            "gsm8k": {"license": "MIT", "revision": GSM8K_REVISION, "split": "test"},
+            "qasc": {"license": "CC-BY-4.0", "revision": QASC_REVISION, "split": "validation"},
+            "IFEval": {"license": "Apache-2.0", "revision": IFEVAL_REVISION, "split": "train"},
+            "project-written": {"license": "CC0-1.0", "revision": "1"},
+        },
+    }
+    manifest_path = output.with_name(output.stem + ".manifest.json")
+    write_manifest(manifest_path, manifest)
+    return rows, manifest
+
+
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Build fixed general-skills prompts")
+    parser = argparse.ArgumentParser(description="Build fixed general-skills rows with gold checks")
     parser.add_argument("--cache", required=True, type=Path)
     parser.add_argument("--output", type=Path, default=Path(__file__).with_name("general_prompts.jsonl"))
     parser.add_argument("--seed", type=int, default=42)
     args = parser.parse_args()
-    rows = build(args.cache, args.output, args.seed)
-    counts: dict[str, int] = {}
-    for item in rows:
-        counts[item["category"]] = counts.get(item["category"], 0) + 1
-    for category in sorted(counts):
-        print(f"{category} {counts[category]}")
+    rows, manifest = build(args.cache, args.output, args.seed)
+    for category in sorted(manifest["counts"]):
+        print(f"{category} {manifest['counts'][category]}")
     print(f"total {len(rows)}")
+    print(f"sha256 {manifest['output']['sha256']}")
     print(f"wrote {args.output}")
 
 

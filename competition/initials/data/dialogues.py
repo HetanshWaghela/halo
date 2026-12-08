@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+import re
 import tarfile
 from collections.abc import Iterator
 from dataclasses import dataclass
@@ -23,6 +24,27 @@ class Dialogue:
 
 def clean_text(text: str) -> str:
     return " ".join(str(text).split())
+
+
+def clean_personachat_text(text: str) -> str:
+    """Undo the tokenized casing of Persona-Chat without correcting its vocabulary."""
+    text = clean_text(text)
+    text = re.sub(r"\s+([,.!?;:])", r"\1", text)
+    text = re.sub(r"(?<=[A-Za-z0-9])\s+'\s+(?=[A-Za-z0-9])", "'", text)
+    text = re.sub(
+        r"\b[iI]('m|'ll|'ve|'d)?\b",
+        lambda match: "I" + (match.group(1) or ""),
+        text,
+    )
+    chars = list(text)
+    capitalize_next = True
+    for index, char in enumerate(chars):
+        if capitalize_next and char.isalpha():
+            chars[index] = char.upper()
+            capitalize_next = False
+        if char in ".!?" and (index + 1 == len(chars) or chars[index + 1].isspace() or chars[index + 1] in "\"')]}»”"):
+            capitalize_next = True
+    return "".join(chars)
 
 
 def _taskmaster_dialogue(obj: dict, source: str, license_name: str, scenario: str) -> Dialogue:
@@ -111,8 +133,8 @@ def iter_personachat(archive: Path, license_name: str) -> Iterator[Dialogue]:
                 persona_lines.append(rest)
                 continue
             parts = rest.split("\t")
-            left = clean_text(parts[0])
-            right = clean_text(parts[1] if len(parts) > 1 else "")
+            left = clean_personachat_text(parts[0])
+            right = clean_personachat_text(parts[1] if len(parts) > 1 else "")
             if left:
                 episode.append(("writer", left))
             if right:

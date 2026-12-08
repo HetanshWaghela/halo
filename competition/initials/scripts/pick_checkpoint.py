@@ -8,6 +8,8 @@ import subprocess
 import sys
 from pathlib import Path
 
+from competition.initials.evaluation.general import evaluate_general
+
 REPO_ROOT = Path(__file__).resolve().parents[3]
 METRIC = "exact_words@3"
 
@@ -87,6 +89,7 @@ def rank_results(results: list[dict]) -> list[dict]:
     ranked = sorted(
         results,
         key=lambda row: (
+            bool(row.get("general_rejected", False)),
             -row[METRIC]["rate"],
             -row[METRIC]["hits"],
             -row["exact_words@1"]["rate"],
@@ -94,6 +97,36 @@ def rank_results(results: list[dict]) -> list[dict]:
         ),
     )
     return [dict(row, rank=index) for index, row in enumerate(ranked, 1)]
+
+
+def score_general_gate(args: argparse.Namespace, checkpoint: Path) -> dict:
+    step = checkpoint_step(checkpoint)
+    tuned_template = args.general_tuned_model or str(checkpoint)
+    tuned_model = tuned_template.format(checkpoint=str(checkpoint), step=step)
+    output_dir = args.work_dir / checkpoint.name / "general"
+    namespace = argparse.Namespace(
+        input=resolve_path(args.general_file),
+        base_model=args.general_base_model or args.base_model,
+        tuned_model=tuned_model,
+        output_dir=output_dir,
+        seed=args.seed,
+        endpoint=args.general_endpoint or args.endpoint,
+        workers=args.workers,
+        timeout=args.timeout,
+        max_tokens=args.general_max_tokens,
+        max_items=args.general_max_items,
+        fail_drop=args.general_fail_drop,
+    )
+    if not namespace.base_model:
+        raise ValueError("--general-base-model or --base-model is required with --general-file")
+    summary = evaluate_general(namespace)
+    return {
+        "general_summary_path": str(output_dir / "summary.json"),
+        "general_max_drop_points": summary["max_drop_points"],
+        "general_failing_categories": summary["failing_categories"],
+        "general_passes": summary["passes"],
+        "general_rejected": not summary["passes"],
+    }
 
 
 def write_summary(path: Path, payload: dict) -> None:
@@ -111,7 +144,12 @@ def pick(args: argparse.Namespace) -> dict:
     if not dev_file.is_file():
         raise FileNotFoundError(f"dev panel not found: {dev_file}")
     args.work_dir.mkdir(parents=True, exist_ok=True)
-    results = [score_checkpoint(args, checkpoint, dev_file) for checkpoint in checkpoints]
+    results = []
+    for checkpoint in checkpoints:
+        result = score_checkpoint(args, checkpoint, dev_file)
+        if args.general_file:
+            result.update(score_general_gate(args, checkpoint))
+        results.append(result)
     ranked = rank_results(results)
     payload = {
         "schema": 1,
@@ -120,7 +158,8 @@ def pick(args: argparse.Namespace) -> dict:
         "dev_file": str(dev_file),
         "max_items": args.max_items,
         "checkpoints": ranked,
-        "best": ranked[0],
+        "best": next((row for row in ranked if not row.get("general_rejected", False)), None),
+        "general_fail_drop": args.general_fail_drop if args.general_file else None,
     }
     write_summary(args.output, payload)
     return payload
@@ -140,9 +179,20 @@ def main() -> None:
     parser.add_argument("--batch-size", type=int, default=32)
     parser.add_argument("--workers", type=int, default=8)
     parser.add_argument("--timeout", type=float, default=300.0)
+    parser.add_argument("--general-file", type=Path, help="optional held-out general-skills JSONL gate")
+    parser.add_argument("--general-base-model", help="base model name for the general gate")
+    parser.add_argument("--general-tuned-model", help="tuned model name or template with {checkpoint} and {step}")
+    parser.add_argument("--general-endpoint", help="endpoint for the general gate; defaults to --endpoint")
+    parser.add_argument("--general-max-items", type=int)
+    parser.add_argument("--general-max-tokens", type=int, default=256)
+    parser.add_argument("--general-fail-drop", type=float, default=2.0)
     args = parser.parse_args()
     summary = pick(args)
     best = summary["best"]
+    if best is None:
+        print("no checkpoint passed the general-skills gate")
+        print(f"wrote {args.output}")
+        raise SystemExit(1)
     print(
         "best={checkpoint} step={step} {metric}={hits} rate={rate:.4f}".format(
             checkpoint=best["checkpoint"],

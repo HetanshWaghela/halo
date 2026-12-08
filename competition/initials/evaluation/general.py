@@ -1,10 +1,13 @@
-"""Compare base and tuned models on held-out general-skills prompts."""
+"""Compare base and tuned models on held-out general-skills checks."""
 
 # ruff: noqa: T201
 import argparse
+import hashlib
 import json
 import os
+import random
 import re
+from contextlib import suppress
 from pathlib import Path
 from typing import Any
 
@@ -13,6 +16,8 @@ from .jsonl import read_jsonl, sha256_file, sha256_text, write_json, write_jsonl
 from .text_units import normalize_words
 
 _NUMBER = re.compile(r"[-+]?(?:\d+(?:\.\d*)?|\.\d+)")
+_WORD = re.compile(r"\b\w+\b", re.UNICODE)
+BOOTSTRAP_REPLICATES = 10_000
 
 
 def _messages(row: dict[str, Any]) -> list[dict[str, str]]:
@@ -31,9 +36,8 @@ def _messages(row: dict[str, Any]) -> list[dict[str, str]]:
     return [{"role": "user", "content": prompt}]
 
 
-def _numeric(text: str) -> float | None:
-    match = _NUMBER.search(text.replace(",", ""))
-    return float(match.group(0)) if match else None
+def _numbers(text: str) -> list[float]:
+    return [float(match.group(0)) for match in _NUMBER.finditer(text.replace(",", ""))]
 
 
 def _json_value(text: str) -> Any:
@@ -53,23 +57,108 @@ def _json_value(text: str) -> Any:
     raise ValueError("no JSON value found")
 
 
-def score_answer(output: str, expected: str, method: str) -> bool:
+def _canonical_json(text: str) -> Any:
+    return json.loads(json.dumps(_json_value(text), sort_keys=True))
+
+
+def _relation(count: int, relation: str, expected: int) -> bool:
+    if relation == "at least":
+        return count >= expected
+    if relation == "less than":
+        return count < expected
+    if relation in {"exactly", "equal to"}:
+        return count == expected
+    raise ValueError(f"unsupported relation {relation!r}")
+
+
+def _keyword_count(output: str, keyword: str) -> int:
+    return output.casefold().count(keyword.casefold())
+
+
+def _paragraph_count(output: str) -> int:
+    pieces = re.split(r"\n?\s*\*\*\*\s*\n?", output.strip())
+    return sum(1 for piece in pieces if piece.strip())
+
+
+def _capital_words(output: str) -> int:
+    return sum(1 for word in _WORD.findall(output) if len(word) > 1 and word.isupper())
+
+
+def check_constraint(output: str, check: dict[str, Any]) -> bool:
+    kind = str(check["type"])
+    if kind == "punctuation:no_comma":
+        return "," not in output
+    if kind == "length_constraints:number_words":
+        return _relation(len(_WORD.findall(output)), str(check["relation"]), int(check["num_words"]))
+    if kind == "keywords:existence":
+        return all(_keyword_count(output, str(keyword)) > 0 for keyword in check["keywords"])
+    if kind == "keywords:forbidden_words":
+        return all(_keyword_count(output, str(keyword)) == 0 for keyword in check["forbidden_words"])
+    if kind == "keywords:frequency":
+        count = _keyword_count(output, str(check["keyword"]))
+        return _relation(count, str(check["relation"]), int(check["frequency"]))
+    if kind == "keywords:letter_frequency":
+        count = output.casefold().count(str(check["letter"]).casefold())
+        return _relation(count, str(check["let_relation"]), int(check["let_frequency"]))
+    if kind == "detectable_format:number_bullet_lists":
+        count = len(re.findall(r"(?m)^\s*[*-]\s+", output))
+        return count == int(check["num_bullets"])
+    if kind == "length_constraints:number_paragraphs":
+        return _paragraph_count(output) == int(check["num_paragraphs"])
+    if kind == "change_case:english_lowercase":
+        return not any(char.isupper() for char in output)
+    if kind == "change_case:english_capital":
+        return not any(char.islower() for char in output)
+    if kind == "change_case:capital_word_frequency":
+        return _relation(_capital_words(output), str(check["capital_relation"]), int(check["capital_frequency"]))
+    if kind == "startend:end_checker":
+        return output.strip().endswith(str(check["end_phrase"]))
+    if kind == "detectable_format:number_highlighted_sections":
+        return len(re.findall(r"\*[^\n*]+\*", output)) >= int(check["num_highlights"])
+    if kind == "detectable_format:multiple_sections":
+        pattern = re.escape(str(check["section_spliter"])) + r"\s+\S+"
+        return len(re.findall(pattern, output)) == int(check["num_sections"])
+    raise ValueError(f"unsupported instruction check {kind!r}")
+
+
+def score_answer(output: str, expected: str, method: str, row: dict[str, Any] | None = None) -> bool:
     if method == "numeric":
-        want = _numeric(expected)
-        got = _numeric(output)
-        return want is not None and got is not None and abs(got - want) < 1e-9
+        want = _numbers(expected)
+        got = _numbers(output)
+        return bool(want and got and abs(got[0] - want[0]) < 1e-9)
+    if method == "last_numeric":
+        want = _numbers(expected)
+        got = _numbers(output)
+        return bool(want and got and abs(got[-1] - want[-1]) < 1e-9)
+    if method == "containment":
+        answer = normalize_words(expected)
+        text = f" {normalize_words(output)} "
+        return bool(answer and f" {answer} " in text)
     if method == "json":
         try:
-            return _json_value(output) == _json_value(expected)
+            return _canonical_json(output) == _canonical_json(expected)
         except ValueError:
+            return False
+    if method == "tool_call":
+        try:
+            return _canonical_json(output) == _canonical_json(expected)
+        except ValueError:
+            return False
+    if method == "ifeval":
+        checks = (row or {}).get("checks")
+        if not isinstance(checks, list):
+            return False
+        try:
+            return all(check_constraint(output, check) for check in checks)
+        except (KeyError, TypeError, ValueError):
             return False
     return normalize_words(output) == normalize_words(expected)
 
 
-def _payload(model: str, messages: list[dict[str, str]], seed: int, max_tokens: int) -> dict[str, Any]:
-    return {
+def _payload(model: str, row: dict[str, Any], seed: int, max_tokens: int) -> dict[str, Any]:
+    payload = {
         "model": model,
-        "messages": messages,
+        "messages": _messages(row),
         "n": 1,
         "temperature": 0.0,
         "top_p": 1.0,
@@ -77,6 +166,37 @@ def _payload(model: str, messages: list[dict[str, str]], seed: int, max_tokens: 
         "seed": seed,
         "chat_template_kwargs": {"enable_thinking": False},
     }
+    if row.get("tools"):
+        payload["tools"] = row["tools"]
+    return payload
+
+
+def _response_output(response: dict[str, Any]) -> str:
+    choices = response.get("choices")
+    if not isinstance(choices, list) or len(choices) != 1:
+        raise RuntimeError(
+            f"server returned {len(choices) if isinstance(choices, list) else 0} completions, expected 1"
+        )
+    choice = choices[0]
+    message = choice.get("message", {}) if isinstance(choice, dict) else {}
+    tool_calls = message.get("tool_calls") if isinstance(message, dict) else None
+    if tool_calls:
+        call = tool_calls[0]
+        function = call.get("function", {})
+        arguments = function.get("arguments", {})
+        if isinstance(arguments, str):
+            with suppress(json.JSONDecodeError):
+                arguments = json.loads(arguments)
+        return json.dumps(
+            {"name": function.get("name"), "arguments": arguments},
+            ensure_ascii=False,
+            sort_keys=True,
+            separators=(",", ":"),
+        )
+    texts = completion_texts(response)
+    if len(texts) != 1:
+        raise RuntimeError(f"server returned {len(texts)} completions, expected 1")
+    return texts[0]
 
 
 def _answer_batch(
@@ -87,15 +207,45 @@ def _answer_batch(
     workers: int,
     max_tokens: int,
 ) -> list[str]:
-    payloads = [_payload(model, _messages(row), seed, max_tokens) for row in rows]
+    payloads = [_payload(model, row, seed, max_tokens) for row in rows]
     responses = client.chat_batch(payloads, workers)
-    output = []
-    for row, response in zip(rows, responses, strict=True):
-        texts = completion_texts(response)
-        if len(texts) != 1:
-            raise RuntimeError(f"{row['id']}: server returned {len(texts)} completions, expected 1")
-        output.append(texts[0])
-    return output
+    return [_response_output(response) for response in responses]
+
+
+def paired_bootstrap_interval(rows: list[dict[str, Any]], seed: int, category: str) -> list[float]:
+    if not rows:
+        return [0.0, 0.0]
+    key = int.from_bytes(hashlib.sha256(f"{seed}:general-bootstrap:{category}".encode()).digest()[:8], "big")
+    rng = random.Random(key)
+    differences = []
+    count = len(rows)
+    for _ in range(BOOTSTRAP_REPLICATES):
+        base_hits = 0
+        tuned_hits = 0
+        for _ in range(count):
+            row = rows[rng.randrange(count)]
+            base_hits += int(row["base_correct"])
+            tuned_hits += int(row["tuned_correct"])
+        differences.append(100.0 * (tuned_hits - base_hits) / count)
+    differences.sort()
+    return [differences[(BOOTSTRAP_REPLICATES * 25) // 1000], differences[(BOOTSTRAP_REPLICATES * 975) // 1000 - 1]]
+
+
+def validate_rows(rows: list[dict[str, Any]], input_path: Path) -> None:
+    for index, row in enumerate(rows, 1):
+        if (
+            not row.get("id")
+            or not row.get("category")
+            or not isinstance(row.get("answer"), str)
+            or not row["answer"].strip()
+        ):
+            raise ValueError(f"{input_path}:{index}: rows need id, category and answer")
+        if not row.get("scoring"):
+            raise ValueError(f"{input_path}:{index}: rows need a scoring method")
+        if row.get("scoring") == "ifeval" and not isinstance(row.get("checks"), list):
+            raise ValueError(f"{input_path}:{index}: ifeval rows need checks")
+        if row.get("scoring") == "tool_call" and not isinstance(row.get("tools"), list):
+            raise ValueError(f"{input_path}:{index}: tool_call rows need tools")
 
 
 def evaluate_general(args: argparse.Namespace) -> dict[str, Any]:
@@ -104,16 +254,7 @@ def evaluate_general(args: argparse.Namespace) -> dict[str, Any]:
         rows = rows[: args.max_items]
     if not rows:
         raise ValueError("no general-skills rows")
-    for index, row in enumerate(rows, 1):
-        if (
-            not row.get("id")
-            or not row.get("category")
-            or not isinstance(row.get("answer"), str)
-            or not row["answer"].strip()
-        ):
-            raise ValueError(f"{args.input}:{index}: rows need id, category and answer")
-        if "scoring" not in row:
-            row["scoring"] = {"arithmetic": "numeric", "tool": "json"}.get(str(row["category"]), "exact")
+    validate_rows(rows, args.input)
     endpoint = args.endpoint or os.environ.get("VLLM_SERVER_URL")
     if not endpoint:
         raise ValueError("set VLLM_SERVER_URL or pass --endpoint")
@@ -123,7 +264,7 @@ def evaluate_general(args: argparse.Namespace) -> dict[str, Any]:
 
     result_rows = []
     for row, base, tuned in zip(rows, base_outputs, tuned_outputs, strict=True):
-        method = str(row.get("scoring", "exact"))
+        method = str(row["scoring"])
         result_rows.append(
             {
                 "id": str(row["id"]),
@@ -134,26 +275,33 @@ def evaluate_general(args: argparse.Namespace) -> dict[str, Any]:
                 "tuned_model": args.tuned_model,
                 "base_output": base,
                 "tuned_output": tuned,
-                "base_correct": score_answer(base, str(row["answer"]), method),
-                "tuned_correct": score_answer(tuned, str(row["answer"]), method),
+                "base_correct": score_answer(base, str(row["answer"]), method, row),
+                "tuned_correct": score_answer(tuned, str(row["answer"]), method, row),
             }
         )
 
     categories: dict[str, dict[str, Any]] = {}
+    failing_categories = []
     for category in sorted({row["category"] for row in result_rows}):
         subset = [row for row in result_rows if row["category"] == category]
         base_hits = sum(row["base_correct"] for row in subset)
         tuned_hits = sum(row["tuned_correct"] for row in subset)
         base_rate = base_hits / len(subset)
         tuned_rate = tuned_hits / len(subset)
+        drop = 100.0 * (base_rate - tuned_rate)
+        interval = paired_bootstrap_interval(subset, args.seed, category)
         categories[category] = {
             "items": len(subset),
             "base_hits": base_hits,
             "tuned_hits": tuned_hits,
             "base_rate": base_rate,
             "tuned_rate": tuned_rate,
-            "drop_points": 100.0 * (base_rate - tuned_rate),
+            "drop_points": drop,
+            "tuned_minus_base_points_ci95": interval,
+            "bootstrap_replicates": BOOTSTRAP_REPLICATES,
         }
+        if drop > args.fail_drop:
+            failing_categories.append(category)
     max_drop = max((category["drop_points"] for category in categories.values()), default=0.0)
     output_dir = args.output_dir
     output_dir.mkdir(parents=True, exist_ok=True)
@@ -167,7 +315,9 @@ def evaluate_general(args: argparse.Namespace) -> dict[str, Any]:
         "tuned_model": args.tuned_model,
         "categories": categories,
         "max_drop_points": max_drop,
-        "passes": max_drop <= 2.0,
+        "fail_drop_points": args.fail_drop,
+        "failing_categories": failing_categories,
+        "passes": not failing_categories,
     }
     write_json(output_dir / "summary.json", summary)
     return summary
@@ -185,14 +335,17 @@ def main() -> None:
     parser.add_argument("--timeout", type=float, default=300.0)
     parser.add_argument("--max-tokens", type=int, default=256)
     parser.add_argument("--max-items", type=int)
+    parser.add_argument("--fail-drop", type=float, default=2.0)
     args = parser.parse_args()
+    if args.fail_drop < 0:
+        parser.error("--fail-drop must be non-negative")
     summary = evaluate_general(args)
     for category, data in sorted(summary["categories"].items()):
         print(
             f"{category}: base={data['base_hits']}/{data['items']} tuned={data['tuned_hits']}/{data['items']} "
-            f"drop={data['drop_points']:.2f} points"
+            f"drop={data['drop_points']:.2f} points ci95={data['tuned_minus_base_points_ci95']}"
         )
-    print(f"max_drop_points={summary['max_drop_points']:.2f}")
+    print(f"max_drop_points={summary['max_drop_points']:.2f} fail_drop={args.fail_drop:.2f}")
     print("PASS" if summary["passes"] else "FAIL")
     raise SystemExit(0 if summary["passes"] else 1)
 

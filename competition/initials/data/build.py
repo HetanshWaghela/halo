@@ -3,6 +3,7 @@
 import argparse
 import hashlib
 import json
+import re
 import shutil
 import time
 import unicodedata
@@ -30,7 +31,8 @@ SEED = 42
 MAX_TRAIN_ROWS = 200_000
 HUMAN_TRAIN_ROWS = 150_000
 MAX_TARGET_COPIES = 5
-SODA_MAX_WORDS = 35
+FIRST_LETTER_MAX_WORDS = 25
+SODA_MAX_WORDS = FIRST_LETTER_MAX_WORDS
 DEV_TARGET_ROWS = 500
 TM3_TARGET_ROWS = 500
 TM2_DEV_TURN_TARGET = 1_500
@@ -157,6 +159,7 @@ def row_seeds_from_dialogue(
     group: str,
     split: str,
     source_label: str | None = None,
+    include_empty: bool = False,
 ) -> Iterator[RowSeed]:
     history: list[tuple[str, str]] = []
     writer_turn = 0
@@ -165,7 +168,7 @@ def row_seeds_from_dialogue(
     for speaker, text in dialogue.turns:
         if speaker == "writer":
             letters = letters_for(text)
-            if any(part.isalnum() for part in letters.split()):
+            if include_empty or any(part.isalnum() for part in letters.split()):
                 yield RowSeed(
                     source=source,
                     license_name=dialogue.license,
@@ -188,12 +191,13 @@ def collect_rows(
     split: str,
     counters: defaultdict[str, int],
     source_label: str | None = None,
+    include_empty: bool = False,
 ) -> list[RowSeed]:
     rows: list[RowSeed] = []
     for dialogue in dialogues:
         counters[prefix] += 1
         group = f"{prefix}-{counters[prefix]:06d}"
-        rows.extend(row_seeds_from_dialogue(dialogue, group, split, source_label))
+        rows.extend(row_seeds_from_dialogue(dialogue, group, split, source_label, include_empty))
     return rows
 
 
@@ -210,14 +214,93 @@ def word_count(text: str) -> int:
 
 def length_percentiles(rows: list[RowSeed]) -> dict[str, int]:
     if not rows:
-        return {"p50": 0, "p90": 0, "p99": 0, "max": 0}
+        return {"p50": 0, "p95": 0, "p99": 0, "max": 0}
     lengths = sorted(word_count(row.target) for row in rows)
 
     def nearest_rank(percent: int) -> int:
         index = (percent * len(lengths) + 99) // 100 - 1
         return lengths[max(0, index)]
 
-    return {"p50": nearest_rank(50), "p90": nearest_rank(90), "p99": nearest_rank(99), "max": lengths[-1]}
+    return {"p50": nearest_rank(50), "p95": nearest_rank(95), "p99": nearest_rank(99), "max": lengths[-1]}
+
+
+BRACKETED_TEXT_RE = re.compile(r"[\[\]]")
+SLUR_RE = re.compile(
+    r"\b(?:nigger|nigga|faggot|fag|kike|spic|chink|gook|wetback|tranny|retard|retarded)\b",
+    re.IGNORECASE,
+)
+DIRECT_THREAT_RE = re.compile(
+    r"\b(?:i\s+(?:am\s+)?(?:going to|gonna)|i'?m\s+(?:going to|gonna)|i(?:'ll|\s+will))\s+"
+    r"(?:kill|murder|shoot|stab|rape|beat|hurt)\s+(?:you|u)\b"
+    r"|\bhope\s+(?:you|u)\s+die\b"
+    r"|\b(?:you're|you are|ur)\s+dead(?:\s+to me)?\b",
+    re.IGNORECASE,
+)
+VIOLENCE_AT_YOU_RE = re.compile(r"\b(?:kill|murder|stab|rape)\s+(?:you|u)\b", re.IGNORECASE)
+NEGATED_VIOLENCE_RE = re.compile(
+    r"\b(?:won't|will not|would not|never|not|can't|cannot)\s+(?:kill|murder|stab|rape)\s+(?:you|u)\b",
+    re.IGNORECASE,
+)
+
+
+def empty_or_punctuation_only(text: str) -> bool:
+    return not text.strip() or not any(unicodedata.category(char).startswith(("L", "N")) for char in text)
+
+
+def abusive_or_threatening(text: str) -> bool:
+    normalized = " ".join(text.casefold().split())
+    normalized = re.sub(r"\bshoot\s+(?:you|u)\s+(?:an?|the)\s+(?:email|message|text)\b", "contact you", normalized)
+    if SLUR_RE.search(normalized) or DIRECT_THREAT_RE.search(normalized):
+        return True
+    return bool(VIOLENCE_AT_YOU_RE.search(normalized) and not NEGATED_VIOLENCE_RE.search(normalized))
+
+
+def first_letter_drop_reason(row: RowSeed) -> str | None:
+    target = row.target
+    if empty_or_punctuation_only(target):
+        return "empty_or_punctuation"
+    if BRACKETED_TEXT_RE.search(target):
+        return "bracketed_text"
+    if abusive_or_threatening(target):
+        return "abusive_or_threatening"
+    if word_count(target) > FIRST_LETTER_MAX_WORDS:
+        return "over_25_words"
+    return None
+
+
+def filter_first_letter_rows(rows: list[RowSeed]) -> tuple[list[RowSeed], dict[str, int], dict[str, list[dict]]]:
+    kept = []
+    counts = {
+        "before": len(rows),
+        "empty_or_punctuation_dropped": 0,
+        "bracketed_text_dropped": 0,
+        "abusive_or_threatening_dropped": 0,
+        "over_25_words_dropped": 0,
+    }
+    examples: dict[str, list[dict]] = {
+        "empty_or_punctuation": [],
+        "bracketed_text": [],
+        "abusive_or_threatening": [],
+        "over_25_words": [],
+    }
+    for row in rows:
+        reason = first_letter_drop_reason(row)
+        if reason is None:
+            kept.append(row)
+            continue
+        counts[f"{reason}_dropped"] += 1
+        if len(examples[reason]) < 10:
+            examples[reason].append(
+                {
+                    "source": row.source,
+                    "group": row.group,
+                    "turn_index": row.turn_index,
+                    "target": row.target,
+                    "word_count": word_count(row.target),
+                }
+            )
+    counts["after"] = len(kept)
+    return kept, counts, examples
 
 
 def dedupe_and_cap_rows(rows: list[RowSeed], seed: int, label: str) -> tuple[list[RowSeed], dict[str, int]]:
@@ -334,6 +417,13 @@ def write_rows(path: Path, rows: Iterable[dict]) -> dict:
     return {"path": path.name, "rows": count, "sha256": digest.hexdigest(), "bytes": size}
 
 
+def write_json_document(path: Path, value: dict) -> dict:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    payload = (json.dumps(value, ensure_ascii=False, sort_keys=True, indent=2) + "\n").encode("utf-8")
+    path.write_bytes(payload)
+    return {"path": path.name, "bytes": len(payload), "sha256": hashlib.sha256(payload).hexdigest()}
+
+
 def copy_selected_lines(source: Path, target: Path, indices: list[int]) -> dict:
     wanted = set(indices)
     target.parent.mkdir(parents=True, exist_ok=True)
@@ -435,7 +525,7 @@ def rows_for_tm2(
         path = raw_dir / "taskmaster2" / f"{domain}.json"
         dialogues = iter_taskmaster_file(path, "taskmaster2", license_name, domain)
         train_dialogues = (dialogue for dialogue in dialogues if dialogue.scenario not in dev_scenarios)
-        train.extend(collect_rows(train_dialogues, PREFIXES["taskmaster2"], "train", counters))
+        train.extend(collect_rows(train_dialogues, PREFIXES["taskmaster2"], "train", counters, include_empty=True))
     for domain in TM2_DOMAINS:
         if domain == "movies":
             continue
@@ -498,6 +588,7 @@ def build(
                 PREFIXES["multiwoz22"],
                 "train",
                 counters,
+                include_empty=True,
             )
         )
     human_rows.extend(
@@ -506,6 +597,7 @@ def build(
             PREFIXES["personachat"],
             "train",
             counters,
+            include_empty=True,
         )
     )
     human_rows.extend(
@@ -515,10 +607,15 @@ def build(
             "train",
             counters,
             source_label="imagine",
+            include_empty=True,
         )
     )
 
     human_length_before = length_percentiles(human_rows)
+    human_rows_before_quality_filter = len(human_rows)
+    human_unfiltered_rows = human_rows
+    human_rows, human_quality_filter, human_drop_examples = filter_first_letter_rows(human_rows)
+    human_length_after_quality_filter = length_percentiles(human_rows)
     human_rows, human_filter = dedupe_and_cap_rows(human_rows, seed, "human-target-cap")
     human_length_after_filter = length_percentiles(human_rows)
     human_rows_before_cap = len(human_rows)
@@ -530,12 +627,15 @@ def build(
         PREFIXES["soda"],
         "train",
         counters,
+        include_empty=True,
     )
     soda_length_before = length_percentiles(soda_candidates)
-    soda_candidates_before_length_filter = len(soda_candidates)
-    soda_candidates = [row for row in soda_candidates if word_count(row.target) <= SODA_MAX_WORDS]
-    soda_over_length_dropped = soda_candidates_before_length_filter - len(soda_candidates)
-    soda_length_after_filter = length_percentiles(soda_candidates)
+    soda_candidates_before_quality_filter = len(soda_candidates)
+    soda_unfiltered_rows = soda_candidates
+    soda_candidates, soda_quality_filter, soda_drop_examples = filter_first_letter_rows(soda_candidates)
+    soda_length_after_quality_filter = length_percentiles(soda_candidates)
+    first_letter_length_before = length_percentiles([*human_unfiltered_rows, *soda_unfiltered_rows])
+    first_letter_length_after_quality_filter = length_percentiles([*human_rows, *soda_candidates])
     soda_candidates, soda_filter = dedupe_and_cap_rows(soda_candidates, seed, "soda-target-cap")
     soda_limit = min(len(soda_candidates), len(human_rows) // 3)
     soda_rows = limited_by_hash(soda_candidates, soda_limit, seed, "soda-train-limit")
@@ -556,6 +656,15 @@ def build(
     training_texts.discard("")
     token_variants, token_index = unique_token_sets(training_texts)
 
+    drop_examples_info = write_json_document(
+        processed / "dropped-examples.json",
+        {
+            "note": "first ten rows dropped by each first-letter quality rule, in deterministic encounter order",
+            "human": human_drop_examples,
+            "soda": soda_drop_examples,
+        },
+    )
+
     train_rows = training_rows(train_candidates, seed)
     train_info = write_rows(processed / "train.jsonl", train_rows)
 
@@ -572,10 +681,12 @@ def build(
         int(train_info["rows"] * general_fraction / (1 - general_fraction)) if general_fraction else 0
     )
     general_rows, general_stats = general_rows_for_cache(
-        [raw_dir / "general" / "oasst1-train.parquet", raw_dir / "general" / "oasst1-validation.parquet"],
+        [raw_dir / "general" / "oasst2-train.parquet", raw_dir / "general" / "oasst2-validation.parquet"],
         Path(__file__).with_name("general_prompts.jsonl"),
         general_target_rows,
         seed,
+        raw_dir / "nemotron-tokenizer",
+        [raw_dir / "general" / "oasst1-train.parquet", raw_dir / "general" / "oasst1-validation.parquet"],
     )
     general_info = write_rows(processed / "general.jsonl", general_rows)
     requested_pilot_rows = (
@@ -705,8 +816,8 @@ def build(
         "train": "mixed",
         "pilot-5k": "mixed",
         "pilot-25k": "mixed",
-        "general": source_license(lock, "openassistant-oasst1"),
-        "general-pilot": source_license(lock, "openassistant-oasst1"),
+        "general": source_license(lock, "openassistant-oasst2"),
+        "general-pilot": source_license(lock, "openassistant-oasst2"),
         "dev": tm2_license,
         "taskmaster1-test": tm1_license,
         "taskmaster3-test": tm3_license,
@@ -729,16 +840,19 @@ def build(
             "taskmaster2_dev_scenarios": sorted(dev_scenarios),
             "soda_rows_before_cap": len(soda_candidates),
             "human_rows_before_cap": human_rows_before_cap,
+            "human_rows_before_quality_filter": human_rows_before_quality_filter,
+            "human_quality_filter": human_quality_filter,
             "human_rows_before_dedup": human_filter["before"],
             "human_rows_after_dedup_cap": human_filter["after"],
             "human_exact_prompt_target_duplicates_dropped": human_filter["exact_prompt_target_duplicates_dropped"],
             "human_target_cap_rows_dropped": human_filter["target_cap_rows_dropped"],
             "human_unique_normalized_targets_after_cap": human_filter["unique_normalized_targets"],
             "human_target_words_before": human_length_before,
+            "human_target_words_after_quality_filter": human_length_after_quality_filter,
             "human_target_words_after_dedup_cap": human_length_after_filter,
             "human_target_words_after_cap": human_length_after_cap,
-            "soda_rows_before_length_filter": soda_candidates_before_length_filter,
-            "soda_rows_over_35_words_dropped": soda_over_length_dropped,
+            "soda_rows_before_quality_filter": soda_candidates_before_quality_filter,
+            "soda_quality_filter": soda_quality_filter,
             "soda_exact_prompt_target_duplicates_dropped": soda_filter["exact_prompt_target_duplicates_dropped"],
             "soda_target_cap_rows_dropped": soda_filter["target_cap_rows_dropped"],
             "soda_unique_normalized_targets_after_cap": soda_filter["unique_normalized_targets"],
@@ -747,8 +861,10 @@ def build(
             "train_target_cap_rows_dropped": train_filter["target_cap_rows_dropped"],
             "train_unique_normalized_targets_after_cap": train_filter["unique_normalized_targets"],
             "soda_target_words_before": soda_length_before,
-            "soda_target_words_after_length_filter": soda_length_after_filter,
+            "soda_target_words_after_quality_filter": soda_length_after_quality_filter,
             "soda_target_words_after_cap": soda_length_after_cap,
+            "first_letter_target_words_before_quality_filter": first_letter_length_before,
+            "first_letter_target_words_after_quality_filter": first_letter_length_after_quality_filter,
             "general_rows_requested": general_target_rows,
             "general_rows_written": general_info["rows"],
             "general_rows_shortfall": max(0, general_target_rows - general_info["rows"]),
@@ -764,6 +880,7 @@ def build(
             "dev_rows": DEV_TARGET_ROWS,
             "taskmaster3_rows_minimum": TM3_TARGET_ROWS,
         },
+        "artifacts": {"dropped_examples": drop_examples_info},
         "splits": split_entries,
     }
     if audit_info is not None:

@@ -37,12 +37,14 @@ VLLM_SERVER_URL=http://127.0.0.1:8000 python -m competition.initials.evaluation.
   --output-dir /tmp/initials-eval-results
 ```
 
-Rank the saved checkpoints on the locked dev panel:
+Rank the saved checkpoints on the locked dev panel and reject checkpoints whose general-skills drop exceeds 2 points:
 
 ```bash
 python competition/initials/scripts/pick_checkpoint.py \
   --checkpoint-root /tmp/initials-checkpoints/initials-main \
-  --dev-file competition/initials/data/processed/dev.jsonl
+  --dev-file competition/initials/data/processed/dev.jsonl \
+  --general-file competition/initials/data/general_prompts.jsonl \
+  --general-base-model <base-model-name>
 ```
 
 `recipes/pilot.yaml` is the small pilot. `recipes/initials.yaml` is the main run. Both use the pinned Bolt-E2B revision, completion-only labels, LoRA rank 16, `sdpa`, no packing and seed 42. `tests/golden/run_golden.py` verifies the tokenizer, prompt parity and label masking on CPU. `scripts/preflight_gpu.py` runs the stage-B GPU checks in order. `export/merge.sh`, `export/quantize.sh` and `export/parity.py` produce and compare the merged and quantized exports.

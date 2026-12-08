@@ -50,6 +50,8 @@ def main() -> None:
     url = endpoint_url()
     output_rows = []
     for index, row in enumerate(rows, 1):
+        if str(row.get("answer", "")).strip():
+            raise ValueError("input rows already carry gold answers; refusing to overwrite them")
         filled = dict(row)
         answer = ask(url, args.model, row["prompt"], args.seed + index, args.max_tokens)
         filled["answer"] = answer
