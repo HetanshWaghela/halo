@@ -27,6 +27,36 @@ def row(row_id, category, letters, answer, scoring, extra=None):
     return value
 
 
+def choice_row(answer="precipitation"):
+    prompt = (
+        "What causes rain?\n\n"
+        "Choices: (A) evaporation (B) condensation (C) precipitation (D) clouds\n\n"
+        "Answer with only the correct choice text."
+    )
+    return {
+        "id": "knowledge-test",
+        "category": "knowledge",
+        "prompt": prompt,
+        "answer": answer,
+        "scoring": "containment",
+    }
+
+
+def speedometer_row():
+    prompt = (
+        "What measures miles per hour?\n\n"
+        "Choices: (A) visibility (B) a ruler (C) a speedometer (D) a microscope\n\n"
+        "Answer with only the correct choice text."
+    )
+    return {
+        "id": "knowledge-article",
+        "category": "knowledge",
+        "prompt": prompt,
+        "answer": "a speedometer",
+        "scoring": "containment",
+    }
+
+
 class GeneralEvalTest(unittest.TestCase):
     def test_numeric_modes(self):
         self.assertTrue(score_answer("42", "42", "numeric"))
@@ -42,6 +72,35 @@ class GeneralEvalTest(unittest.TestCase):
         self.assertTrue(
             score_answer('{"name":"f","arguments":{"x":1}}.', '{"arguments":{"x":1},"name":"f"}', "tool_call")
         )
+
+    def test_knowledge_correct_choice_letters(self):
+        row = choice_row()
+        for output in ("C", "(C)", "C.", "C)", "c"):
+            with self.subTest(output=output):
+                self.assertTrue(score_answer(output, "precipitation", "containment", row))
+
+    def test_knowledge_choice_letter_with_text(self):
+        row = choice_row()
+        for output in ("C precipitation", "(C) precipitation", "C. precipitation", "C) precipitation"):
+            with self.subTest(output=output):
+                self.assertTrue(score_answer(output, "precipitation", "containment", row))
+
+    def test_knowledge_wrong_or_repeated_choice_letter(self):
+        row = choice_row()
+        for output in ("B", "(B) precipitation", "C B", "(C) (B) precipitation"):
+            with self.subTest(output=output):
+                self.assertFalse(score_answer(output, "precipitation", "containment", row))
+
+    def test_knowledge_choice_text_alone(self):
+        self.assertTrue(score_answer("precipitation", "precipitation", "containment", choice_row()))
+        self.assertTrue(score_answer("The answer is precipitation.", "precipitation", "containment", choice_row()))
+        self.assertTrue(score_answer("X precipitation", "precipitation", "containment", choice_row()))
+
+    def test_knowledge_single_letter_word_scores_by_text(self):
+        row = speedometer_row()
+        self.assertTrue(score_answer("A speedometer", "a speedometer", "containment", row))
+        self.assertFalse(score_answer("A ruler", "a speedometer", "containment", row))
+        self.assertFalse(score_answer("(B) a speedometer", "a speedometer", "containment", row))
 
     def test_ifeval_constraints(self):
         self.assertTrue(check_constraint("no commas here", {"type": "punctuation:no_comma"}))

@@ -17,6 +17,13 @@ from .text_units import normalize_words
 
 _NUMBER = re.compile(r"[-+]?(?:\d+(?:\.\d*)?|\.\d+)")
 _WORD = re.compile(r"\b\w+\b", re.UNICODE)
+_CHOICES_BLOCK = re.compile(
+    r"(?:^|\n)Choices:\s*(.*?)\n\s*\nAnswer with only the correct choice text\.?\s*$",
+    re.DOTALL,
+)
+_CHOICE_MARKER = re.compile(r"\(([A-Z])\)")
+_CHOICE_TOKEN = re.compile(r"^\s*(?:\(\s*([A-Za-z])\s*\)|([A-Za-z])([.)])?)(?=\s|$)")
+_SINGLE_LETTER_WORDS = {"A", "I"}
 BOOTSTRAP_REPLICATES = 10_000
 
 
@@ -121,6 +128,89 @@ def check_constraint(output: str, check: dict[str, Any]) -> bool:
     raise ValueError(f"unsupported instruction check {kind!r}")
 
 
+def _prompt_text(row: dict[str, Any]) -> str:
+    prompt = row.get("prompt", row.get("question"))
+    if isinstance(prompt, str):
+        return prompt
+    messages = row.get("messages")
+    if isinstance(messages, list):
+        for message in reversed(messages):
+            if isinstance(message, dict) and message.get("role") == "user":
+                return str(message.get("content", ""))
+    return ""
+
+
+def _choice_map(prompt: str) -> dict[str, str]:
+    match = _CHOICES_BLOCK.search(prompt)
+    if not match:
+        return {}
+    text = match.group(1)
+    markers = list(_CHOICE_MARKER.finditer(text))
+    choices = {}
+    for index, marker in enumerate(markers):
+        end = markers[index + 1].start() if index + 1 < len(markers) else len(text)
+        choice = text[marker.end() : end].strip()
+        if choice:
+            choices[marker.group(1)] = choice
+    return choices
+
+
+def _gold_choice_letter(choices: dict[str, str], expected: str) -> str | None:
+    wanted = normalize_words(expected)
+    matches = [letter for letter, choice in choices.items() if normalize_words(choice) == wanted]
+    return matches[0] if len(matches) == 1 else None
+
+
+def _choice_token(text: str, valid_letters: set[str], position: int = 0) -> tuple[str, int, bool] | None:
+    match = _CHOICE_TOKEN.match(text[position:])
+    if not match:
+        return None
+    letter = (match.group(1) or match.group(2)).upper()
+    if letter not in valid_letters:
+        return None
+    marked = bool(match.group(1) or match.group(3))
+    return letter, position + match.end(), marked
+
+
+def _starts_with_answer(text: str, expected: str) -> bool:
+    answer = normalize_words(expected)
+    words = normalize_words(text)
+    return bool(answer and (words == answer or words.startswith(answer + " ")))
+
+
+def _choice_letter_score(output: str, expected: str, row: dict[str, Any] | None) -> bool | None:
+    if row is None:
+        return None
+    choices = _choice_map(_prompt_text(row))
+    gold = _gold_choice_letter(choices, expected)
+    if gold is None:
+        return None
+    first = _choice_token(output, set(choices))
+    if first is None:
+        return None
+    letter, end, marked = first
+    rest = output[end:]
+    # A bare leading "a" or "I" is treated as an ordinary word unless it is the gold letter.
+    if not marked and rest.strip() and letter in _SINGLE_LETTER_WORDS and letter != gold:
+        return None
+    if letter != gold:
+        return False
+    if not rest.strip():
+        return True
+    second = _choice_token(output, set(choices), end)
+    if second is not None and second[2]:
+        return False
+    if _starts_with_answer(rest, expected):
+        return True
+    return second is None
+
+
+def _contains_answer(output: str, expected: str) -> bool:
+    answer = normalize_words(expected)
+    text = f" {normalize_words(output)} "
+    return bool(answer and f" {answer} " in text)
+
+
 def score_answer(output: str, expected: str, method: str, row: dict[str, Any] | None = None) -> bool:
     if method == "numeric":
         want = _numbers(expected)
@@ -131,9 +221,10 @@ def score_answer(output: str, expected: str, method: str, row: dict[str, Any] | 
         got = _numbers(output)
         return bool(want and got and abs(got[-1] - want[-1]) < 1e-9)
     if method == "containment":
-        answer = normalize_words(expected)
-        text = f" {normalize_words(output)} "
-        return bool(answer and f" {answer} " in text)
+        letter_score = _choice_letter_score(output, expected, row)
+        if letter_score is not None:
+            return letter_score
+        return _contains_answer(output, expected)
     if method == "json":
         try:
             return _canonical_json(output) == _canonical_json(expected)
@@ -248,6 +339,35 @@ def validate_rows(rows: list[dict[str, Any]], input_path: Path) -> None:
             raise ValueError(f"{input_path}:{index}: tool_call rows need tools")
 
 
+def summarize_categories(
+    result_rows: list[dict[str, Any]], seed: int, fail_drop: float
+) -> tuple[dict[str, dict[str, Any]], list[str], float]:
+    categories: dict[str, dict[str, Any]] = {}
+    failing_categories = []
+    for category in sorted({row["category"] for row in result_rows}):
+        subset = [row for row in result_rows if row["category"] == category]
+        base_hits = sum(row["base_correct"] for row in subset)
+        tuned_hits = sum(row["tuned_correct"] for row in subset)
+        base_rate = base_hits / len(subset)
+        tuned_rate = tuned_hits / len(subset)
+        drop = 100.0 * (base_rate - tuned_rate)
+        interval = paired_bootstrap_interval(subset, seed, category)
+        categories[category] = {
+            "items": len(subset),
+            "base_hits": base_hits,
+            "tuned_hits": tuned_hits,
+            "base_rate": base_rate,
+            "tuned_rate": tuned_rate,
+            "drop_points": drop,
+            "tuned_minus_base_points_ci95": interval,
+            "bootstrap_replicates": BOOTSTRAP_REPLICATES,
+        }
+        if drop > fail_drop:
+            failing_categories.append(category)
+    max_drop = max((category["drop_points"] for category in categories.values()), default=0.0)
+    return categories, failing_categories, max_drop
+
+
 def evaluate_general(args: argparse.Namespace) -> dict[str, Any]:
     rows = read_jsonl(args.input)
     if args.max_items is not None:
@@ -280,29 +400,7 @@ def evaluate_general(args: argparse.Namespace) -> dict[str, Any]:
             }
         )
 
-    categories: dict[str, dict[str, Any]] = {}
-    failing_categories = []
-    for category in sorted({row["category"] for row in result_rows}):
-        subset = [row for row in result_rows if row["category"] == category]
-        base_hits = sum(row["base_correct"] for row in subset)
-        tuned_hits = sum(row["tuned_correct"] for row in subset)
-        base_rate = base_hits / len(subset)
-        tuned_rate = tuned_hits / len(subset)
-        drop = 100.0 * (base_rate - tuned_rate)
-        interval = paired_bootstrap_interval(subset, args.seed, category)
-        categories[category] = {
-            "items": len(subset),
-            "base_hits": base_hits,
-            "tuned_hits": tuned_hits,
-            "base_rate": base_rate,
-            "tuned_rate": tuned_rate,
-            "drop_points": drop,
-            "tuned_minus_base_points_ci95": interval,
-            "bootstrap_replicates": BOOTSTRAP_REPLICATES,
-        }
-        if drop > args.fail_drop:
-            failing_categories.append(category)
-    max_drop = max((category["drop_points"] for category in categories.values()), default=0.0)
+    categories, failing_categories, max_drop = summarize_categories(result_rows, args.seed, args.fail_drop)
     output_dir = args.output_dir
     output_dir.mkdir(parents=True, exist_ok=True)
     write_jsonl(output_dir / "general-items.jsonl", result_rows)
