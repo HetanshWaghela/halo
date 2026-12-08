@@ -72,7 +72,8 @@ def sha256_file(path: Path) -> str:
 def download(url: str, target: Path) -> None:
     target.parent.mkdir(parents=True, exist_ok=True)
     temporary = target.with_name(target.name + ".part")
-    with urllib.request.urlopen(url, timeout=180.0) as response, open(temporary, "wb") as handle:
+    request = urllib.request.Request(url, headers={"User-Agent": "halo-data-builder/1.0"})
+    with urllib.request.urlopen(request, timeout=180.0) as response, open(temporary, "wb") as handle:
         shutil.copyfileobj(response, handle, length=1024 * 1024)
     temporary.replace(target)
 

@@ -14,6 +14,7 @@ import modal
 REPO_ROOT = Path(__file__).resolve().parents[3]
 IMAGE_TAG = "public.ecr.aws/whitecircle/halo:hopper-1.3.0"
 VOLUME_NAME = "initials-halo-runs"
+PROCESSED_DATA_DIR = "/mnt/halo/data/processed"
 
 
 def repo_commit() -> str:
@@ -98,6 +99,8 @@ def train(recipe: str, commit: str, digest: str) -> int:
         (Path("/mnt/halo") / subdir).mkdir(parents=True, exist_ok=True)
     os.chdir("/workspace")
     print_identity(commit, digest)
+    if not Path(PROCESSED_DATA_DIR).is_dir():
+        raise FileNotFoundError(f"processed data is not in the run volume at {PROCESSED_DATA_DIR}")
     rc = run_checked(["bash", "competition/initials/scripts/train.sh", recipe])
     elapsed = time.time() - start
     billed = math.ceil(elapsed)
@@ -116,6 +119,8 @@ def preflight(recipe: str, data: str, commit: str, digest: str) -> int:
         (Path("/mnt/halo") / subdir).mkdir(parents=True, exist_ok=True)
     os.chdir("/workspace")
     print_identity(commit, digest)
+    if not Path(data).is_file():
+        raise FileNotFoundError(f"processed data file is not in the run volume: {data}")
     rc = run_checked(
         [
             "python",
@@ -143,7 +148,7 @@ def preflight(recipe: str, data: str, commit: str, digest: str) -> int:
 @app.local_entrypoint()
 def main(
     recipe: str = "competition/initials/recipes/pilot.yaml",
-    data: str = "competition/initials/data/pilot-5k.jsonl",
+    data: str = f"{PROCESSED_DATA_DIR}/pilot-5k.jsonl",
     mode: str = "preflight",
 ) -> None:
     commit = repo_commit()
