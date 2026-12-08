@@ -138,7 +138,7 @@ def train(recipe: str, commit: str, digest: str) -> int:
     billed = math.ceil(elapsed)
     print(f"modal_billed_seconds={billed}", flush=True)
     record = {"recipe": recipe, "commit": commit, "image_digest": digest, "billed_seconds": billed, "returncode": rc}
-    name = time.strftime("train-%Y%m%dT%H%M%SZ", time.gmtime()) + ".json"
+    name = f"train-{Path(recipe).stem}-" + time.strftime("%Y%m%dT%H%M%SZ", time.gmtime()) + ".json"
     Path("/mnt/halo/billing", name).write_text(json.dumps(record, sort_keys=True) + "\n")
     volume.commit()
     return rc

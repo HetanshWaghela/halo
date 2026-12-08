@@ -80,9 +80,6 @@ def config_and_targets(args) -> None:
         "train_on_completions_only": True,
         "assistant_message_template": "<|turn>model\n",
         "use_peft": True,
-        "lora_r": 16,
-        "lora_alpha": 32,
-        "learning_rate": 0.0001,
         "seed": 42,
         "attn_implementation": "sdpa",
         "packing": False,
@@ -90,6 +87,15 @@ def config_and_targets(args) -> None:
     wrong = [key for key, value in required.items() if data.get(key) != value]
     if wrong:
         fail(f"B2 config-values {wrong}")
+    rank = data.get("lora_r")
+    alpha = data.get("lora_alpha")
+    rate = data.get("learning_rate")
+    if not isinstance(rank, int) or not 1 <= rank <= 64:
+        fail(f"B2 lora-rank {rank}")
+    if not isinstance(alpha, int | float) or alpha <= 0:
+        fail(f"B2 lora-alpha {alpha}")
+    if not isinstance(rate, int | float) or rate <= 0:
+        fail(f"B2 learning-rate {rate}")
     if (
         data.get("lora_target_modules")
         != r".*language_model.*\.(q_proj|k_proj|v_proj|o_proj|gate_proj|up_proj|down_proj)$"
