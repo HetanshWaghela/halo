@@ -402,6 +402,14 @@ def main() -> int:
         print("PREFLIGHT SERVE PASS", flush=True)
         return 0
 
+    # Preflight scratch lives on a persistent volume; start each training stage from a clean slate.
+    for stale in ("overfit-output", "merged", "artifacts.json"):
+        path = args.work_dir / stale
+        if path.is_dir():
+            shutil.rmtree(path)
+        elif path.exists():
+            path.unlink()
+
     identity(args)
     config_and_targets(args)
     labels_check(args)
