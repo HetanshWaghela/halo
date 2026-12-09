@@ -65,6 +65,10 @@ SEED = 42
 VOLUME_ROOT = Path("/mnt/halo")
 DATA_CACHE = VOLUME_ROOT / "data-cache"
 PROCESSED_DIR = Path("/tmp/initials-data/processed")
+PROCESSED_DATA_ROOTS = {
+    "v1": Path("/tmp/initials-data/processed"),
+    "v2": Path("/tmp/initials-data/processed-v2"),
+}
 GENERAL_PROMPTS = Path("/workspace/competition/initials/data/general_prompts.jsonl")
 DATA_PYTHON_DEPS = DATA_CACHE / "python-deps"
 DATA_PYTHON_REQUIREMENTS = ("pyarrow==24.0.0", "jinja2==3.1.6", "markupsafe==3.0.3")
@@ -96,15 +100,23 @@ DATA_INPUT_FILES = (
     "competition/initials/common/prompt.py",
     "competition/initials/evaluation/jsonl.py",
     "competition/initials/data/build.py",
+    "competition/initials/data/contamination.py",
     "competition/initials/data/dialogues.py",
     "competition/initials/data/distill_split.py",
     "competition/initials/data/general.py",
     "competition/initials/data/general_prompts.jsonl",
     "competition/initials/data/noise.py",
+    "competition/initials/data/sentences.py",
     "competition/initials/data/sources.lock",
     "competition/initials/data/spanish/build.py",
     "competition/initials/data/spanish/sources.lock",
 )
+DATA_INPUT_FILES_V2_EXTRA = (
+    "competition/initials/data/build_v2.py",
+    "competition/initials/data/dev_panel_v1_ids.json",
+    "competition/initials/data/v2_sources.py",
+)
+DATA_VERSIONS = ("v1", "v2")
 GRID_PASS_THROUGH = {
     "decode": "decode",
     "row-limit": "row_limit",
@@ -122,7 +134,7 @@ GRID_PASS_THROUGH = {
     "repair-sim": "repair_sim",
     "repair-max-steps": "repair_max_steps",
 }
-GRID_ENTRY_KEYS = {"model", "panels", "general", "repeats", *GRID_PASS_THROUGH}
+GRID_ENTRY_KEYS = {"model", "panels", "general", "repeats", "data-version", *GRID_PASS_THROUGH}
 
 
 @dataclass(frozen=True)
@@ -238,9 +250,22 @@ def workspace_root() -> Path:
     return Path("/workspace") if mounted.is_dir() else REPO_ROOT
 
 
-def data_input_fingerprint(root: Path) -> str:
+def validate_data_version(value: str) -> str:
+    if value not in DATA_VERSIONS:
+        raise ValueError(f"data version must be one of {', '.join(DATA_VERSIONS)}")
+    return value
+
+
+def data_input_files(data_version: str = "v1") -> tuple[str, ...]:
+    validate_data_version(data_version)
+    if data_version == "v2":
+        return DATA_INPUT_FILES + DATA_INPUT_FILES_V2_EXTRA
+    return DATA_INPUT_FILES
+
+
+def data_input_fingerprint(root: Path, data_version: str = "v1") -> str:
     entries = {}
-    for relative in DATA_INPUT_FILES:
+    for relative in data_input_files(data_version):
         path = root / relative
         if not path.is_file():
             raise FileNotFoundError(f"data input is missing: {path}")
@@ -252,10 +277,14 @@ def data_input_fingerprint(root: Path) -> str:
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
 
-def data_cache_key(commit: str, root: Path) -> tuple[str, str]:
+def data_cache_key(commit: str, root: Path, data_version: str = "v1") -> tuple[str, str]:
+    validate_data_version(data_version)
     lock_path = root / "competition/initials/data/sources.lock"
     lock_hash = sha256_file(lock_path)
-    return f"{clean_name(commit, 'commit')}-{lock_hash}", lock_hash
+    key = f"{clean_name(commit, 'commit')}-{lock_hash}"
+    if data_version != "v1":
+        key += f"-{data_version}"
+    return key, lock_hash
 
 
 def processed_output_error(processed_dir: Path) -> str | None:
@@ -295,12 +324,17 @@ def read_cache_metadata(cache_dir: Path) -> dict[str, Any] | None:
     return value if isinstance(value, dict) else None
 
 
-def processed_cache_status(cache_dir: Path, commit: str, fingerprint: str) -> tuple[bool, str]:
+def processed_cache_status(
+    cache_dir: Path, commit: str, fingerprint: str, data_version: str = "v1"
+) -> tuple[bool, str]:
+    validate_data_version(data_version)
     metadata = read_cache_metadata(cache_dir)
     if metadata is None:
         return False, "missing-metadata"
     if metadata.get("commit") != commit:
         return False, "commit-mismatch"
+    if metadata.get("data_version", "v1") != data_version:
+        return False, "data-version-mismatch"
     if metadata.get("input_fingerprint") != fingerprint:
         return False, "input-fingerprint-mismatch"
     manifest_path = cache_dir / "processed" / "manifest.json"
@@ -401,6 +435,14 @@ def parse_grid_entry(value: Any, index: int) -> dict[str, Any]:
     repeats = value.get("repeats", 1)
     if not isinstance(repeats, int) or isinstance(repeats, bool) or repeats < 1:
         raise ValueError(f"grid entry {index} repeats must be a positive integer")
+    data_version = value.get("data-version")
+    if data_version is not None:
+        if not isinstance(data_version, str):
+            raise ValueError(f"grid entry {index} data-version must be v1 or v2")
+        try:
+            data_version = validate_data_version(data_version)
+        except ValueError as error:
+            raise ValueError(f"grid entry {index} data-version must be v1 or v2") from error
     options = {}
     for json_key, field in GRID_PASS_THROUGH.items():
         if json_key in value:
@@ -411,6 +453,7 @@ def parse_grid_entry(value: Any, index: int) -> dict[str, Any]:
         "panels": panels,
         "general": general,
         "repeats": repeats,
+        "data_version": data_version,
         "options": dict(vars(normalized)),
     }
 
@@ -445,15 +488,21 @@ def expand_grid_entries(entries: list[dict[str, Any]]) -> list[dict[str, Any]]:
     for entry_index, entry in enumerate(entries, 1):
         options = validate_evaluation_options(EvaluationOptions(**entry["options"]))
         spec = resolve_model(entry["model"])
+        override = entry.get("data_version")
+        data_version = data_version_for_spec(spec, override)
         for repeat_index in range(entry["repeats"]):
             seed = repeat_seed(repeat_index)
             tag = result_tag(spec, options, seed)
+            if data_version == "v2" or override is not None:
+                tag = clean_name(f"{tag}-data-{data_version}", "result tag")
             if tag in seen_tags:
                 raise ValueError(f"duplicate result tag {tag!r} in grid entries {seen_tags[tag]} and {entry_index}")
             seen_tags[tag] = entry_index
             expanded.append(
                 {
                     **entry,
+                    "data_version": data_version,
+                    "data_version_override": override,
                     "entry_index": entry_index,
                     "repeat_index": repeat_index,
                     "repeat_number": repeat_index + 1,
@@ -745,13 +794,17 @@ def spanish_build_command() -> list[str]:
     ]
 
 
-def data_build_commands(spanish: bool = False, output_dir: Path = PROCESSED_DIR) -> list[tuple[list[str], str]]:
+def data_build_commands(
+    spanish: bool = False, output_dir: Path = PROCESSED_DIR, data_version: str = "v1"
+) -> list[tuple[list[str], str]]:
+    validate_data_version(data_version)
+    module = "competition.initials.data.build_v2" if data_version == "v2" else "competition.initials.data.build"
     commands = [
         (
             [
                 "python",
                 "-m",
-                "competition.initials.data.build",
+                module,
                 "--cache",
                 str(DATA_CACHE),
                 "--output",
@@ -765,9 +818,11 @@ def data_build_commands(spanish: bool = False, output_dir: Path = PROCESSED_DIR)
     return commands
 
 
-def rebuild_data(log_dir: Path, spanish: bool = False, output_dir: Path = PROCESSED_DIR) -> None:
+def rebuild_data(
+    log_dir: Path, spanish: bool = False, output_dir: Path = PROCESSED_DIR, data_version: str = "v1"
+) -> None:
     ensure_data_python(log_dir)
-    for command, name in data_build_commands(spanish, output_dir):
+    for command, name in data_build_commands(spanish, output_dir, data_version):
         require_success(run_logged(command, log_dir / name), name)
 
 
@@ -808,15 +863,16 @@ def ensure_spanish_data(log_dir: Path) -> None:
         raise RuntimeError(f"freshly built Spanish data failed verification: {error}")
 
 
-def prepare_processed_data(commit: str, log_dir: Path, spanish: bool = False) -> Path:
+def prepare_processed_data(commit: str, log_dir: Path, spanish: bool = False, data_version: str = "v1") -> Path:
+    validate_data_version(data_version)
     data_start = time.monotonic()
     root = workspace_root()
-    key, lock_hash = data_cache_key(commit, root)
-    fingerprint = data_input_fingerprint(root)
+    key, lock_hash = data_cache_key(commit, root, data_version)
+    fingerprint = data_input_fingerprint(root, data_version)
     cache_dir = PROCESSED_CACHE_ROOT / key
     check_start = time.monotonic()
-    hit, reason = processed_cache_status(cache_dir, commit, fingerprint)
-    print(f"data_cache_key={key}", flush=True)
+    hit, reason = processed_cache_status(cache_dir, commit, fingerprint, data_version)
+    print(f"data_version={data_version} data_cache_key={key}", flush=True)
     print(f"data_cache_status={'hit' if hit else 'miss'} reason={reason}", flush=True)
     print_timing("cache-check", check_start)
     if hit:
@@ -829,7 +885,7 @@ def prepare_processed_data(commit: str, log_dir: Path, spanish: bool = False) ->
     staging = PROCESSED_CACHE_ROOT / ("building-" + unique_name())
     if staging.exists():
         shutil.rmtree(staging)
-    rebuild_data(log_dir, spanish=spanish, output_dir=staging / "processed")
+    rebuild_data(log_dir, spanish=spanish, output_dir=staging / "processed", data_version=data_version)
     error = processed_output_error(staging / "processed")
     if error:
         raise RuntimeError(f"freshly built processed data failed verification: {error}")
@@ -837,6 +893,7 @@ def prepare_processed_data(commit: str, log_dir: Path, spanish: bool = False) ->
     metadata = {
         "schema": 1,
         "commit": commit,
+        "data_version": data_version,
         "sources_lock_sha256": lock_hash,
         "input_fingerprint": fingerprint,
         "manifest_sha256": sha256_file(manifest_path),
@@ -847,7 +904,7 @@ def prepare_processed_data(commit: str, log_dir: Path, spanish: bool = False) ->
         with suppress(OSError):
             cache_dir.rename(stale)
     if not publish_cache(staging, cache_dir):
-        hit, reason = processed_cache_status(cache_dir, commit, fingerprint)
+        hit, reason = processed_cache_status(cache_dir, commit, fingerprint, data_version)
         if not hit:
             raise RuntimeError(f"concurrently published processed data cache is invalid: {reason}")
     print_timing("data", data_start)
@@ -883,8 +940,16 @@ def default_training_files(processed_dir: Path) -> list[Path]:
     return [path for path in (processed_dir / "train.jsonl", processed_dir / "general-sd.jsonl") if path.is_file()]
 
 
-def prepare_runtime_panels(panels: list[str], processed_dir: Path) -> None:
-    inputs = PREPARED_EVAL_CACHE / "inputs"
+def prepared_eval_cache(data_version: str = "v1") -> Path:
+    validate_data_version(data_version)
+    if data_version == "v1":
+        return PREPARED_EVAL_CACHE
+    return PREPARED_EVAL_CACHE.with_name(f"{PREPARED_EVAL_CACHE.name}-{data_version}")
+
+
+def prepare_runtime_panels(panels: list[str], processed_dir: Path, data_version: str = "v1") -> None:
+    prepared_cache = prepared_eval_cache(data_version)
+    inputs = prepared_cache / "inputs"
     needed = set(panels)
     training_files = default_training_files(processed_dir)
     training_texts = training_texts_from_files(training_files) if training_files else set()
@@ -900,24 +965,27 @@ def prepare_runtime_panels(panels: list[str], processed_dir: Path) -> None:
         )
         _write_runtime_rows(inputs / "tm1-cai.jsonl", rows)
     if "turk-corrected" in needed:
-        build_turk_corrected_panel(PREPARED_EVAL_CACHE, inputs / "turk-corrected.jsonl", training_texts)
+        build_turk_corrected_panel(prepared_cache, inputs / "turk-corrected.jsonl", training_texts)
     if "tm1-cai-noise" in needed:
         rows = read_jsonl(inputs / "tm1-cai.jsonl")
         noisy, stats = apply_paper_noise(rows, seed=42)
         info = _write_runtime_rows(inputs / "tm1-cai-noise.jsonl", noisy)
         write_json(inputs / "tm1-cai-noise.stats.json", {**info, **stats})
     if "turk-noise" in needed:
-        rows = read_jsonl(Path(str(panel_input("turk", processed_dir=processed_dir)["path"])))
+        rows = read_jsonl(
+            Path(str(panel_input("turk", processed_dir=processed_dir, data_version=data_version)["path"]))
+        )
         noisy, stats = apply_paper_noise(rows, seed=42)
         info = _write_runtime_rows(inputs / "turk-noise.jsonl", noisy)
         write_json(inputs / "turk-noise.stats.json", {**info, **stats})
 
 
-def prepare_evaluation_panels(panels: list[str], processed_dir: Path, log_dir: Path) -> None:
+def prepare_evaluation_panels(panels: list[str], processed_dir: Path, log_dir: Path, data_version: str = "v1") -> None:
+    prepared_cache = prepared_eval_cache(data_version)
     if "tm1-user2" in panels or "tm1-paper" in panels:
         require_success(
             run_logged(
-                prepare_panel_command(processed_dir / "manifest.json", PREPARED_EVAL_CACHE, "tm1-user2"),
+                prepare_panel_command(processed_dir / "manifest.json", prepared_cache, "tm1-user2"),
                 log_dir / "prepare-tm1-paper",
             ),
             "tm1-user2 preparation",
@@ -925,26 +993,27 @@ def prepare_evaluation_panels(panels: list[str], processed_dir: Path, log_dir: P
     if "turk" in panels or "turk-noise" in panels:
         require_success(
             run_logged(
-                prepare_panel_command(
-                    TURK_MANIFEST, PREPARED_EVAL_CACHE, "turk", default_training_files(processed_dir)
-                ),
+                prepare_panel_command(TURK_MANIFEST, prepared_cache, "turk", default_training_files(processed_dir)),
                 log_dir / "prepare-turk",
             ),
             "turk preparation",
         )
-    prepare_runtime_panels(panels, processed_dir)
+    prepare_runtime_panels(panels, processed_dir, data_version)
 
 
-def panel_input(panel: str, processed_dir: Path = PROCESSED_DIR, cache_dir: Path = DATA_CACHE) -> dict[str, Any]:
+def panel_input(
+    panel: str, processed_dir: Path = PROCESSED_DIR, cache_dir: Path = DATA_CACHE, data_version: str = "v1"
+) -> dict[str, Any]:
     if panel not in PANEL_KEYS:
         raise ValueError(f"unknown panel {panel!r}")
+    prepared_cache = prepared_eval_cache(data_version)
     if panel in {"tm1-paper", "tm1-user2", "turk"}:
-        prepared_path = PREPARED_EVAL_CACHE / "prepared.json"
+        prepared_path = prepared_cache / "prepared.json"
         prepared = json.loads(prepared_path.read_text(encoding="utf-8"))
         info = prepared["splits"][PANEL_KEYS[panel]]
         path = Path(str(info["path"]))
     elif panel in {"tm1-cai", "turk-corrected", "turk-noise", "tm1-cai-noise"}:
-        path = PREPARED_EVAL_CACHE / "inputs" / f"{panel}.jsonl"
+        path = prepared_cache / "inputs" / f"{panel}.jsonl"
         with open(path, encoding="utf-8") as handle:
             row_count = sum(1 for _ in handle)
         info = {"sha256": sha256_file(path), "rows": row_count}
@@ -985,7 +1054,10 @@ def evaluation_command(
     score_candidates: bool = False,
     training_files: list[Path] | None = None,
     training_recipe: str | None = None,
+    data_version: str = "v1",
+    processed_manifest_sha256: str = "",
 ) -> list[str]:
+    validate_data_version(data_version)
     command = [
         "python",
         "-m",
@@ -1058,6 +1130,9 @@ def evaluation_command(
         command += ["--training-file", str(training_file)]
     if training_recipe:
         command += ["--training-recipe", training_recipe]
+    command += ["--data-version", data_version]
+    if processed_manifest_sha256:
+        command += ["--processed-manifest-sha256", processed_manifest_sha256]
     if options.score_candidates or options.score_base:
         command += ["--score-candidates"]
     if options.score_base:
@@ -1099,6 +1174,7 @@ def summarize_panel(panel: dict[str, Any], summary_path: Path) -> dict[str, Any]
         "by_wording_items": {key: value.get("items", 0) for key, value in sorted(wording.items())},
         "strict_items": int(strict.get("items", 0)),
         "training_labels": summary.get("training_labels", {}),
+        "data": summary.get("data", {}),
         "panel_manifest_sha256": (summary.get("artifacts") or {}).get("panel_manifest_sha256"),
     }
 
@@ -1226,33 +1302,77 @@ def recipe_fields(path: Path) -> dict[str, Any]:
 
 def recipe_file_path(dataset_path: str, processed_dir: Path) -> Path:
     path = Path(dataset_path)
-    processed_root = Path("/tmp/initials-data/processed")
-    try:
-        return processed_dir / path.relative_to(processed_root)
-    except ValueError:
-        return path
+    for root in sorted(PROCESSED_DATA_ROOTS.values(), key=lambda item: len(item.parts), reverse=True):
+        try:
+            return processed_dir / path.relative_to(root)
+        except ValueError:
+            continue
+    return path
+
+
+def recipe_for_run_name(run_name: str) -> dict[str, Any]:
+    recipes_dir = workspace_root() / "competition/initials/recipes"
+    matches = []
+    if recipes_dir.is_dir():
+        for candidate in sorted(recipes_dir.glob("*.yaml")):
+            fields = recipe_fields(candidate)
+            if Path(str(fields["output_dir"])).name == run_name:
+                matches.append((candidate, fields))
+    if len(matches) != 1:
+        return {"recipe": None, "fields": {"dataset": [], "output_dir": ""}, "recipe_known": False}
+    recipe_path, fields = matches[0]
+    return {"recipe": str(recipe_path), "fields": fields, "recipe_known": True}
+
+
+def adapter_recipe(spec: dict[str, Any]) -> dict[str, Any]:
+    if spec.get("adapter") is None:
+        return {"recipe": None, "fields": {"dataset": [], "output_dir": ""}, "recipe_known": False}
+    return recipe_for_run_name(Path(spec["adapter"]).parent.name)
+
+
+def recipe_data_version(fields: dict[str, Any]) -> str:
+    versions = set()
+    for dataset in fields.get("dataset", []):
+        parts = Path(str(dataset)).parts
+        for version, root in PROCESSED_DATA_ROOTS.items():
+            if root.name in parts:
+                versions.add(version)
+    if len(versions) > 1:
+        raise ValueError("recipe datasets mix processed data versions")
+    return versions.pop() if versions else "v1"
+
+
+def data_version_for_spec(spec: dict[str, Any], override: str | None = None) -> str:
+    if override is not None:
+        return validate_data_version(override)
+    if spec.get("kind") == "base" or spec.get("adapter") is None:
+        return "v1"
+    recipe = adapter_recipe(spec)
+    if not recipe["recipe_known"]:
+        return "v1"
+    return recipe_data_version(recipe["fields"])
 
 
 def training_file_selection(spec: dict[str, Any], processed_dir: Path) -> dict[str, Any]:
-    recipe_path = None
-    if spec.get("adapter") is not None:
-        run_name = Path(spec["adapter"]).parent.name
-        recipes_dir = workspace_root() / "competition/initials/recipes"
-        matches = []
-        if recipes_dir.is_dir():
-            for candidate in sorted(recipes_dir.glob("*.yaml")):
-                fields = recipe_fields(candidate)
-                if Path(str(fields["output_dir"])).name == run_name:
-                    matches.append((candidate, fields))
-        if len(matches) == 1:
-            recipe_path, fields = matches[0]
-            files = [recipe_file_path(dataset, processed_dir) for dataset in fields["dataset"]]
-            missing = [str(path) for path in files if not path.is_file()]
-            if missing:
-                raise FileNotFoundError(f"recipe training files are missing: {', '.join(missing)}")
-            return {"files": files, "recipe": str(recipe_path), "recipe_known": True}
+    recipe = adapter_recipe(spec)
+    if recipe["recipe_known"]:
+        files = [recipe_file_path(dataset, processed_dir) for dataset in recipe["fields"]["dataset"]]
+        missing = [str(path) for path in files if not path.is_file()]
+        if missing:
+            raise FileNotFoundError(f"recipe training files are missing: {', '.join(missing)}")
+        return {"files": files, "recipe": recipe["recipe"], "recipe_known": True}
     files = [processed_dir / "train.jsonl", processed_dir / "general-sd.jsonl"]
     return {"files": [path for path in files if path.is_file()], "recipe": None, "recipe_known": False}
+
+
+def processed_data_info(processed_dir: Path, data_version: str) -> dict[str, Any]:
+    validate_data_version(data_version)
+    manifest_path = processed_dir / "manifest.json"
+    return {
+        "version": data_version,
+        "processed_dir": str(processed_dir),
+        "manifest_sha256": sha256_file(manifest_path),
+    }
 
 
 def run_evaluation_panels(
@@ -1263,11 +1383,13 @@ def run_evaluation_panels(
     options: EvaluationOptions,
     seed: int,
     processed_dir: Path,
+    data_version: str = "v1",
 ) -> dict[str, Any]:
     panel_results: dict[str, Any] = {}
     training_selection = training_file_selection(spec, processed_dir)
+    data_info = processed_data_info(processed_dir, data_version)
     for panel_name in panels:
-        panel = panel_input(panel_name, processed_dir=processed_dir)
+        panel = panel_input(panel_name, processed_dir=processed_dir, data_version=data_version)
         panel_dir = output_dir / panel_name
         result = run_logged(
             evaluation_command(
@@ -1293,6 +1415,8 @@ def run_evaluation_panels(
                 score_candidates=options.score_candidates,
                 training_files=training_selection["files"],
                 training_recipe=training_selection["recipe"],
+                data_version=data_version,
+                processed_manifest_sha256=data_info["manifest_sha256"],
             ),
             panel_dir / "run",
         )
@@ -1310,8 +1434,12 @@ def run_evaluation_entry(
     seed: int,
     processed_dir: Path,
     general: bool = True,
+    data_version: str = "v1",
 ) -> dict[str, Any]:
-    panels_result = run_evaluation_panels(spec, panels, endpoint, output_dir, options, seed, processed_dir)
+    data_info = processed_data_info(processed_dir, data_version)
+    panels_result = run_evaluation_panels(
+        spec, panels, endpoint, output_dir, options, seed, processed_dir, data_version=data_version
+    )
     general_result = (
         run_general(endpoint, spec["served_model"], output_dir / "general")
         if general
@@ -1321,6 +1449,7 @@ def run_evaluation_entry(
     return {
         "panels": panels_result,
         "general": general_result,
+        "data": data_info,
         "training_labels": {
             "recipe_known": training_selection["recipe_known"],
             "recipe": training_selection["recipe"],
@@ -1370,6 +1499,7 @@ def evaluation_document(
         },
         "panels": results["panels"],
         "general": results["general"],
+        "data": results.get("data", {}),
         "training_labels": results.get("training_labels", {}),
     }
 
@@ -1424,6 +1554,75 @@ def billing_record(kind: str, run_name: str, payload: dict[str, Any], label: str
     label_part = f"-{clean_name(label, 'billing label')}" if label else ""
     name = time.strftime(f"{kind}-{run_name}{label_part}-%Y%m%dT%H%M%SZ", time.gmtime()) + ".json"
     Path("/mnt/halo/billing", name).write_text(json.dumps(payload, ensure_ascii=False, sort_keys=True) + "\n")
+
+
+def prepare_grid_data(expanded: list[dict[str, Any]], grid_root: Path, commit: str) -> dict[str, Path]:
+    versions = sorted({str(entry.get("data_version", "v1")) for entry in expanded})
+    processed_dirs = {}
+    for version in versions:
+        validate_data_version(version)
+        entries = [entry for entry in expanded if str(entry.get("data_version", "v1")) == version]
+        panels = sorted({panel for entry in entries for panel in entry["panels"]})
+        setup_dir = grid_root / "setup" / version
+        processed_dir = prepare_processed_data(commit, setup_dir, spanish="spanish" in panels, data_version=version)
+        prepare_evaluation_panels(panels, processed_dir, setup_dir, data_version=version)
+        processed_dirs[version] = processed_dir
+    return processed_dirs
+
+
+def run_grid_entries(
+    expanded: list[dict[str, Any]],
+    endpoint: str,
+    grid_root: Path,
+    processed_dirs: dict[str, Path],
+    run_name: str,
+    commit: str,
+    digest: str,
+) -> list[dict[str, Any]]:
+    entry_times: list[dict[str, Any]] = []
+    for position, entry in enumerate(expanded, 1):
+        entry_start = time.monotonic()
+        spec = resolve_model(entry["model"])
+        options = EvaluationOptions(**entry["options"])
+        data_version = validate_data_version(str(entry.get("data_version", "v1")))
+        output_dir = grid_root / entry["output_tag"]
+        output_dir.mkdir(parents=True, exist_ok=True)
+        print(
+            f"grid_entry={position}/{len(expanded)} tag={entry['output_tag']} "
+            f"repeat={entry['repeat_number']}/{entry['repeats']} seed={entry['seed']} data_version={data_version}",
+            flush=True,
+        )
+        results = run_evaluation_entry(
+            spec,
+            entry["panels"],
+            endpoint,
+            output_dir,
+            options,
+            entry["seed"],
+            processed_dirs[data_version],
+            general=entry["general"],
+            data_version=data_version,
+        )
+        elapsed = print_timing(f"entry-{position}-{entry['output_tag']}", entry_start)
+        document = evaluation_document(run_name, commit, digest, entry["seed"], spec, options, results)
+        document["billed_seconds"] = math.ceil(elapsed)
+        write_evaluation_outputs(output_dir, document)
+        entry_times.append(
+            {
+                "position": position,
+                "entry_index": entry["entry_index"],
+                "repeat_index": entry["repeat_index"],
+                "seed": entry["seed"],
+                "model": spec["spec"],
+                "tag": entry["output_tag"],
+                "panels": entry["panels"],
+                "general": entry["general"],
+                "data_version": data_version,
+                "wall_seconds": elapsed,
+                "output_dir": str(output_dir),
+            }
+        )
+    return entry_times
 
 
 app = modal.App("initials-serve")
@@ -1517,23 +1716,36 @@ def evaluate(
         )
     )
     spec = resolve_model(model)
+    data_version = data_version_for_spec(spec)
     rank = adapter_rank(spec["adapter"]) if spec["adapter"] is not None else 64
     tag = result_tag(spec, options, SEED)
+    if data_version == "v2":
+        tag = clean_name(f"{tag}-data-v2", "result tag")
     output_dir = RESULTS_ROOT / run_name / tag
     output_dir.mkdir(parents=True, exist_ok=True)
     print(f"commit={commit}", flush=True)
     print(f"serve_image_digest={digest}", flush=True)
     print(f"results={output_dir}", flush=True)
     try:
-        processed_dir = prepare_processed_data(commit, output_dir / "setup", spanish="spanish" in panels)
-        prepare_evaluation_panels(panels, processed_dir, output_dir / "setup")
+        processed_dir = prepare_processed_data(
+            commit, output_dir / "setup", spanish="spanish" in panels, data_version=data_version
+        )
+        prepare_evaluation_panels(panels, processed_dir, output_dir / "setup", data_version=data_version)
         adapters = [] if spec["adapter"] is None else [(spec["tag"], spec["adapter"])]
         entry_start = time.monotonic()
         server_start = time.monotonic()
         with vllm_server(adapters, output_dir / "vllm.server.log", max_lora_rank=rank) as endpoint:
             print_timing("vllm-ready", server_start)
             results = run_evaluation_entry(
-                spec, panels, endpoint, output_dir, options, SEED, processed_dir, general=general
+                spec,
+                panels,
+                endpoint,
+                output_dir,
+                options,
+                SEED,
+                processed_dir,
+                general=general,
+                data_version=data_version,
             )
         print_timing("entry", entry_start)
         document = evaluation_document(run_name, commit, digest, SEED, spec, options, results)
@@ -1568,61 +1780,26 @@ def evaluate_grid(entries: list[dict[str, Any]], run_name: str, commit: str, dig
     run_name = clean_name(run_name, "run name")
     expanded = expand_grid_entries(entries)
     adapters, max_rank = grid_adapters(expanded)
-    all_panels = sorted({panel for entry in expanded for panel in entry["panels"]})
     grid_root = RESULTS_ROOT / run_name
     grid_root.mkdir(parents=True, exist_ok=True)
+    data_versions = sorted({entry["data_version"] for entry in expanded})
     print(f"commit={commit}", flush=True)
     print(f"serve_image_digest={digest}", flush=True)
-    print(f"grid_entries={len(expanded)} adapters={len(adapters)} max_lora_rank={max_rank}", flush=True)
+    print(
+        f"grid_entries={len(expanded)} adapters={len(adapters)} max_lora_rank={max_rank} "
+        f"data_versions={','.join(data_versions)}",
+        flush=True,
+    )
     stage_times: dict[str, float] = {}
     entry_times: list[dict[str, Any]] = []
     try:
         data_start = time.monotonic()
-        processed_dir = prepare_processed_data(commit, grid_root / "setup", spanish="spanish" in all_panels)
-        prepare_evaluation_panels(all_panels, processed_dir, grid_root / "setup")
+        processed_dirs = prepare_grid_data(expanded, grid_root, commit)
         stage_times["data"] = time.monotonic() - data_start
         server_start = time.monotonic()
         with vllm_server(adapters, grid_root / "vllm.server.log", max_lora_rank=max_rank) as endpoint:
             stage_times["vllm_ready"] = print_timing("vllm-ready", server_start)
-            for position, entry in enumerate(expanded, 1):
-                entry_start = time.monotonic()
-                spec = resolve_model(entry["model"])
-                options = EvaluationOptions(**entry["options"])
-                output_dir = grid_root / entry["output_tag"]
-                output_dir.mkdir(parents=True, exist_ok=True)
-                print(
-                    f"grid_entry={position}/{len(expanded)} tag={entry['output_tag']} "
-                    f"repeat={entry['repeat_number']}/{entry['repeats']} seed={entry['seed']}",
-                    flush=True,
-                )
-                results = run_evaluation_entry(
-                    spec,
-                    entry["panels"],
-                    endpoint,
-                    output_dir,
-                    options,
-                    entry["seed"],
-                    processed_dir,
-                    general=entry["general"],
-                )
-                elapsed = print_timing(f"entry-{position}-{entry['output_tag']}", entry_start)
-                document = evaluation_document(run_name, commit, digest, entry["seed"], spec, options, results)
-                document["billed_seconds"] = math.ceil(elapsed)
-                write_evaluation_outputs(output_dir, document)
-                entry_times.append(
-                    {
-                        "position": position,
-                        "entry_index": entry["entry_index"],
-                        "repeat_index": entry["repeat_index"],
-                        "seed": entry["seed"],
-                        "model": spec["spec"],
-                        "tag": entry["output_tag"],
-                        "panels": entry["panels"],
-                        "general": entry["general"],
-                        "wall_seconds": elapsed,
-                        "output_dir": str(output_dir),
-                    }
-                )
+            entry_times = run_grid_entries(expanded, endpoint, grid_root, processed_dirs, run_name, commit, digest)
         billed = math.ceil(time.time() - start)
         document: dict[str, Any] = {
             "schema": 1,
@@ -1745,15 +1922,29 @@ def pick(checkpoints: str, run_name: str, commit: str, digest: str) -> dict[str,
     print(f"serve_image_digest={digest}", flush=True)
     print(f"results={output_dir}", flush=True)
     try:
-        processed_dir = prepare_processed_data(commit, output_dir / "setup")
+        recipe = recipe_for_run_name(checkpoint_dirs[0].parent.name)
+        data_version = recipe_data_version(recipe["fields"]) if recipe["recipe_known"] else "v1"
+        processed_dir = prepare_processed_data(commit, output_dir / "setup", data_version=data_version)
         adapters = [(checkpoint.name, checkpoint) for checkpoint in checkpoint_dirs]
         max_rank = max(64, *(adapter_rank(checkpoint) for checkpoint in checkpoint_dirs))
+        training_selection = training_file_selection({"adapter": checkpoint_dirs[0]}, processed_dir)
+        data_info = processed_data_info(processed_dir, data_version)
         results = []
         with vllm_server(adapters, output_dir / "vllm.server.log", max_lora_rank=max_rank) as endpoint:
-            panel = panel_input("dev", processed_dir=processed_dir)
+            panel = panel_input("dev", processed_dir=processed_dir, data_version=data_version)
             for checkpoint in checkpoint_dirs:
                 panel_dir = output_dir / checkpoint.name
-                result = run_logged(evaluation_command(panel, checkpoint.name, endpoint, panel_dir), panel_dir / "run")
+                command = evaluation_command(
+                    panel,
+                    checkpoint.name,
+                    endpoint,
+                    panel_dir,
+                    training_files=training_selection["files"],
+                    training_recipe=training_selection["recipe"],
+                    data_version=data_version,
+                    processed_manifest_sha256=data_info["manifest_sha256"],
+                )
+                result = run_logged(command, panel_dir / "run")
                 require_success(result, f"{checkpoint.name} dev evaluation")
                 summary_path = panel_dir / "summary.json"
                 summary = json.loads(summary_path.read_text(encoding="utf-8"))
@@ -1780,6 +1971,7 @@ def pick(checkpoints: str, run_name: str, commit: str, digest: str) -> dict[str,
             "checkpoint_root": str(root),
             "dev_file": str(panel["path"]),
             "dev_sha256": panel["sha256"],
+            "data": data_info,
             "checkpoints": ranked,
             "best": ranked[0],
         }

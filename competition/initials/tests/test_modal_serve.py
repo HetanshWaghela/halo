@@ -1,13 +1,66 @@
 import json
+import os
+import sys
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 from unittest import mock
 
+from competition.initials.evaluation.jsonl import sha256_file, write_jsonl
+from competition.initials.evaluation.mock_server import Handler, serve
 from competition.initials.scripts import modal_serve
 
 
 class ModalServeTest(unittest.TestCase):
+    @staticmethod
+    def typing_row(target: str, letters: str, row_id: str = "row-1") -> dict:
+        prompt = f"Conversation so far: (none)\n\nLetters: {letters}"
+        return {
+            "id": row_id,
+            "messages": [{"role": "user", "content": prompt}, {"role": "assistant", "content": target}],
+            "meta": {"letters": letters, "group": "group-1", "wording": "new", "noise": "clean"},
+        }
+
+    @staticmethod
+    def write_processed_fixture(root: Path, marker: str) -> Path:
+        processed = root / marker
+        processed.mkdir(parents=True)
+        row = ModalServeTest.typing_row("I have to go to the bathroom.", "i h t g t t b")
+        write_jsonl(processed / "dev.jsonl", [row])
+        training_row = ModalServeTest.typing_row(f"Training target {marker}.", "t t")
+        write_jsonl(processed / "train.jsonl", [training_row])
+        write_jsonl(processed / "general-sd.jsonl", [training_row])
+        manifest = {
+            "splits": {
+                "dev": {
+                    "path": "dev.jsonl",
+                    "sha256": sha256_file(processed / "dev.jsonl"),
+                    "bytes": (processed / "dev.jsonl").stat().st_size,
+                    "rows": 1,
+                }
+            },
+            "artifacts": {},
+        }
+        (processed / "manifest.json").write_text(json.dumps(manifest, sort_keys=True) + "\n", encoding="utf-8")
+        return processed
+
+    def start_mock_server(self):
+        server = serve("127.0.0.1", 0)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        self.addCleanup(self.stop_mock_server, server, thread)
+        return server.server_address[1]
+
+    @staticmethod
+    def stop_mock_server(server, thread) -> None:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)
+        with Handler.state.lock:
+            Handler.state.requests.clear()
+            Handler.state.completion_requests.clear()
+
     def test_base_server_command_uses_pinned_revision(self):
         command = modal_serve.vllm_launch_command(8123)
         self.assertEqual("vllm", command[0])
@@ -149,6 +202,23 @@ class ModalServeTest(unittest.TestCase):
         with_spanish = modal_serve.data_build_commands(spanish=True)
         self.assertEqual(["data-build", "spanish-build"], [name for _, name in with_spanish])
         self.assertEqual("competition/initials/data/spanish/build.py", with_spanish[1][0][1])
+
+    def test_v2_data_build_command_uses_submitted_defaults(self):
+        output = Path("/tmp/build-v2")
+        command, name = modal_serve.data_build_commands(output_dir=output, data_version="v2")[0]
+        self.assertEqual("data-build", name)
+        self.assertEqual(
+            [
+                "python",
+                "-m",
+                "competition.initials.data.build_v2",
+                "--cache",
+                str(modal_serve.DATA_CACHE),
+                "--output",
+                str(output),
+            ],
+            command,
+        )
 
     def test_panel_input_reads_main_and_spanish_manifests(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -420,6 +490,16 @@ class ModalServeTest(unittest.TestCase):
             fingerprint_one = modal_serve.data_input_fingerprint(root)
             (root / "competition/initials/data/build.py").write_text("two", encoding="utf-8")
             self.assertNotEqual(fingerprint_one, modal_serve.data_input_fingerprint(root))
+            for relative in modal_serve.DATA_INPUT_FILES_V2_EXTRA:
+                path = root / relative
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text("one", encoding="utf-8")
+            key_v2, _ = modal_serve.data_cache_key("a" * 40, root, "v2")
+            self.assertNotEqual(key_one, key_v2)
+            self.assertTrue(key_v2.endswith("-v2"))
+            fingerprint_v2 = modal_serve.data_input_fingerprint(root, "v2")
+            (root / "competition/initials/data/v2_sources.py").write_text("two", encoding="utf-8")
+            self.assertNotEqual(fingerprint_v2, modal_serve.data_input_fingerprint(root, "v2"))
 
     def test_processed_output_verification_accepts_and_rejects_hashes(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -475,6 +555,171 @@ class ModalServeTest(unittest.TestCase):
             base = modal_serve.training_file_selection(modal_serve.resolve_model("base"), processed)
             self.assertFalse(base["recipe_known"])
             self.assertEqual(selection["files"], base["files"])
+
+    def test_data_version_is_inferred_from_recipe_and_grid_override_wins(self):
+        v2 = modal_serve.resolve_model("checkpoints/commit/initials-v2/checkpoint-3000")
+        v1 = modal_serve.resolve_model("checkpoints/commit/initials-main-lr1/checkpoint-3000")
+        self.assertEqual("v2", modal_serve.data_version_for_spec(v2))
+        self.assertEqual("v1", modal_serve.data_version_for_spec(v1))
+        self.assertEqual("v1", modal_serve.data_version_for_spec(modal_serve.resolve_model("base")))
+        self.assertEqual("v1", modal_serve.data_version_for_spec(v2, "v1"))
+        with self.assertRaises(ValueError):
+            modal_serve.data_version_for_spec(v2, "v3")
+        mapped = modal_serve.recipe_file_path("/tmp/initials-data/processed-v2/train.jsonl", Path("/runtime/v2"))
+        self.assertEqual(Path("/runtime/v2/train.jsonl"), mapped)
+
+    def test_grid_data_version_validation_and_tags(self):
+        document = self.valid_grid_document()
+        document["runs"][0]["model"] = "checkpoints/commit/initials-v2/checkpoint-3000"
+        document["runs"][0]["repeats"] = 1
+        entries = modal_serve.parse_grid_document(document)
+        expanded = modal_serve.expand_grid_entries(entries)
+        self.assertEqual("v2", expanded[0]["data_version"])
+        self.assertIn("data-v2", expanded[0]["output_tag"])
+        document["runs"][0]["data-version"] = "v1"
+        entries = modal_serve.parse_grid_document(document)
+        expanded = modal_serve.expand_grid_entries(entries)
+        self.assertEqual("v1", expanded[0]["data_version"])
+        self.assertIn("data-v1", expanded[0]["output_tag"])
+        document["runs"][0]["data-version"] = "v3"
+        with self.assertRaisesRegex(ValueError, "data-version"):
+            modal_serve.parse_grid_document(document)
+
+    def test_mixed_grid_prepares_versions_once_and_scores_entries_with_mock_server(self):
+        port = self.start_mock_server()
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            volume = root / "volume"
+            volume.mkdir()
+            processed_v1 = self.write_processed_fixture(root, "processed-v1")
+            processed_v2 = self.write_processed_fixture(root, "processed-v2")
+            v1_model = "checkpoints/testcommit/initials-main-lr1/checkpoint-100"
+            v2_model = "checkpoints/testcommit/initials-v2/checkpoint-3000"
+            for model in (v1_model, v2_model):
+                adapter = volume / model
+                adapter.mkdir(parents=True)
+                (adapter / "adapter_config.json").write_text(json.dumps({"r": 16}), encoding="utf-8")
+            document = {
+                "schema": 1,
+                "runs": [
+                    {"model": v1_model, "panels": ["dev"], "general": False, "repeats": 1},
+                    {"model": v2_model, "panels": ["dev"], "general": False, "repeats": 1},
+                    {"model": "base", "panels": ["dev"], "general": False, "repeats": 1},
+                ],
+            }
+            with mock.patch.object(modal_serve, "VOLUME_ROOT", volume):
+                entries = modal_serve.parse_grid_document(document)
+                expanded = modal_serve.expand_grid_entries(entries)
+            self.assertEqual(["v1", "v2", "v1"], [entry["data_version"] for entry in expanded])
+
+            grid_root = root / "grid"
+            grid_root.mkdir()
+            prepare_calls = []
+            processed_by_version = {"v1": processed_v1, "v2": processed_v2}
+
+            def fake_prepare(commit, log_dir, spanish=False, data_version="v1"):
+                prepare_calls.append((data_version, spanish))
+                return processed_by_version[data_version]
+
+            with mock.patch.object(modal_serve, "prepare_processed_data", fake_prepare):
+                prepared = modal_serve.prepare_grid_data(expanded, grid_root, "c" * 40)
+            self.assertEqual([("v1", False), ("v2", False)], prepare_calls)
+            self.assertEqual(processed_by_version, prepared)
+
+            real_run_logged = modal_serve.run_logged
+
+            def local_run_logged(command, log_stem, cwd="/workspace"):
+                self.assertEqual(["python", "-m", "competition.initials.evaluation.run"], command[:3])
+                return real_run_logged([sys.executable, *command[1:]], log_stem, cwd=str(modal_serve.REPO_ROOT))
+
+            def local_subprocess_env():
+                env = os.environ.copy()
+                env["PYTHONPATH"] = str(modal_serve.REPO_ROOT)
+                return env
+
+            with (
+                mock.patch.object(modal_serve, "VOLUME_ROOT", volume),
+                mock.patch.object(modal_serve, "subprocess_env", local_subprocess_env),
+                mock.patch.object(modal_serve, "run_logged", local_run_logged),
+            ):
+                entry_times = modal_serve.run_grid_entries(
+                    expanded,
+                    f"http://127.0.0.1:{port}",
+                    grid_root,
+                    prepared,
+                    "mixed-test",
+                    "c" * 40,
+                    "digest-test",
+                )
+            self.assertEqual(3, len(entry_times))
+            self.assertEqual(["v1", "v2", "v1"], [entry["data_version"] for entry in entry_times])
+            with Handler.state.lock:
+                models = [payload["model"] for payload in Handler.state.requests]
+            self.assertEqual(3, len(models))
+
+            expected = {
+                v1_model: ("v1", processed_v1, "initials-lr1.yaml", True),
+                v2_model: ("v2", processed_v2, "initials-v2.yaml", True),
+                "base": ("v1", processed_v1, None, False),
+            }
+            self.assertEqual(set(expected), {entry["model"] for entry in entry_times})
+            for entry in entry_times:
+                version, processed, recipe_name, recipe_known = expected[entry["model"]]
+                output_dir = Path(entry["output_dir"])
+                document = json.loads((output_dir / "evaluation-summary.json").read_text(encoding="utf-8"))
+                self.assertEqual(version, document["data"]["version"])
+                self.assertEqual(str(processed), document["data"]["processed_dir"])
+                self.assertEqual(sha256_file(processed / "manifest.json"), document["data"]["manifest_sha256"])
+                self.assertEqual(recipe_known, document["training_labels"]["recipe_known"])
+                if recipe_name is None:
+                    self.assertIsNone(document["training_labels"]["recipe"])
+                else:
+                    self.assertIn(recipe_name, document["training_labels"]["recipe"])
+                expected_files = [str(processed / "train.jsonl"), str(processed / "general-sd.jsonl")]
+                self.assertEqual(expected_files, document["training_labels"]["files"])
+                panel = document["panels"]["dev"]
+                self.assertEqual(str(processed / "dev.jsonl"), panel["input"]["path"])
+                self.assertEqual(version, panel["data"]["version"])
+
+                panel_manifest = json.loads((output_dir / "dev" / "panel-manifest.json").read_text(encoding="utf-8"))
+                self.assertEqual(version, panel_manifest["data"]["version"])
+                self.assertEqual(sha256_file(processed / "manifest.json"), panel_manifest["data"]["manifest_sha256"])
+                summary = json.loads((output_dir / "dev" / "summary.json").read_text(encoding="utf-8"))
+                self.assertEqual(version, summary["data"]["version"])
+                self.assertEqual(expected_files, [row["path"] for row in summary["training_labels"]["files"]])
+                self.assertEqual(1, summary["input"]["rows"])
+
+    def test_v2_processed_cache_is_verified_hit_and_stale_renamed(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            cache_root = root / "processed-cache"
+            builds = []
+
+            def fake_build(log_dir, spanish=False, output_dir=modal_serve.PROCESSED_DIR, data_version="v1"):
+                builds.append(data_version)
+                self.write_processed_fixture(output_dir.parent, output_dir.name)
+
+            with (
+                mock.patch.object(modal_serve, "PROCESSED_CACHE_ROOT", cache_root),
+                mock.patch.object(modal_serve, "ensure_data_python", lambda log_dir: None),
+                mock.patch.object(modal_serve, "rebuild_data", fake_build),
+            ):
+                first = modal_serve.prepare_processed_data("c" * 40, root / "logs", data_version="v2")
+                self.assertEqual(["v2"], builds)
+                self.assertTrue(first.parent.name.endswith("-v2"))
+                metadata = json.loads((first.parent / "cache-metadata.json").read_text(encoding="utf-8"))
+                self.assertEqual("v2", metadata["data_version"])
+                second = modal_serve.prepare_processed_data("c" * 40, root / "logs", data_version="v2")
+                self.assertEqual(first, second)
+                self.assertEqual(["v2"], builds)
+
+                (first / "dev.jsonl").write_text("{}\n", encoding="utf-8")
+                rebuilt = modal_serve.prepare_processed_data("c" * 40, root / "logs", data_version="v2")
+                self.assertEqual(["v2", "v2"], builds)
+                self.assertEqual(first, rebuilt)
+                self.assertIsNone(modal_serve.processed_output_error(rebuilt))
+                stale = [path for path in cache_root.iterdir() if ".stale-" in path.name]
+                self.assertEqual(1, len(stale))
 
     def test_compile_cache_env_sets_vllm_inductor_and_triton_roots(self):
         env = modal_serve.compile_cache_env(Path("/mnt/halo/vllm-cache/sessions/one"))

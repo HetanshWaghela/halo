@@ -169,6 +169,8 @@ def write_panel_manifest(
     selected_rows: list[dict[str, Any]],
     training_files: list[Path],
     training_recipe: str | None,
+    data_version: str = "unknown",
+    processed_manifest_sha256: str = "",
 ) -> dict[str, Any]:
     recipe: dict[str, Any] = (
         {"status": "known", "value": training_recipe}
@@ -187,6 +189,7 @@ def write_panel_manifest(
         "selected_rows": len(selected_rows),
         "recipe": recipe,
         "training_files": _training_file_info(training_files),
+        "data": {"version": data_version, "manifest_sha256": processed_manifest_sha256},
         "label_source": "training_files" if training_files else "input_rows",
         "label_counts": {"input": _label_counts(all_rows), "selected": _label_counts(selected_rows)},
     }
@@ -804,6 +807,8 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
         rows,
         training_files,
         getattr(args, "training_recipe", None),
+        str(getattr(args, "data_version", "unknown")),
+        str(getattr(args, "processed_manifest_sha256", "")),
     )
 
     endpoint = args.endpoint or os.environ.get("VLLM_SERVER_URL")
@@ -842,6 +847,7 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
             "files": panel_manifest["training_files"],
             "label_source": panel_manifest["label_source"],
         },
+        "data": panel_manifest["data"],
         "sampler": sampler,
         "prompt": {
             "variant": prompt_variant,
@@ -957,6 +963,8 @@ def main() -> None:
     parser.add_argument("--score-base", action="store_true")
     parser.add_argument("--training-file", type=Path, action="append", default=[])
     parser.add_argument("--training-recipe", help="recipe path or name known to have produced the evaluated model")
+    parser.add_argument("--data-version", default="unknown", help="processed training-data version, for provenance")
+    parser.add_argument("--processed-manifest-sha256", default="", help="SHA-256 of the processed-data manifest")
     parser.add_argument("--draws", type=int, default=DRAW_COUNT)
     parser.add_argument("--temperature", type=float, default=TEMPERATURE)
     parser.add_argument("--top-k", type=int, default=None)
