@@ -34,7 +34,9 @@ python -m evaluation.run --model /path/to/adapter --base-model BASE_MODEL \
 The equivalent documented server launch is:
 
 ```bash
-vllm serve BASE_MODEL --host 127.0.0.1 --port 8000 \
+vllm serve BASE_MODEL --revision a72c56a64fbff24246ca8ffb44e7e445c1d08631 \
+  --tokenizer-revision a72c56a64fbff24246ca8ffb44e7e445c1d08631 \
+  --host 127.0.0.1 --port 8000 \
   --enable-lora --max-lora-rank 64 --lora-modules initials=/path/to/adapter
 ```
 

@@ -5,8 +5,8 @@ model_name_or_path: nvidia/NVIDIA-Nemotron-3.5-Bolt-E2B-BF16
 model_revision: a72c56a64fbff24246ca8ffb44e7e445c1d08631
 
 dataset:
-- competition/initials/data/processed/train.jsonl
-# Replay files are read from the run volume until the published copies are pinned in the data build.
+- /tmp/initials-data/processed/train.jsonl
+# Experiment-only replay inputs from the Modal run volume; they are not part of the clean rerun.
 - /mnt/halo/distill/sd-v1/general-sd.jsonl
 - /mnt/halo/distill/cf-v1/general-cf-train.jsonl
 - /mnt/halo/distill/math-v1/general-math-train.jsonl

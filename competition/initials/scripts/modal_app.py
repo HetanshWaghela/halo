@@ -106,7 +106,7 @@ def rebuild_data() -> None:
             "--cache",
             "/mnt/halo/data-cache",
             "--output",
-            "/workspace/competition/initials/data/processed",
+            "/tmp/initials-data/processed",
         ]
     )
     if rc:
@@ -183,7 +183,7 @@ def preflight(recipe: str, data: str, commit: str, digest: str) -> int:
 @app.local_entrypoint()
 def main(
     recipe: str = "competition/initials/recipes/pilot.yaml",
-    data: str = "competition/initials/data/processed/pilot-5k.jsonl",
+    data: str = "/tmp/initials-data/processed/pilot-5k.jsonl",
     mode: str = "preflight",
 ) -> None:
     commit = repo_commit()

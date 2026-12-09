@@ -3,8 +3,8 @@ model_name_or_path: nvidia/NVIDIA-Nemotron-3.5-Bolt-E2B-BF16
 model_revision: a72c56a64fbff24246ca8ffb44e7e445c1d08631
 
 dataset:
-- competition/initials/data/processed/pilot-5k.jsonl
-- competition/initials/data/processed/general-pilot.jsonl
+- /tmp/initials-data/processed/pilot-5k.jsonl
+- /tmp/initials-data/processed/general-pilot.jsonl
 conversation_field: messages
 train_on_completions_only: true
 assistant_message_template: "<|turn>model\n"

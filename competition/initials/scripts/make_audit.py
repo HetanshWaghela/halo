@@ -145,8 +145,8 @@ def make_audit(train_path: Path, general_path: Path, output: Path, seed: int) ->
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="Write the 140-row human data audit")
-    parser.add_argument("--train", type=Path, default=Path("competition/initials/data/processed/train.jsonl"))
-    parser.add_argument("--general", type=Path, default=Path("competition/initials/data/processed/general.jsonl"))
+    parser.add_argument("--train", type=Path, default=Path("/tmp/initials-data/processed/train.jsonl"))
+    parser.add_argument("--general", type=Path, default=Path("/tmp/initials-data/processed/general.jsonl"))
     parser.add_argument("--output", type=Path, default=Path("/data/home/build/reports/audit-140.md"))
     parser.add_argument("--seed", type=int, default=42)
     args = parser.parse_args()

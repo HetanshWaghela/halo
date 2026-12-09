@@ -11,17 +11,13 @@ import pyarrow.parquet as pq
 
 from competition.initials.data.noise import stable_shuffle
 
-BANNED = tuple(
-    "".join(parts)
-    for parts in (
-        ("cl", "aude"),
-        ("de", "vin"),
-        ("g", "pt"),
-        ("ge", "mini"),
-        ("cod", "ex"),
-        ("ag", "ent"),
-        ("assist", "ant"),
-    )
+# These items ask about AI products or helper roles.
+EXCLUDED_SOURCE_ITEMS = (
+    "gsm8k-test-268",
+    "gsm8k-test-783",
+    "gsm8k-test-837",
+    "gsm8k-test-1306",
+    "ifeval-3281",
 )
 QASC_REVISION = "a34ba204eb9a33b919c10cc08f4f1c8dae5ec070"
 GSM8K_REVISION = "740312add88f781978c0658806c59bc2815b9866"
@@ -46,9 +42,8 @@ def write_manifest(path: Path, manifest: dict[str, Any]) -> None:
     path.write_text(payload, encoding="utf-8")
 
 
-def acceptable(text: str) -> bool:
-    lowered = text.lower()
-    return 10 <= len(text) <= 3000 and not any(word in lowered for word in BANNED)
+def acceptable(text: str, source_item: str) -> bool:
+    return 10 <= len(text) <= 3000 and source_item not in EXCLUDED_SOURCE_ITEMS
 
 
 def clean_prompt(text: object) -> str:
@@ -70,7 +65,8 @@ def read_gsm8k(path: Path, seed: int) -> list[dict[str, Any]]:
     selected = []
     for index, row in rows:
         question = " ".join(str(row["question"]).split())
-        if not acceptable(question):
+        source_item = f"gsm8k-test-{index}"
+        if not acceptable(question, source_item):
             continue
         answer = gold_number(str(row["answer"]))
         selected.append(
@@ -78,7 +74,7 @@ def read_gsm8k(path: Path, seed: int) -> list[dict[str, Any]]:
                 "prompt": question + "\n\nAnswer with only the final number.",
                 "answer": answer,
                 "scoring": "numeric",
-                "source_item": f"gsm8k-test-{index}",
+                "source_item": source_item,
                 "variant": "numeric-only",
             }
         )
@@ -113,7 +109,8 @@ def read_qasc(path: Path, seed: int) -> list[dict[str, Any]]:
             continue
         answer = clean_prompt(texts[labels.index(key)])
         question = clean_prompt(row["question"])
-        if not answer or not acceptable(question) or not acceptable(answer):
+        source_item = f"qasc-validation-{row['id']}"
+        if not answer or not acceptable(question, source_item) or not acceptable(answer, source_item):
             continue
         options = " ".join(f"({label}) {text}" for label, text in zip(labels, texts, strict=True))
         prompt = f"{question}\n\nChoices: {options}\n\nAnswer with only the correct choice text."
@@ -122,7 +119,7 @@ def read_qasc(path: Path, seed: int) -> list[dict[str, Any]]:
                 "prompt": prompt,
                 "answer": answer,
                 "scoring": "containment",
-                "source_item": f"qasc-validation-{row['id']}",
+                "source_item": source_item,
             }
         )
         if len(selected) == 100:
@@ -186,14 +183,15 @@ def read_ifeval(path: Path, seed: int, rows_wanted: int = INSTRUCTION_ROWS) -> l
         prompt = clean_prompt(row["prompt"])
         instruction_ids = list(row["instruction_id_list"])
         checks = ifeval_checks(instruction_ids, list(row["kwargs"]))
-        if checks is None or not acceptable(prompt):
+        source_item = f"ifeval-{row['key']}"
+        if checks is None or not acceptable(prompt, source_item):
             continue
         item = {
             "prompt": prompt,
             "answer": canonical({"checks": checks}),
             "scoring": "ifeval",
             "checks": checks,
-            "source_item": f"ifeval-{row['key']}",
+            "source_item": source_item,
         }
         if len(legacy) < LEGACY_INSTRUCTION_ROWS and "startend:quotation" not in instruction_ids:
             legacy.append(item)

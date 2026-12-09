@@ -390,7 +390,7 @@ def labels_check(args) -> None:
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--recipe", type=Path, default=Path("competition/initials/recipes/pilot.yaml"))
-    parser.add_argument("--data", type=Path, default=Path("competition/initials/data/processed/pilot-5k.jsonl"))
+    parser.add_argument("--data", type=Path, default=Path("/tmp/initials-data/processed/pilot-5k.jsonl"))
     parser.add_argument("--work-dir", type=Path, default=Path("/tmp/initials-preflight"))
     parser.add_argument("--image-digest", default=os.environ.get("INITIALS_IMAGE_DIGEST", "unknown"))
     parser.add_argument("--require-fix", action="store_true")

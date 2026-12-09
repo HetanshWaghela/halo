@@ -2,11 +2,15 @@
 
 This directory builds training and evaluation rows from public dialogue and message corpora. The exact URLs, revisions, file sizes and SHA-256 hashes are in `sources.lock`.
 
+## Base model and tokenizer
+
+- **NVIDIA Nemotron 3.5 Bolt-E2B BF16**, NVIDIA, OpenMDW-1.1, revision `a72c56a64fbff24246ca8ffb44e7e445c1d08631`. Use of the model is governed by the OpenMDW License Agreement, version 1.1. The model was post-trained on Google Gemma 4, and use of the Google Gemma 4 model is governed by the Apache License, Version 2.0. The tokenizer files are used only to measure rendered row length and validate the chat template.
+
 ## Training text
 
 - **Taskmaster-2**, Google, CC BY 4.0. Used for service dialogue turns outside the movie-ticket domain. The movie-ticket file is excluded so Taskmaster-3 remains a fresh domain; the excluded dialogue count is printed in the manifest. Turns are normalized only by collapsing whitespace. Dialogue identifiers, instructions and turn order are retained in metadata.
 - **Persona-Chat**, ParlAI upstream, CC BY 4.0. The file `train_both_original.txt` inside the pinned archive is used. Numbered exchange lines are converted to alternating turns. Persona description lines are not written as conversation turns.
-- **MultiWOZ 2.2**, Apache 2.0 by the dataset card; the upstream repository also carries an MIT license file. Both readings are recorded in `sources.lock`. The upstream train shards are used. User turns are the writer turns; service combinations are retained as scenario metadata.
+- **MultiWOZ 2.2**, MIT. The pinned upstream repository carries the license file and the pinned MultiWOZ 2.2 readme states no separate dataset licence. The upstream train shards are used. User turns are the writer turns; service combinations are retained as scenario metadata.
 - **Vertanen and Kristensson "imagine" corpus**, CC BY 4.0. Only `sent_train_aac.txt` is used for training. Each message has no conversation history.
 - **SODA**, AllenAI, CC BY 4.0. A deterministic subset of the train split is used and capped at one quarter of the final training rows. Speaker names are reduced to writer and partner roles. Rows with targets over 35 scorer-normalized words are excluded.
 - **OpenAssistant oasst2**, Apache 2.0. English, non-deleted, human-written, review-passed messages are written to `general.jsonl` for general-skills training. Rank-0 first replies are selected first, then rank-0 second-turn replies with their earlier turns as context, then rank-1 first replies. Replies are limited to 300 whitespace-delimited words. Rows are dropped when any message in the chain has a detoxify score of at least 0.5 or the rendered conversation exceeds the recipe length of 1024 tokens. Rows are checked against the held-out general prompts and the Spanish evaluation trees. The pinned oasst1 files are read only to reproduce that Spanish tree exclusion; oasst1 is not a training source.

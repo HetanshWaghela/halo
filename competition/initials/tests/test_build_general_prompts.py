@@ -4,7 +4,12 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from competition.initials.data.build_general_prompts import ifeval_checks, read_ifeval
+from competition.initials.data.build_general_prompts import (
+    EXCLUDED_SOURCE_ITEMS,
+    acceptable,
+    ifeval_checks,
+    read_ifeval,
+)
 
 LEGACY_PROMPT_SHA256 = "5144494ace79e7ea3c1f4632d376a1b4ca79a081ec685531c268c02ac84113fe"
 CATEGORY_SHA256 = {
@@ -23,6 +28,20 @@ def category_payload(rows, category):
 
 
 class BuildGeneralPromptsTest(unittest.TestCase):
+    def test_source_exclusions_are_frozen_item_ids(self):
+        self.assertEqual(
+            (
+                "gsm8k-test-268",
+                "gsm8k-test-783",
+                "gsm8k-test-837",
+                "gsm8k-test-1306",
+                "ifeval-3281",
+            ),
+            EXCLUDED_SOURCE_ITEMS,
+        )
+        self.assertFalse(acceptable("A short but usable prompt.", "gsm8k-test-837"))
+        self.assertTrue(acceptable("A short but usable prompt.", "gsm8k-test-0"))
+
     def test_legacy_instruction_ids_and_prompt_text_are_still_present(self):
         path = Path(__file__).parents[1] / "data" / "general_prompts.jsonl"
         rows = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line]

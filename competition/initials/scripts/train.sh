@@ -14,9 +14,11 @@ export PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
 
 printf 'commit=%s\n' "$(git rev-parse HEAD 2>/dev/null || printf unknown)"
 DATA_CACHE=${INITIALS_DATA_CACHE:-/tmp/initials-data-cache}
+PROCESSED_DIR=/tmp/initials-data/processed
+printf 'processed=%s\n' "$PROCESSED_DIR"
 python -m competition.initials.data.build \
   --cache "$DATA_CACHE" \
-  --output "$ROOT/competition/initials/data/processed"
+  --output "$PROCESSED_DIR"
 python - <<'PY'
 import halo
 import torch

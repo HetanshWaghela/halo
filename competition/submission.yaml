@@ -23,7 +23,7 @@ schema: 1
 #   optimization    opt-<model>   make Halo train that model faster or with less memory
 #   post-training   ft-<model>    post-train that model with Halo so it gets better at something useful
 # The models: gpt-oss, gemma, mistral, inkling, nemotron, hf, meta.
-track: ""
+track: "ft-nemotron"
 
 # Best-use tracks this project also enters, one per partner platform you used:
 #   modal, baseten, nebius (Token Factory), openrouter, firecrawl, lovable, white-circle
@@ -31,10 +31,10 @@ track: ""
 partner_tracks: []
 
 # One line naming what you did, for example "Fused MoE router removes two host syncs per layer".
-title: ""
+title: "First-letter typing expansion with Bolt-E2B LoRA"
 
 # What you changed, where, and why it is better. Anyone can read it once you push this file to your public fork.
-description: ""
+description: "A completion-only LoRA fine-tune expands the first letters of words into the intended sentence for augmentative communication."
 
 # The commit of whitecircle/halo's competition branch that your work starts from: 40 lowercase hex
 # characters. It has to be a Halo commit, not one of your own. setup.sh fills it in. Everything between it
@@ -55,9 +55,9 @@ base_commit: "d18283633f241412d888c2d9a3c3858698be38bd"
 # an rl or weight-sync row (README, "Measuring an optimization").
 run:
   command: "bash competition/initials/scripts/train.sh competition/initials/recipes/initials.yaml"       # ONE command that reproduces your result
-  config: ""        # path of the configuration it uses, if any
+  config: "competition/initials/recipes/initials.yaml"        # path of the configuration it uses, if any
   gpus: 1           # GPUs it needs, 1 to 8, on one node
-  hardware: ""      # GPU type you measured on: H100 | H200 | B200 | B300 | RTX 6000 PRO. You are ranked per type.
+  hardware: "H100"      # GPU type you measured on: H100 | H200 | B200 | B300 | RTX 6000 PRO. You are ranked per type.
   minutes: null     # how long the command takes on that hardware
 
 # ------------------------------------------------------------------------------------------------------------
@@ -68,13 +68,13 @@ run:
 # and the same data. With a reference row, python scripts/benchmarks/reference/compare.py run measures both,
 # and compare.py report prints the block for this section (README, "Measuring an optimization").
 result:
-  metric: ""        # what you measured, for example "tokens per second per GPU" or "task success"
-  unit: ""
+  metric: "exact_words@3 on new-wording Taskmaster-1 test turns"        # what you measured, for example "tokens per second per GPU" or "task success"
+  unit: "percent"
   baseline: null    # headline number WITHOUT your change (base commit, or the base model)
   value: null       # the same WITH it
   repeats: null     # how many times you measured each side. At least 3.
-  seed: null
-  conditions: ""    # anything else that fixes the measurement: batch size, context length, sampling settings
+  seed: 42
+  conditions: "8 draws, temperature 0.7, top-p 0.9, 40 new tokens, thinking disabled"    # anything else that fixes the measurement: batch size, context length, sampling settings
   # Every point you measured, slowdowns included, and every point your category requires. A submission that
   # leaves one out isn't judged. For SFT step time the required points are sequence lengths 1k, 2k, 4k, 8k,
   # 16k and 32k, each at batch size 1 and at the largest batch that fits. Long-context work also needs 64k
@@ -104,12 +104,17 @@ optimization:
 finetune:
   checkpoint: ""        # HuggingFace repo with your checkpoint or adapter. Private while you work;
                         # make it public for your final submission.
-  recipe: ""            # path of the Halo config you trained with
-  command: ""           # the training command you ran. Its seed goes in result.seed.
+  recipe: "competition/initials/recipes/initials.yaml"            # path of the Halo config you trained with
+  command: "bash competition/initials/scripts/train.sh competition/initials/recipes/initials.yaml"           # the training command you ran. Its seed goes in result.seed.
   dataset: ""           # where your FULL training dataset is, on HuggingFace
-  dataset_code: ""      # path of the code that generated it
-  generated_with: []    # models that generated the data, each as "<service>: <model>"
-  eval_command: "python -m competition.initials.data.build --cache /tmp/initials-data-cache --output competition/initials/data/processed && python -m competition.initials.evaluation.prepare --manifest competition/initials/data/processed/manifest.json --cache /tmp/initials-eval-cache --split public-v1 && python -m competition.initials.evaluation.run --model nvidia/NVIDIA-Nemotron-3.5-Bolt-E2B-BF16 --seed 42 --split public-v1 --cache /tmp/initials-eval-cache --output-dir /tmp/initials-eval-results"      # ONE command that scores a model. We run it on the base model and on yours, 3 seeds.
+  dataset_code: "competition/initials/data/build.py"      # path of the code that generated it
+  generated_with: ["vLLM: nvidia/NVIDIA-Nemotron-3.5-Bolt-E2B-BF16"]    # models that generated the data, each as "<service>: <model>"
+  # Substitute the base model or adapter path for MODEL_OR_ADAPTER, and the integer for SEED.
+  # The general-skills regression check is documented in competition/initials/evaluation/README.md:
+  # python -m competition.initials.evaluation.general --input competition/initials/data/general_prompts.jsonl
+  #   --base-model nvidia/NVIDIA-Nemotron-3.5-Bolt-E2B-BF16 --tuned-model MODEL_OR_ADAPTER --seed SEED
+  #   --output-dir /tmp/initials-general-results
+  eval_command: "python -m competition.initials.data.build --cache /tmp/initials-data-cache --output /tmp/initials-data/processed && python -m competition.initials.evaluation.prepare --manifest /tmp/initials-data/processed/manifest.json --cache /tmp/initials-eval-cache --split public-v1 && python -m competition.initials.evaluation.run --model MODEL_OR_ADAPTER --seed SEED --split public-v1 --cache /tmp/initials-eval-cache --output-dir /tmp/initials-eval-results"      # ONE command that scores a model. We run it on the base model and on yours, 3 seeds.
   eval_data: ""         # where your eval data is. Scores for the base model and yours go in result.baseline/.value
   post: ""              # FOR YOUR FINAL SUBMISSION: address of your post on X (https://x.com/<you>/status/<number>)
                         # about what you fine-tuned with Halo, with a link to your writeup
@@ -149,17 +154,16 @@ final_review: false
 #      https://huggingface.co/ address here. An archive under 10 MB can be committed instead: list its path,
 #      for example trajectories.tar.gz.
 trajectories: []
-builds_on: []       # anyone else's published work you reused. You only get credit for what you add on top.
-writeup: ""         # address of your writeup on your HuggingFace Space or on Lovable, open to anyone
-                    # without signing in. Required with final_review: true. Keep it online until results
-                    # are out. Cover: what you did and why, method, results, how to
-                    # reproduce, third-party materials, your team lead (Team lead: @your-github-handle), and
-                    # a "Platforms used" section.
+builds_on:        # anyone else's published work you reused. You only get credit for what you add on top.
+  - "munimtechnologies/fewkeys, Apache-2.0, commit 9a86850e6f99fdaaa9b27076b4b9aa6934a54e80"
+  - "Cai et al. 2022, first-letter sentence expansion for augmentative communication"
+writeup: ""         # pending: public writeup address
+                    # Required with final_review: true. Keep it online until results are out.
 artifacts: []       # paths with logs, traces or profiles
-agents: []          # coding agents used: - {name: "Claude Code", model: "..."}
+agents: []          # pending: final entries and models
 notes: ""           # free form: anything else the judges should know
 limitations: ""     # free form: where it does not help, what it costs, what you did not test
 # Name the exact model you worked on as `model` under `extra`, by its Hub ID: submissions are compared on the same
 # model and GPU type. If you measured with a reference row, also name it as `reference_row`.
 # Every value under `extra` is a quoted string.
-extra: {}           # for example {model: "openai/gpt-oss-20b", reference_row: "gpt-oss-20b-sft-ep8"}
+extra: {model: "nvidia/NVIDIA-Nemotron-3.5-Bolt-E2B-BF16"}           # for example {model: "openai/gpt-oss-20b", reference_row: "gpt-oss-20b-sft-ep8"}

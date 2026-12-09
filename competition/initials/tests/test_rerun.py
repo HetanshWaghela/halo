@@ -1,0 +1,141 @@
+import json
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+import yaml
+
+from competition.initials.data.build import modal_generated_pin, resolve_generated_source, sha256_file
+from competition.initials.evaluation.server import MODEL_REVISION, vllm_command
+
+ROOT = Path(__file__).resolve().parents[3]
+INITIALS = ROOT / "competition" / "initials"
+PROCESSED = "/tmp/initials-data/processed"
+VALID_SHA256 = "a" * 64
+
+
+class CleanRerunTest(unittest.TestCase):
+    def test_train_script_builds_outside_checkout(self):
+        text = (INITIALS / "scripts" / "train.sh").read_text(encoding="utf-8")
+        self.assertIn("PROCESSED_DIR=/tmp/initials-data/processed", text)
+        self.assertIn('--output "$PROCESSED_DIR"', text)
+        self.assertNotIn('"$ROOT/competition/initials/data/processed"', text)
+
+    def test_generated_pin_must_be_complete(self):
+        lock = {"generated_replay": {"url": "", "sha256": ""}}
+        with tempfile.TemporaryDirectory() as directory:
+            missing = Path(directory) / "general-sd.jsonl"
+            with self.assertRaisesRegex(RuntimeError, "not pinned"):
+                resolve_generated_source(lock, modal_path=missing)
+        with self.assertRaisesRegex(ValueError, "given together"):
+            resolve_generated_source(lock, "https://example.invalid/general-sd.jsonl", None, missing)
+        with self.assertRaisesRegex(ValueError, "64 lowercase hex"):
+            resolve_generated_source(lock, "https://example.invalid/general-sd.jsonl", "A" * 64, missing)
+
+    def test_locked_generated_pin_is_used(self):
+        lock = {"generated_replay": {"url": "https://example.invalid/general-sd.jsonl", "sha256": VALID_SHA256}}
+        self.assertEqual(
+            ("https://example.invalid/general-sd.jsonl", VALID_SHA256),
+            resolve_generated_source(lock, modal_path=Path("/missing/general-sd.jsonl")),
+        )
+
+    def test_modal_generated_pin_verifies_sidecar_hash(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "general-sd.jsonl"
+            payload = b'{"id":"g1"}\n'
+            path.write_bytes(payload)
+            digest = sha256_file(path)
+            manifest = path.with_name("general-sd.manifest.json")
+            manifest.write_text(json.dumps({"outputs": {"general-sd": {"sha256": digest}}}), encoding="utf-8")
+            self.assertEqual((path.as_uri(), digest), modal_generated_pin(path))
+            manifest.write_text(json.dumps({"outputs": {"general-sd": {"sha256": "0" * 64}}}), encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "hash mismatch"):
+                modal_generated_pin(path)
+
+    def test_main_recipes_use_build_output(self):
+        recipes = INITIALS / "recipes"
+        for name in ("initials.yaml", "initials-lr1.yaml", "initials-attn.yaml"):
+            with self.subTest(name=name):
+                recipe = yaml.safe_load((recipes / name).read_text(encoding="utf-8"))
+                self.assertEqual(
+                    [f"{PROCESSED}/train.jsonl", f"{PROCESSED}/general-sd.jsonl"],
+                    recipe["dataset"],
+                )
+        split_cases = {
+            "pilot-sd-a.yaml": "general-sd-pilot20.jsonl",
+            "pilot-sd-b.yaml": "general-sd-pilot20.jsonl",
+            "pilot-sd-b5.yaml": "general-sd-pilot5.jsonl",
+        }
+        for name, split in split_cases.items():
+            with self.subTest(name=name):
+                recipe = yaml.safe_load((recipes / name).read_text(encoding="utf-8"))
+                self.assertEqual([f"{PROCESSED}/pilot-5k.jsonl", f"{PROCESSED}/{split}"], recipe["dataset"])
+
+    def test_volume_only_recipes_are_marked_experimental(self):
+        recipes = INITIALS / "recipes"
+        for name in ("initials-r20.yaml", "initials-vr.yaml"):
+            text = (recipes / name).read_text(encoding="utf-8")
+            self.assertIn("Experiment-only", text)
+            self.assertIn("not part of the clean rerun", text)
+
+    def test_server_command_pins_model_and_tokenizer(self):
+        with patch("competition.initials.evaluation.server.shutil.which", return_value="/usr/bin/vllm"):
+            command, served = vllm_command("nvidia/NVIDIA-Nemotron-3.5-Bolt-E2B-BF16", None, 8123)
+        self.assertEqual("nvidia/NVIDIA-Nemotron-3.5-Bolt-E2B-BF16", served)
+        self.assertEqual(MODEL_REVISION, command[command.index("--revision") + 1])
+        self.assertEqual(MODEL_REVISION, command[command.index("--tokenizer-revision") + 1])
+
+    def test_adapter_server_command_pins_base_and_tokenizer(self):
+        with tempfile.TemporaryDirectory() as directory:
+            adapter = Path(directory)
+            (adapter / "adapter_config.json").write_text(
+                json.dumps({"base_model_name_or_path": "nvidia/NVIDIA-Nemotron-3.5-Bolt-E2B-BF16"}),
+                encoding="utf-8",
+            )
+            with patch("competition.initials.evaluation.server.shutil.which", return_value="/usr/bin/vllm"):
+                command, served = vllm_command(str(adapter), None, 8123)
+        self.assertEqual("initials", served)
+        self.assertEqual(MODEL_REVISION, command[command.index("--revision") + 1])
+        self.assertEqual(MODEL_REVISION, command[command.index("--tokenizer-revision") + 1])
+
+    def test_license_entries_and_generated_pin_shape(self):
+        lock = json.loads((INITIALS / "data" / "sources.lock").read_text(encoding="utf-8"))
+        nemotron = lock["sources"]["nemotron-tokenizer"]
+        self.assertEqual("OpenMDW-1.1", nemotron["license"])
+        self.assertIn("openmdw-1.1", nemotron["license_finding"])
+        self.assertEqual("MIT", lock["sources"]["multiwoz22"]["license"])
+        pin = lock["generated_replay"]
+        self.assertEqual(bool(pin["url"]), bool(pin["sha256"]))
+        if not pin["url"]:
+            self.assertEqual("pending-publication", pin["status"])
+
+    def test_attribution_carries_model_notices(self):
+        text = (INITIALS / "data" / "attribution.md").read_text(encoding="utf-8")
+        self.assertIn("OpenMDW License Agreement, version 1.1", text)
+        self.assertIn("Google Gemma 4", text)
+        self.assertIn("Apache License, Version 2.0", text)
+        self.assertIn("**MultiWOZ 2.2**, MIT", text)
+
+    def test_submission_fields_and_eval_paths(self):
+        submission = yaml.safe_load((ROOT / "competition" / "submission.yaml").read_text(encoding="utf-8"))
+        self.assertEqual("ft-nemotron", submission["track"])
+        self.assertEqual("nvidia/NVIDIA-Nemotron-3.5-Bolt-E2B-BF16", submission["extra"]["model"])
+        self.assertEqual("competition/initials/recipes/initials.yaml", submission["finetune"]["recipe"])
+        self.assertEqual(
+            "bash competition/initials/scripts/train.sh competition/initials/recipes/initials.yaml",
+            submission["finetune"]["command"],
+        )
+        self.assertTrue(submission["builds_on"])
+        self.assertEqual("", submission["writeup"])
+        self.assertEqual([], submission["agents"])
+        command = submission["finetune"]["eval_command"]
+        self.assertIn("--model MODEL_OR_ADAPTER", command)
+        self.assertIn("--seed SEED", command)
+        self.assertIn("--output /tmp/initials-data/processed", command)
+        self.assertIn("--manifest /tmp/initials-data/processed/manifest.json", command)
+        self.assertNotIn("competition/initials/data/processed", command)
+
+
+if __name__ == "__main__":
+    unittest.main()

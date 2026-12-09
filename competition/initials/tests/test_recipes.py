@@ -16,15 +16,15 @@ class RecipesTest(unittest.TestCase):
         self.assertEqual(10, main["save_total_limit"])
         self.assertEqual(
             [
-                "competition/initials/data/processed/pilot-5k.jsonl",
-                "competition/initials/data/processed/general-pilot.jsonl",
+                "/tmp/initials-data/processed/pilot-5k.jsonl",
+                "/tmp/initials-data/processed/general-pilot.jsonl",
             ],
             pilot["dataset"],
         )
         self.assertEqual(
             [
-                "competition/initials/data/processed/train.jsonl",
-                "/mnt/halo/distill/sd-v1/general-sd.jsonl",
+                "/tmp/initials-data/processed/train.jsonl",
+                "/tmp/initials-data/processed/general-sd.jsonl",
             ],
             main["dataset"],
         )

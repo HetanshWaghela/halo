@@ -42,6 +42,13 @@
       "role": "test-only-if-assembled"
     }
   ],
+  "generated_replay": {
+    "file": "general-sd.jsonl",
+    "note": "Pending public release; set url and sha256 together before the clean rerun.",
+    "sha256": "",
+    "status": "pending-publication",
+    "url": ""
+  },
   "schema": 1,
   "sources": {
     "general-gsm8k": {
@@ -273,9 +280,9 @@
           "url": "https://raw.githubusercontent.com/budzianowski/multiwoz/fe0c8e65cfcd8462bd33c86e35f21addc84ca82b/data/MultiWOZ_2.2/README.md"
         }
       ],
-      "license": "Apache-2.0",
-      "license_finding": "The upstream repository license file is MIT. The MultiWOZ 2.2 dataset card states Apache License 2.0. Both permit redistribution with attribution; rows use the dataset-card licence label.",
-      "license_text_location": "data/MultiWOZ_2.2/README.md and the repository LICENSE file in the pinned revision; full Apache text at https://www.apache.org/licenses/LICENSE-2.0",
+      "license": "MIT",
+      "license_finding": "The pinned upstream repository carries an MIT license file. The pinned MultiWOZ 2.2 readme states no separate dataset licence.",
+      "license_text_location": "LICENSE in the pinned upstream revision; full text at https://opensource.org/license/mit",
       "notes": "Only the upstream train shards are used.",
       "revision": "fe0c8e65cfcd8462bd33c86e35f21addc84ca82b",
       "role": "train"
@@ -301,9 +308,9 @@
           "url": "https://huggingface.co/nvidia/NVIDIA-Nemotron-3.5-Bolt-E2B-BF16/resolve/a72c56a64fbff24246ca8ffb44e7e445c1d08631/tokenizer_config.json"
         }
       ],
-      "license": "NVIDIA Open Model License",
-      "license_finding": "The model repository distributes these tokenizer artifacts at the pinned revision.",
-      "license_text_location": "Pinned model revision README and license files on the model page",
+      "license": "OpenMDW-1.1",
+      "license_finding": "The pinned model card declares license_name openmdw-1.1 with license_link https://openmdw.ai/license/1-1/.",
+      "license_text_location": "README.md license field in the pinned model revision; full text at https://github.com/OpenMDW/OpenMDW/blob/main/1.1/LICENSE.OpenMDW-1.1",
       "notes": "Tokenizer and chat template used only to count rendered training rows against max_length=1024.",
       "revision": "a72c56a64fbff24246ca8ffb44e7e445c1d08631",
       "role": "tokenizer"

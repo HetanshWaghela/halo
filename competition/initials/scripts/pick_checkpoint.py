@@ -168,7 +168,7 @@ def pick(args: argparse.Namespace) -> dict:
 def main() -> None:
     parser = argparse.ArgumentParser(description="Pick the best checkpoint on the locked dev panel")
     parser.add_argument("--checkpoint-root", required=True, type=Path)
-    parser.add_argument("--dev-file", type=Path, default=Path("competition/initials/data/processed/dev.jsonl"))
+    parser.add_argument("--dev-file", type=Path, default=Path("/tmp/initials-data/processed/dev.jsonl"))
     parser.add_argument("--work-dir", type=Path, default=Path("/tmp/initials-checkpoint-selection"))
     parser.add_argument("--output", type=Path, default=Path("/tmp/initials-checkpoint-selection/summary.json"))
     parser.add_argument("--endpoint")

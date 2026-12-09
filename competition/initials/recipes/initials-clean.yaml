@@ -6,7 +6,7 @@ model_name_or_path: nvidia/NVIDIA-Nemotron-3.5-Bolt-E2B-BF16
 model_revision: a72c56a64fbff24246ca8ffb44e7e445c1d08631
 
 dataset:
-- competition/initials/data/processed/train.jsonl
+- /tmp/initials-data/processed/train.jsonl
 # The base model's own answers to general prompts (4.8% of rows). Read from the run volume until
 # the published copy is pinned in the data build.
 - /mnt/halo/distill/sd-v1/general-sd-nonum.jsonl

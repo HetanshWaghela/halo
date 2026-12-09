@@ -2,15 +2,15 @@
 
 This package builds, trains and evaluates a LoRA-tuned Bolt-E2B model that expands word-initial letters into one sentence.
 
-Rebuild the data inside the checkout:
+Rebuild the data outside the checkout:
 
 ```bash
 python -m competition.initials.data.build \
   --cache /tmp/initials-data-cache \
-  --output competition/initials/data/processed
+  --output /tmp/initials-data/processed
 ```
 
-The cache outside the checkout holds the pinned source downloads. The command writes `competition/initials/data/processed/`, including `train.jsonl`, `general.jsonl`, `pilot-5k.jsonl`, `general-pilot.jsonl`, `taskmaster1-test.jsonl` and a manifest of counts and SHA-256 hashes. That processed directory is git-ignored and rebuilt before training.
+The cache outside the checkout holds the pinned source downloads. The command writes `/tmp/initials-data/processed/`, including `train.jsonl`, `general.jsonl`, `pilot-5k.jsonl`, `general-pilot.jsonl`, `taskmaster1-test.jsonl` and a manifest of counts and SHA-256 hashes. That processed directory is outside the repository and rebuilt before training.
 
 The full rebuild-and-train command is:
 
@@ -30,7 +30,7 @@ Evaluate a served checkpoint:
 
 ```bash
 python -m competition.initials.evaluation.prepare \
-  --manifest competition/initials/data/processed/manifest.json \
+  --manifest /tmp/initials-data/processed/manifest.json \
   --cache /tmp/initials-eval-cache --split public-v1
 VLLM_SERVER_URL=http://127.0.0.1:8000 python -m competition.initials.evaluation.run \
   --model <model-or-adapter> --seed 42 --split public-v1 --cache /tmp/initials-eval-cache \
@@ -42,7 +42,7 @@ Rank the saved checkpoints on the locked dev panel and reject checkpoints whose 
 ```bash
 python competition/initials/scripts/pick_checkpoint.py \
   --checkpoint-root /tmp/initials-checkpoints/initials-main \
-  --dev-file competition/initials/data/processed/dev.jsonl \
+  --dev-file /tmp/initials-data/processed/dev.jsonl \
   --general-file competition/initials/data/general_prompts.jsonl \
   --general-base-model <base-model-name>
 ```

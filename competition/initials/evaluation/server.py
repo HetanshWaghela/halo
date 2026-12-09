@@ -15,6 +15,8 @@ from typing import Any
 
 from .client import models_url
 
+MODEL_REVISION = "a72c56a64fbff24246ca8ffb44e7e445c1d08631"
+
 
 def free_port() -> int:
     with socket.socket() as sock:
@@ -39,11 +41,13 @@ def vllm_command(model: str, base_model: str | None, port: int) -> tuple[list[st
     if executable is None:
         raise RuntimeError("vllm is not on PATH; set VLLM_SERVER_URL or pass --server-command")
     adapter_base = base_model or _adapter_base(model)
+    revision_args = ["--revision", MODEL_REVISION, "--tokenizer-revision", MODEL_REVISION]
     if adapter_base:
         command = [
             executable,
             "serve",
             adapter_base,
+            *revision_args,
             "--host",
             "127.0.0.1",
             "--port",
@@ -55,7 +59,7 @@ def vllm_command(model: str, base_model: str | None, port: int) -> tuple[list[st
             f"initials={model}",
         ]
         return command, "initials"
-    return [executable, "serve", model, "--host", "127.0.0.1", "--port", str(port)], model
+    return [executable, "serve", model, *revision_args, "--host", "127.0.0.1", "--port", str(port)], model
 
 
 def expand_server_command(template: str, model: str, base_model: str | None, port: int) -> tuple[list[str], str]:

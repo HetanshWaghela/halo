@@ -50,6 +50,9 @@ PREFIXES = {
     "imagine-test": "imte",
     "soda": "soda",
 }
+SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
+# Until the public pin exists, a Modal run volume can supply the file with its own manifest hash.
+MODAL_GENERATED_REPLAY = Path("/mnt/halo/distill/sd-v1/general-sd.jsonl")
 
 
 @dataclass(frozen=True)
@@ -76,6 +79,66 @@ def sha256_file(path: Path) -> str:
         for block in iter(lambda: handle.read(1024 * 1024), b""):
             digest.update(block)
     return digest.hexdigest()
+
+
+def is_sha256(value: object) -> bool:
+    return isinstance(value, str) and bool(SHA256_RE.fullmatch(value))
+
+
+def lock_generated_pin(lock: dict) -> tuple[str, str] | None:
+    pin = lock.get("generated_replay") or {}
+    url = str(pin.get("url") or "")
+    sha256 = str(pin.get("sha256") or "")
+    if bool(url) != bool(sha256):
+        raise ValueError("generated_replay url and sha256 in sources.lock must be set together")
+    if not url:
+        return None
+    if not is_sha256(sha256):
+        raise ValueError("generated_replay sha256 in sources.lock must be 64 lowercase hex characters")
+    return url, sha256
+
+
+def modal_generated_pin(path: Path) -> tuple[str, str] | None:
+    if not path.is_file():
+        return None
+    manifest_path = path.with_name("general-sd.manifest.json")
+    if not manifest_path.is_file():
+        raise ValueError(f"mounted generated replay has no manifest: {manifest_path}")
+    try:
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    except json.JSONDecodeError as error:
+        raise ValueError(f"mounted generated replay manifest is not valid JSON: {manifest_path}") from error
+    expected = (manifest.get("outputs") or {}).get("general-sd", {}).get("sha256")
+    if not is_sha256(expected):
+        raise ValueError(f"mounted generated replay manifest has no valid general-sd sha256: {manifest_path}")
+    actual = sha256_file(path)
+    if actual != expected:
+        raise ValueError(f"mounted generated replay hash mismatch for {path}: expected {expected}, got {actual}")
+    return path.as_uri(), actual
+
+
+def resolve_generated_source(
+    lock: dict,
+    generated_url: str | None = None,
+    generated_sha256: str | None = None,
+    modal_path: Path = MODAL_GENERATED_REPLAY,
+) -> tuple[str, str]:
+    if generated_url is not None or generated_sha256 is not None:
+        if not generated_url or not generated_sha256:
+            raise ValueError("--generated-url and --generated-sha256 must be given together")
+        if not is_sha256(generated_sha256):
+            raise ValueError("--generated-sha256 must be 64 lowercase hex characters")
+        return generated_url, generated_sha256
+    pinned = lock_generated_pin(lock)
+    if pinned is not None:
+        return pinned
+    mounted = modal_generated_pin(modal_path)
+    if mounted is not None:
+        return mounted
+    raise RuntimeError(
+        "generated replay rows are not pinned yet; set generated_replay.url and generated_replay.sha256 "
+        "in competition/initials/data/sources.lock"
+    )
 
 
 def download(url: str, target: Path, attempts: int = 6) -> None:
@@ -633,6 +696,7 @@ def build(
 ) -> dict:
     lock_path = Path(__file__).with_name("sources.lock")
     lock = json.loads(lock_path.read_text(encoding="utf-8"))
+    generated_source_url, generated_source_sha256 = resolve_generated_source(lock, generated_url, generated_sha256)
     raw_dir = cache / "raw"
     processed = output_dir or cache / "processed"
     processed.mkdir(parents=True, exist_ok=True)
@@ -860,15 +924,11 @@ def build(
         **panel_infos,
         **noisy_infos,
     }
-    generated_counts: Counter = Counter()
-    if generated_url or generated_sha256:
-        if not generated_url or not generated_sha256:
-            raise ValueError("--generated-url and --generated-sha256 must be given together")
-        generated_info, generated_counts, generated_split_infos = fetch_generated_rows(
-            generated_url, generated_sha256, raw_dir, processed
-        )
-        outputs["general-sd"] = generated_info
-        outputs.update(generated_split_infos)
+    generated_info, generated_counts, generated_split_infos = fetch_generated_rows(
+        generated_source_url, generated_source_sha256, raw_dir, processed
+    )
+    outputs["general-sd"] = generated_info
+    outputs.update(generated_split_infos)
 
     counts: dict[str, dict[str, int]] = defaultdict(lambda: defaultdict(int))
     noise_counts: Counter = Counter()
@@ -902,7 +962,9 @@ def build(
     }
     for name, info in sorted(outputs.items()):
         licence = licences.get(name, "mixed")
-        split_entries[name] = manifest_entry(info, licence, generated_url if name == "general-sd" else "local build")
+        split_entries[name] = manifest_entry(
+            info, licence, generated_source_url if name == "general-sd" else "local build"
+        )
 
     manifest = {
         "schema": 1,
@@ -960,8 +1022,7 @@ def build(
         "artifacts": {"dropped_examples": drop_examples_info},
         "splits": split_entries,
     }
-    if generated_url:
-        manifest["generated"] = {"url": generated_url, "sha256": generated_sha256}
+    manifest["generated"] = {"url": generated_source_url, "sha256": generated_source_sha256}
     if audit_info is not None:
         manifest["counts"]["audit_rows"] = audit_info["rows"]
     manifest_path = processed / "manifest.json"
@@ -980,7 +1041,7 @@ def main() -> None:
     parser.add_argument(
         "--output", type=Path, default=None, help="processed output directory; defaults to CACHE/processed"
     )
-    parser.add_argument("--generated-url", help="optional pinned URL of generated replay rows")
+    parser.add_argument("--generated-url", help="override URL of pinned generated replay rows")
     parser.add_argument("--generated-sha256", help="SHA-256 of the file at --generated-url")
     args = parser.parse_args()
     manifest = build(
