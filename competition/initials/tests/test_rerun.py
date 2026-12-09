@@ -19,6 +19,9 @@ class CleanRerunTest(unittest.TestCase):
     def test_train_script_builds_outside_checkout(self):
         text = (INITIALS / "scripts" / "train.sh").read_text(encoding="utf-8")
         self.assertIn("PROCESSED_DIR=/tmp/initials-data/processed", text)
+        self.assertIn("PROCESSED_DIR=/tmp/initials-data/processed-v2", text)
+        self.assertIn("BUILD_MODULE=competition.initials.data.build_v2", text)
+        self.assertIn("BUILD_MODULE=competition.initials.data.build", text)
         self.assertIn('--output "$PROCESSED_DIR"', text)
         self.assertNotIn('"$ROOT/competition/initials/data/processed"', text)
 
@@ -105,6 +108,10 @@ class CleanRerunTest(unittest.TestCase):
         self.assertEqual("OpenMDW-1.1", nemotron["license"])
         self.assertIn("openmdw-1.1", nemotron["license_finding"])
         self.assertEqual("MIT", lock["sources"]["multiwoz22"]["license"])
+        self.assertEqual("MIT", lock["sources"]["abcd"]["license"])
+        self.assertEqual("MIT", lock["sources"]["star"]["license"])
+        self.assertEqual(2, len(lock["sources"]["abcd"]["files"]))
+        self.assertEqual(2, len(lock["sources"]["star"]["files"]))
         pin = lock["generated_replay"]
         self.assertEqual(bool(pin["url"]), bool(pin["sha256"]))
         if not pin["url"]:

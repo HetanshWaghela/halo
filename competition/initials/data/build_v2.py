@@ -53,10 +53,12 @@ from competition.initials.data.noise import (
 )
 from competition.initials.data.sentences import first_sentence
 from competition.initials.data.v2_sources import (
+    iter_abcd,
     iter_blended_skill_talk,
     iter_empathetic,
     iter_multidogo,
     iter_sgd,
+    iter_star,
     iter_turk_dialogues,
     iter_vertanen_messages,
 )
@@ -65,9 +67,22 @@ SEED = 42
 FIRST_LETTER_ROWS = 200_000
 FIRST_SENTENCE_SHARE = 0.70
 AGENT_CAP = 0.35
-SERVICE_SOURCES = {"taskmaster2", "multiwoz22", "sgd", "multidogo"}
+SHORT_REPEAT_CAP = 15
+SERVICE_SOURCES = {"taskmaster2", "multiwoz22", "sgd", "multidogo", "abcd", "star"}
+SERVICE_QUOTA_WEIGHTS = {
+    "taskmaster2": 50,
+    "multiwoz22": 25,
+    "abcd": 30,
+    "star": 20,
+    "multidogo": 20,
+    "sgd": 45,
+}
 SOCIAL_SOURCES = {"personachat", "soda", "empatheticdialogues", "blendedskilltalk", "aac-turk"}
 DISFLUENCIES = {"uh", "hm", "um", "hmm", "umm", "er", "erm"}
+DIGIT_RUN_RE = re.compile(r"\d{9,}")
+SSN_RE = re.compile(r"(?<!\d)\d{3}-\d{2}-\d{4}(?!\d)")
+CARD_CANDIDATE_RE = re.compile(r"(?<!\d)(?:\d[ -]?){12,19}(?!\d)")
+EMAIL_RE = re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b")
 INPUT_FORMS = ("clean", "slots", "keyboard", "skipped", "doubled")
 DEFAULT_FORM_SHARES = {"clean": 0.62, "slots": 0.23, "keyboard": 0.12, "count": 0.03}
 PREFIXES = {
@@ -77,6 +92,8 @@ PREFIXES = {
     "multiwoz22": "mw",
     "sgd": "sgd",
     "multidogo": "md",
+    "abcd": "abcd",
+    "star": "star",
     "personachat": "pc",
     "soda": "soda",
     "empatheticdialogues": "ed",
@@ -221,8 +238,56 @@ def cap_agent_rows(rows: list[V2Seed], seed: int, source: str) -> list[V2Seed]:
     return [*others, *ordered[:allowed]]
 
 
-def normalized_cap(target: str) -> int:
-    return 15 if word_count(target) <= 4 else 5
+def has_card_like_digits(text: str) -> bool:
+    for match in CARD_CANDIDATE_RE.finditer(text):
+        digits = re.sub(r"\D", "", match.group(0))
+        if 12 <= len(digits) <= 19:
+            return True
+    return False
+
+
+def redaction_reason(text: str) -> str | None:
+    if DIGIT_RUN_RE.search(text):
+        return "digit_run"
+    if SSN_RE.search(text):
+        return "ssn_like_digits"
+    if has_card_like_digits(text):
+        return "card_like_digits"
+    if EMAIL_RE.search(text):
+        return "email"
+    return None
+
+
+def redacted_multidogo_rows(rows: list[V2Seed]) -> tuple[list[V2Seed], Counter]:
+    kept = []
+    counts: Counter = Counter()
+    for row in rows:
+        texts = [row.target, *(text for _, text in row.history)]
+        reasons = {reason for text in texts if (reason := redaction_reason(text)) is not None}
+        if not reasons:
+            kept.append(row)
+            continue
+        for reason in sorted(reasons):
+            counts[f"{reason}_rows_dropped"] += 1
+        counts["rows_dropped"] += 1
+    return kept, counts
+
+
+def proportional_quotas(weights: dict[str, int], total: int) -> dict[str, int]:
+    weight_total = sum(weights.values())
+    if weight_total <= 0 or total < 0:
+        raise ValueError("service quota weights and total must be positive")
+    exact = {source: total * weight / weight_total for source, weight in weights.items()}
+    quotas = {source: int(value) for source, value in exact.items()}
+    remainder = total - sum(quotas.values())
+    order = sorted(weights, key=lambda source: (-(exact[source] - quotas[source]), source))
+    for source in order[:remainder]:
+        quotas[source] += 1
+    return quotas
+
+
+def normalized_cap(target: str, short_repeat_cap: int = SHORT_REPEAT_CAP) -> int:
+    return short_repeat_cap if word_count(target) <= 4 else 5
 
 
 def select_mixture(
@@ -231,6 +296,7 @@ def select_mixture(
     seed: int,
     total_rows: int,
     flexible_sources: list[str],
+    short_repeat_cap: int = SHORT_REPEAT_CAP,
 ) -> tuple[list[V2Seed], dict]:
     selected: dict[str, list[V2Seed]] = {source: [] for source in pools}
     overflow: dict[str, list[V2Seed]] = {source: [] for source in pools}
@@ -246,7 +312,7 @@ def select_mixture(
             duplicate_rows += 1
             return False
         normalized = normalize_words(row.target)
-        if target_counts[normalized] >= normalized_cap(row.target):
+        if target_counts[normalized] >= normalized_cap(row.target, short_repeat_cap):
             capped_rows += 1
             return False
         seen_pairs.add(pair)
@@ -435,7 +501,15 @@ def text_stats(rows: Iterable[dict]) -> dict:
     }
 
 
-def ensure_v2_sources(lock: dict, raw_dir: Path, include_sgd: bool) -> int:
+def ensure_v2_sources(
+    lock: dict,
+    raw_dir: Path,
+    include_sgd: bool,
+    include_empathetic: bool = False,
+    include_multidogo: bool = False,
+    include_abcd: bool = True,
+    include_star: bool = True,
+) -> int:
     needed = {
         "taskmaster1",
         "taskmaster2",
@@ -445,12 +519,17 @@ def ensure_v2_sources(lock: dict, raw_dir: Path, include_sgd: bool) -> int:
         "soda",
         "imagine",
         "vertanen-aac",
-        "empatheticdialogues",
         "blendedskilltalk",
-        "multidogo",
     }
-    if include_sgd:
-        needed.add("sgd")
+    for enabled, source in (
+        (include_sgd, "sgd"),
+        (include_empathetic, "empatheticdialogues"),
+        (include_multidogo, "multidogo"),
+        (include_abcd, "abcd"),
+        (include_star, "star"),
+    ):
+        if enabled:
+            needed.add(source)
     subset = {"sources": {name: lock["sources"][name] for name in needed if name in lock["sources"]}}
     return ensure_source_files(subset, raw_dir)
 
@@ -473,16 +552,31 @@ def build_v2(
     include_sgd: bool = False,
     seed: int = SEED,
     form_shares: dict[str, float] | None = None,
+    include_empathetic: bool = False,
+    include_multidogo: bool = False,
+    include_abcd: bool = True,
+    include_star: bool = True,
+    short_repeat_cap: int = SHORT_REPEAT_CAP,
 ) -> dict:
     shares = dict(DEFAULT_FORM_SHARES if form_shares is None else form_shares)
     if abs(sum(shares.values()) - 1.0) > 1e-9:
         raise ValueError("input form shares must sum to 1")
+    if short_repeat_cap < 1:
+        raise ValueError("short repeat cap must be positive")
     lock_path = Path(__file__).with_name("sources.lock")
     lock = json.loads(lock_path.read_text(encoding="utf-8"))
     raw_dir = cache / "raw"
     processed = output_dir
     processed.mkdir(parents=True, exist_ok=True)
-    checked = ensure_v2_sources(lock, raw_dir, include_sgd)
+    checked = ensure_v2_sources(
+        lock,
+        raw_dir,
+        include_sgd,
+        include_empathetic=include_empathetic,
+        include_multidogo=include_multidogo,
+        include_abcd=include_abcd,
+        include_star=include_star,
+    )
     generated_url, generated_sha256 = resolve_generated_source(lock)
     generated = fetch_generated_rows(generated_url, generated_sha256, raw_dir, processed, {"pilot5": 0, "pilot20": 0})
     if generated["quality_filter"].get("missing_previous_context_dropped"):
@@ -551,24 +645,36 @@ def build_v2(
         PREFIXES["aac-imagine"],
         counters,
     )
-    pools["empatheticdialogues"] = collect_v2_rows(
-        iter_empathetic(raw_dir / "empatheticdialogues" / "ed.tgz", source_license(lock, "empatheticdialogues")),
-        PREFIXES["empatheticdialogues"],
-        counters,
-        max_original_words=10,
-    )
+    if include_empathetic:
+        pools["empatheticdialogues"] = collect_v2_rows(
+            iter_empathetic(raw_dir / "empatheticdialogues" / "ed.tgz", source_license(lock, "empatheticdialogues")),
+            PREFIXES["empatheticdialogues"],
+            counters,
+            max_original_words=10,
+        )
     pools["blendedskilltalk"] = collect_v2_rows(
         iter_blended_skill_talk(raw_dir / "blendedskilltalk" / "bst.tgz", source_license(lock, "blendedskilltalk")),
         PREFIXES["blendedskilltalk"],
         counters,
         max_original_words=10,
     )
-    pools["multidogo"] = collect_v2_rows(
-        iter_multidogo(raw_dir / "multidogo" / "multidogo.zip", source_license(lock, "multidogo")),
-        PREFIXES["multidogo"],
-        counters,
-        target_speakers={"writer"},
-    )
+    if include_multidogo:
+        pools["multidogo"] = collect_v2_rows(
+            iter_multidogo(raw_dir / "multidogo" / "multidogo.zip", source_license(lock, "multidogo")),
+            PREFIXES["multidogo"],
+            counters,
+            target_speakers={"writer"},
+        )
+    if include_abcd:
+        pools["abcd"] = collect_v2_rows(
+            iter_abcd(raw_dir / "abcd" / "abcd_v1.1.json.gz", source_license(lock, "abcd")),
+            PREFIXES["abcd"],
+            counters,
+        )
+    if include_star:
+        pools["star"] = collect_v2_rows(
+            iter_star(raw_dir / "star" / "star.zip", source_license(lock, "star")), PREFIXES["star"], counters
+        )
     if include_sgd:
         pools["sgd"] = collect_v2_rows(
             iter_sgd(raw_dir / "sgd" / "sgd.zip", source_license(lock, "sgd")), PREFIXES["sgd"], counters
@@ -597,6 +703,8 @@ def build_v2(
                 if word_count(row.target) >= 3
                 or (word_count(row.target) >= 2 and any(char.isdigit() for char in row.target))
             ]
+            rows, redaction_counts = redacted_multidogo_rows(rows)
+            quality.update(dict(sorted(redaction_counts.items())))
         if source == "sgd":
             short = [row for row in rows if word_count(row.target) <= 12]
             rows = short if len(short) >= 45_000 else rows
@@ -604,36 +712,35 @@ def build_v2(
         pool_stats[source] = {"quality": quality, "after_agent_cap": len(rows), "length": length_percentiles(rows)}
         quality_examples[source] = examples
 
-    if include_sgd:
-        quotas = {
-            "taskmaster2": 55_000,
-            "sgd": 45_000,
-            "multiwoz22": 30_000,
-            "multidogo": 20_000,
-            "personachat": 18_000,
-            "soda": 13_000,
-            "empatheticdialogues": 3_000,
-            "blendedskilltalk": 3_000,
-            "aac-turk": 10**9,
-            "aac-comm2": 10**9,
-            "aac-imagine": 10**9,
-        }
-        flexible = ["taskmaster2", "sgd", "multiwoz22", "multidogo"]
-    else:
-        quotas = {
-            "taskmaster2": 80_000,
-            "multiwoz22": 50_000,
-            "multidogo": 20_000,
-            "personachat": 18_000,
-            "soda": 13_000,
-            "empatheticdialogues": 3_000,
-            "blendedskilltalk": 3_000,
-            "aac-turk": 10**9,
-            "aac-comm2": 10**9,
-            "aac-imagine": 10**9,
-        }
-        flexible = ["taskmaster2", "multiwoz22", "multidogo"]
-    mixture, mixture_stats = select_mixture(pools, quotas, seed, FIRST_LETTER_ROWS, flexible)
+    fixed_quotas = {
+        "personachat": 18_000,
+        "soda": 13_000,
+        "blendedskilltalk": 3_000,
+        "aac-turk": 10**9,
+        "aac-comm2": 10**9,
+        "aac-imagine": 10**9,
+    }
+    if include_empathetic:
+        fixed_quotas["empatheticdialogues"] = 3_000
+    fixed_estimate = sum(
+        min(quota, len(pools.get(source, []))) for source, quota in fixed_quotas.items() if source in pools
+    )
+    active_service_weights = {
+        source: weight
+        for source, weight in SERVICE_QUOTA_WEIGHTS.items()
+        if source in pools and source in SERVICE_SOURCES
+    }
+    service_budget = max(0, FIRST_LETTER_ROWS - fixed_estimate)
+    service_quotas = proportional_quotas(active_service_weights, service_budget)
+    quotas = {**fixed_quotas, **service_quotas}
+    flexible = sorted(service_quotas)
+    mixture, mixture_stats = select_mixture(
+        pools, quotas, seed, FIRST_LETTER_ROWS, flexible, short_repeat_cap=short_repeat_cap
+    )
+    mixture_stats["service_budget"] = service_budget
+    mixture_stats["service_quota_weights"] = dict(sorted(active_service_weights.items()))
+    mixture_stats["quotas"] = {source: quotas[source] for source in sorted(quotas)}
+    mixture_stats["short_repeat_cap"] = short_repeat_cap
     train_rows = training_rows_v2(mixture, seed, shares)
     train_info = write_rows(processed / "train.jsonl", train_rows)
 
@@ -779,6 +886,10 @@ def build_v2(
         "schema": 2,
         "seed": seed,
         "include_sgd": include_sgd,
+        "include_empathetic": include_empathetic,
+        "include_multidogo": include_multidogo,
+        "include_abcd": include_abcd,
+        "include_star": include_star,
         "source_files_verified": checked,
         "input_form_shares": shares,
         "input_form_counts": dict(sorted(form_counts.items())),
@@ -824,10 +935,26 @@ def main() -> None:
     parser.add_argument("--cache", required=True, type=Path)
     parser.add_argument("--output", required=True, type=Path)
     parser.add_argument("--include-sgd", action="store_true")
+    parser.add_argument("--include-empathetic", action="store_true")
+    parser.add_argument("--include-multidogo", action="store_true")
+    parser.add_argument("--include-abcd", action=argparse.BooleanOptionalAction, default=True)
+    parser.add_argument("--include-star", action=argparse.BooleanOptionalAction, default=True)
+    parser.add_argument("--short-repeat-cap", type=int, default=SHORT_REPEAT_CAP)
     parser.add_argument("--seed", type=int, default=SEED)
     parser.add_argument("--input-form-shares", type=parse_share, default=None)
     args = parser.parse_args()
-    manifest = build_v2(args.cache, args.output, args.include_sgd, args.seed, args.input_form_shares)
+    manifest = build_v2(
+        args.cache,
+        args.output,
+        args.include_sgd,
+        args.seed,
+        args.input_form_shares,
+        include_empathetic=args.include_empathetic,
+        include_multidogo=args.include_multidogo,
+        include_abcd=args.include_abcd,
+        include_star=args.include_star,
+        short_repeat_cap=args.short_repeat_cap,
+    )
     print(f"rows train {manifest['mixture']['selected_rows']}")
     for source, count in sorted(manifest["rows_by_source"].items()):
         print(f"rows {source} train {count}")

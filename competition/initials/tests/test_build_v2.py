@@ -1,11 +1,16 @@
 import unittest
 from collections import Counter
+from unittest.mock import patch
 
 from competition.initials.data.build_v2 import (
     V2Seed,
     apply_first_sentence_targets,
     cap_agent_rows,
+    ensure_v2_sources,
     form_for_row,
+    proportional_quotas,
+    redacted_multidogo_rows,
+    redaction_reason,
     rows_from_dialogue,
     select_mixture,
     v2_drop_reason,
@@ -68,6 +73,59 @@ class BuildV2Test(unittest.TestCase):
         counts = Counter(item.target for item in selected)
         self.assertEqual(counts["Yes."], 15)
         self.assertEqual(counts["This is a longer target."], 5)
+
+    def test_short_repeat_cap_is_configurable(self):
+        rows = [row(f"g-t{i:02d}", "Yes.", (("A", f"Question {i}"),)) for i in range(35)]
+        selected, _stats = select_mixture({"test": rows}, {"test": 100}, 42, 30, ["test"], short_repeat_cap=30)
+        self.assertEqual(30, sum(1 for item in selected if item.target == "Yes."))
+
+    def test_redaction_patterns_cover_target_and_context(self):
+        self.assertEqual(redaction_reason("call 9922554466"), "digit_run")
+        self.assertEqual(redaction_reason("card 7896 0123 5210 7896"), "card_like_digits")
+        self.assertEqual(redaction_reason("SSN 123-45-6789"), "ssn_like_digits")
+        self.assertEqual(redaction_reason("write person@example.com"), "email")
+        self.assertIsNone(redaction_reason("appointment on 08/24/2018"))
+        clean = row("g-t00", "I need help.", (("A", "Can you?"),))
+        private_context = row("g-t00", "I need help.", (("A", "card 7896 0123 5210 7896"),))
+        kept, counts = redacted_multidogo_rows([clean, private_context])
+        self.assertEqual([clean], kept)
+        self.assertEqual(1, counts["rows_dropped"])
+        self.assertEqual(1, counts["card_like_digits_rows_dropped"])
+
+    def test_proportional_quotas_sum_exactly(self):
+        quotas = proportional_quotas({"a": 50, "b": 25, "c": 30, "d": 20}, 154_280)
+        self.assertEqual(154_280, sum(quotas.values()))
+        self.assertGreater(quotas["a"], quotas["c"])
+        self.assertGreater(quotas["c"], quotas["b"])
+        self.assertGreater(quotas["b"], quotas["d"])
+
+    def test_default_source_set_excludes_optional_corpora(self):
+        names = [
+            "taskmaster1",
+            "taskmaster2",
+            "taskmaster3",
+            "multiwoz22",
+            "personachat",
+            "soda",
+            "imagine",
+            "vertanen-aac",
+            "blendedskilltalk",
+            "empatheticdialogues",
+            "multidogo",
+            "abcd",
+            "star",
+            "sgd",
+        ]
+        lock = {"sources": {name: {"files": []} for name in names}}
+        with patch("competition.initials.data.build_v2.ensure_source_files") as ensure:
+            ensure.return_value = 0
+            ensure_v2_sources(lock, "unused", include_sgd=False)
+        checked = set(ensure.call_args.args[0]["sources"])
+        self.assertIn("abcd", checked)
+        self.assertIn("star", checked)
+        self.assertNotIn("empatheticdialogues", checked)
+        self.assertNotIn("multidogo", checked)
+        self.assertNotIn("sgd", checked)
 
     def test_input_form_shares_are_stable(self):
         item = row("g-t00", "I need help.")

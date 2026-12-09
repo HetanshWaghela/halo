@@ -1,6 +1,7 @@
 """Readers for the additional version-two training corpora."""
 
 import csv
+import gzip
 import io
 import json
 import re
@@ -76,6 +77,54 @@ def iter_sgd(zip_path: Path, license_name: str) -> Iterator[Dialogue]:
                         "+".join(sorted(row.get("services", []))) or "unknown",
                         tuple(turns),
                     )
+
+
+def iter_abcd(gzip_path: Path, license_name: str) -> Iterator[Dialogue]:
+    with gzip.open(gzip_path, "rt", encoding="utf-8") as handle:
+        rows = json.load(handle)
+    for row in rows["train"]:
+        turns = []
+        for role, text in row.get("original", []):
+            if role not in {"customer", "agent"}:
+                continue
+            text = clean_text(text)
+            if text:
+                turns.append(("writer" if role == "customer" else "other", text))
+        if turns:
+            scenario = row.get("scenario") or {}
+            scenario_name = f"{scenario.get('flow', 'unknown')}:{scenario.get('subflow', 'unknown')}"
+            yield Dialogue("abcd", license_name, str(row.get("convo_id")), scenario_name, tuple(turns))
+
+
+def iter_star(zip_path: Path, license_name: str) -> Iterator[Dialogue]:
+    with zipfile.ZipFile(zip_path) as archive:
+        names = sorted(
+            (name for name in archive.namelist() if "/dialogues/" in name and name.endswith(".json")),
+            key=lambda name: int(Path(name).stem),
+        )
+        for name in names:
+            row = json.loads(archive.read(name).decode("utf-8"))
+            turns = []
+            for event in row.get("Events", []):
+                text = clean_text(event.get("Text", ""))
+                if not text:
+                    continue
+                action = event.get("Action")
+                agent = event.get("Agent")
+                if action == "utter" and agent == "User":
+                    turns.append(("writer", text))
+                elif agent == "Wizard" and action in {"utter", "pick_suggestion"}:
+                    turns.append(("other", text))
+            if turns:
+                scenario = row.get("Scenario") or {}
+                domains = "+".join(sorted(str(item) for item in scenario.get("Domains", [])))
+                tasks = "+".join(
+                    sorted(
+                        str(item.get("Task")) for item in scenario.get("WizardCapabilities", []) if item.get("Task")
+                    )
+                )
+                scenario_name = ":".join(part for part in (domains, tasks) if part) or "unknown"
+                yield Dialogue("star", license_name, str(row.get("DialogueID")), scenario_name, tuple(turns))
 
 
 def _conversation_uuid(conversation_id: str) -> str:

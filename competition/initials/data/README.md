@@ -7,9 +7,9 @@ Build the version-two mixture:
 python -m competition.initials.data.build_v2 --cache /path/to/cache --output /tmp/initials-data/processed-v2
 ```
 
-Add `--include-sgd` for the CC BY-SA 4.0 Schema-Guided Dialogue configuration. Input-form shares can be changed with `--input-form-shares clean=0.62,slots=0.23,keyboard=0.12,count=0.03`; the four values must sum to one. The version-two command writes `train.jsonl`, the pinned byte-identical `general-sd.jsonl`, unchanged evaluation panels, deterministic noisy panel copies, a 200-row audit sample, dropped-row examples and `manifest.json`.
+The default version-two mixture uses ABCD and STAR and excludes EmpatheticDialogues, MultiDoGO and SGD. Add `--include-empathetic`, `--include-multidogo` or `--include-sgd` to enable those sources; `--no-include-abcd` and `--no-include-star` disable the default service corpora. MultiDoGO rows are dropped when the target or context contains a run of nine or more digits, an SSN-like or card-like digit pattern, or an email address. `--short-repeat-cap N` changes the cap for normalized targets of at most four words (default 15). Input-form shares can be changed with `--input-form-shares clean=0.62,slots=0.23,keyboard=0.12,count=0.03`; the four values must sum to one. The version-two command writes `train.jsonl`, the pinned byte-identical `general-sd.jsonl`, unchanged evaluation panels, deterministic noisy panel copies, a 200-row audit sample, dropped-row examples and `manifest.json`.
 
-Version-two targets use both speakers of service dialogues, with agent rows capped at 35% of each service-corpus pool. Seventy percent of targets are first sentences; context always keeps whole turns. The default mixture is 62% clean letters, 23% word slots, 12% Gaussian keyboard typos and 3% skipped or doubled letters.
+Version-two targets use both speakers of service dialogues, with agent rows capped at 35% of each service-corpus pool. Seventy percent of targets are first sentences; context always keeps whole turns. The default mixture is 62% clean letters, 23% word slots, 12% Gaussian keyboard typos and 3% skipped or doubled letters. Service rows not taken by fixed social and AAC quotas are distributed across the enabled service corpora in proportion to their locked weights.
 
 Rebuild the locked datasets and panels:
 

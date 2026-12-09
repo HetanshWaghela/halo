@@ -1,4 +1,5 @@
 import csv
+import gzip
 import io
 import json
 import tarfile
@@ -7,7 +8,13 @@ import unittest
 import zipfile
 from pathlib import Path
 
-from competition.initials.data.v2_sources import iter_blended_skill_talk, iter_multidogo, iter_sgd
+from competition.initials.data.v2_sources import (
+    iter_abcd,
+    iter_blended_skill_talk,
+    iter_multidogo,
+    iter_sgd,
+    iter_star,
+)
 
 
 class V2SourcesTest(unittest.TestCase):
@@ -67,6 +74,51 @@ class V2SourcesTest(unittest.TestCase):
             self.assertEqual(len(rows), 1)
             self.assertEqual(rows[0].turns[1], ("other", "How can I help?"))
             self.assertEqual(rows[0].turns[2], ("writer", "I want a flight"))
+
+    def test_abcd_reader_uses_train_dialogue_turns(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "abcd_v1.1.json.gz"
+            payload = {
+                "train": [
+                    {
+                        "convo_id": 7,
+                        "scenario": {"flow": "order", "subflow": "return"},
+                        "original": [
+                            ["agent", "How can I help?"],
+                            ["customer", "I need a return."],
+                            ["action", "Account has been pulled up."],
+                        ],
+                    }
+                ],
+                "dev": [],
+                "test": [],
+            }
+            with gzip.open(path, "wt", encoding="utf-8") as handle:
+                json.dump(payload, handle)
+            rows = list(iter_abcd(path, "MIT"))
+            self.assertEqual(len(rows), 1)
+            self.assertEqual(rows[0].scenario, "order:return")
+            self.assertEqual(rows[0].turns, (("other", "How can I help?"), ("writer", "I need a return.")))
+
+    def test_star_reader_uses_user_and_wizard_surface_turns(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "star.zip"
+            payload = {
+                "DialogueID": 10,
+                "Scenario": {"Domains": ["bank"], "WizardCapabilities": [{"Task": "balance"}]},
+                "Events": [
+                    {"Action": "instruct", "Agent": "UserGuide", "Text": "not a turn"},
+                    {"Action": "utter", "Agent": "User", "Text": "What is my balance?"},
+                    {"Action": "request_suggestions", "Agent": "Wizard", "Text": "not surface text"},
+                    {"Action": "pick_suggestion", "Agent": "Wizard", "Text": "Your balance is $20."},
+                ],
+            }
+            with zipfile.ZipFile(path, "w") as archive:
+                archive.writestr("STAR-x/dialogues/10.json", json.dumps(payload))
+            rows = list(iter_star(path, "MIT"))
+            self.assertEqual(len(rows), 1)
+            self.assertEqual(rows[0].scenario, "bank:balance")
+            self.assertEqual(rows[0].turns, (("writer", "What is my balance?"), ("other", "Your balance is $20.")))
 
     def test_blended_skill_talk_reader(self):
         with tempfile.TemporaryDirectory() as directory:

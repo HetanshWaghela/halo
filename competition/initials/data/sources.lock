@@ -3,7 +3,7 @@
     "comm2": "Not used: licence and redistribution terms are unclear.",
     "dailydialog": "Not used: the dataset is licensed for non-commercial research only.",
     "edacc": "Not assembled: the pinned distribution stores test audio and transcript columns together in ten large parquet shards, so extracting text alone would exceed the cache budget.",
-    "empatheticdialogues": "Not used: the dataset carries a non-commercial licence.",
+    "empatheticdialogues": "Optional and off by default: the standalone copy carries a non-commercial licence, while the later ParlAI task states CC BY 4.0.",
     "enron": "Not used in training: reserved for separate evaluation work.",
     "imagine-lm-test-comm": "Not used: excluded from the upstream site's CC BY grant.",
     "imagine-lm-test-switch": "Not used: excluded from the upstream site's CC BY grant.",
@@ -27,8 +27,8 @@
     },
     {
       "name": "EmpatheticDialogues",
-      "reason": "Never in training under the project data rule; non-commercial terms do not fit this use.",
-      "role": "excluded"
+      "reason": "Off by default because the standalone copy is non-commercial; the pinned ParlAI copy carries a later CC BY 4.0 grant and can be enabled explicitly.",
+      "role": "optional-off"
     },
     {
       "name": "Enron validation set",
@@ -52,6 +52,28 @@
   },
   "schema": 1,
   "sources": {
+    "abcd": {
+      "files": [
+        {
+          "bytes": 36985084,
+          "path": "abcd/abcd_v1.1.json.gz",
+          "sha256": "2bdf53ac359543dcdc38d55bc6513e78df120363f8f44870716e909f4606de15",
+          "url": "https://raw.githubusercontent.com/asappresearch/abcd/6b8700ce67c6b37b062dd7a60abc76d7ef832a97/data/abcd_v1.1.json.gz"
+        },
+        {
+          "bytes": 1071,
+          "path": "abcd/LICENSE",
+          "sha256": "3ab7e179a7f13027b7bc64293541f0e9beacca3701cade67fb8fce78c2d9317b",
+          "url": "https://raw.githubusercontent.com/asappresearch/abcd/6b8700ce67c6b37b062dd7a60abc76d7ef832a97/LICENSE"
+        }
+      ],
+      "license": "MIT",
+      "license_finding": "The pinned repository license is the MIT license with copyright held by ASAPP Research.",
+      "license_text_location": "LICENSE in the pinned upstream revision",
+      "notes": "Only the train split is used. Action events are context metadata, not dialogue turns.",
+      "revision": "6b8700ce67c6b37b062dd7a60abc76d7ef832a97",
+      "role": "train"
+    },
     "blendedskilltalk": {
       "files": [
         {
@@ -471,6 +493,28 @@
       "license_text_location": "README.md license field in the pinned dataset revision; full text at https://creativecommons.org/licenses/by/4.0/",
       "notes": "A deterministic subset of the train split is used and capped at one quarter of training rows.",
       "revision": "fdc848ab0183208ea7808206c91c724414d0a071",
+      "role": "train"
+    },
+    "star": {
+      "files": [
+        {
+          "bytes": 17901852,
+          "path": "star/star.zip",
+          "sha256": "27725750a4ee76926f25f041c88efd9b768d5650463ac7a80cd4424c1a5864db",
+          "url": "https://github.com/RasaHQ/STAR/archive/3058975092cdd09798e4a3a9e4ae135755824545.zip"
+        },
+        {
+          "bytes": 1079,
+          "path": "star/LICENSE.txt",
+          "sha256": "1bdb925f6e307074ec30391c8923f22514c47992c2e0259b6a4c396d1b9feb06",
+          "url": "https://raw.githubusercontent.com/RasaHQ/STAR/3058975092cdd09798e4a3a9e4ae135755824545/LICENSE.txt"
+        }
+      ],
+      "license": "MIT",
+      "license_finding": "The pinned repository license is the MIT license with copyright held by Rasa Technologies GmbH.",
+      "license_text_location": "LICENSE.txt in the pinned upstream revision",
+      "notes": "User utterances, wizard utterances and wizard-selected suggestions are dialogue turns; instructions and database events are not.",
+      "revision": "3058975092cdd09798e4a3a9e4ae135755824545",
       "role": "train"
     },
     "taskmaster1": {
