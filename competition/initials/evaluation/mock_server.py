@@ -116,6 +116,10 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self) -> None:
         if self.path.endswith("/v1/models") or self.path == "/v1/models":
             self._send(200, {"object": "list", "data": [{"id": "mock", "object": "model"}]})
+        elif self.path == "/server_info":
+            self._send(200, {"version": "0.0-test", "vllm_env": {"VLLM_HALO_PATCHES": "0.0-test|mock"}})
+        elif self.path == "/version":
+            self._send(200, {"version": "0.0-test"})
         elif self.path == "/debug/requests":
             with self.state.lock:
                 self._send(200, {"requests": self.state.requests})

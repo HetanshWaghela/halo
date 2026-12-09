@@ -13,6 +13,7 @@ from typing import Any
 from competition.initials.data.distill_split import SPLIT_SIZES, stratified_split
 from competition.initials.data.general import RenderedLength
 from competition.initials.evaluation.client import ChatClient
+from competition.initials.evaluation.constraints import constraint_results, validate_constraint_check
 from competition.initials.evaluation.jsonl import canonical_json, read_jsonl, sha256_file, write_json, write_jsonl
 
 BASE_MODEL = "nvidia/NVIDIA-Nemotron-3.5-Bolt-E2B-BF16"
@@ -22,10 +23,17 @@ MAX_NEW_TOKENS = 1024
 MAX_RENDERED_TOKENS = 1024
 WORKERS = 64
 BATCH_SIZE = 256
+SAMPLES = 0
+TEMPERATURE = 0.7
+VERIFY = "none"
 THINKING_RE = re.compile(r"<\|think\|>|<\|channel>thought|<channel\|>|</?think>", re.IGNORECASE)
 
 
-def validate_prompt(row: dict[str, Any], path: Path, index: int) -> None:
+def output_stem(verify: str) -> str:
+    return "general-cf" if verify == "constraint" else "general-sd"
+
+
+def validate_prompt(row: dict[str, Any], path: Path, index: int, require_checks: bool = False) -> None:
     messages = row.get("messages")
     if not row.get("id") or not row.get("source") or not isinstance(messages, list) or not messages:
         raise ValueError(f"{path}:{index}: prompt rows need id, source and messages")
@@ -35,6 +43,18 @@ def validate_prompt(row: dict[str, Any], path: Path, index: int) -> None:
         expected = "user" if position % 2 == 0 else "assistant"
         if message.get("role") != expected or not isinstance(message.get("content"), str):
             raise ValueError(f"{path}:{index}: messages must alternate user and assistant text turns")
+    if not require_checks:
+        return
+    checks = row.get("checks")
+    if not isinstance(checks, list) or not checks:
+        raise ValueError(f"{path}:{index}: constraint verification needs a non-empty checks list")
+    for check in checks:
+        if not isinstance(check, dict) or not check.get("type"):
+            raise ValueError(f"{path}:{index}: every constraint check needs a type")
+        try:
+            validate_constraint_check(check)
+        except ValueError as error:
+            raise ValueError(f"{path}:{index}: {error}") from error
 
 
 def append_jsonl(path: Path, rows: list[dict[str, Any]]) -> None:
@@ -83,6 +103,22 @@ def response_choice(response: dict[str, Any]) -> tuple[str, str]:
     return str(content).strip(), str(choice.get("finish_reason", ""))
 
 
+def response_choices(response: dict[str, Any], expected: int) -> list[tuple[int, str, str]]:
+    choices = response.get("choices")
+    if not isinstance(choices, list) or len(choices) != expected:
+        raise RuntimeError(f"server response does not contain exactly {expected} choices")
+    parsed = []
+    for position, choice in enumerate(choices):
+        message = choice.get("message", {}) if isinstance(choice, dict) else {}
+        content = message.get("content", "") if isinstance(message, dict) else ""
+        if isinstance(content, list):
+            content = "".join(str(part.get("text", "")) for part in content if isinstance(part, dict))
+        index = int(choice.get("index", position)) if isinstance(choice, dict) else position
+        finish = str(choice.get("finish_reason", "")) if isinstance(choice, dict) else ""
+        parsed.append((index, str(content).strip(), finish))
+    return sorted(parsed, key=lambda item: (item[0], item[1], item[2]))
+
+
 def response_drop_reason(answer: str, finish_reason: str) -> str | None:
     if finish_reason == "length":
         return "length"
@@ -93,12 +129,19 @@ def response_drop_reason(answer: str, finish_reason: str) -> str | None:
     return None
 
 
-def payload(prompt: dict[str, Any], model: str, seed: int, max_tokens: int) -> dict[str, Any]:
+def payload(
+    prompt: dict[str, Any],
+    model: str,
+    seed: int,
+    max_tokens: int,
+    temperature: float = 0.0,
+    count: int = 1,
+) -> dict[str, Any]:
     return {
         "model": model,
         "messages": prompt["messages"],
-        "n": 1,
-        "temperature": 0.0,
+        "n": count,
+        "temperature": temperature,
         "top_p": 1.0,
         "max_tokens": max_tokens,
         "seed": seed,
@@ -107,33 +150,46 @@ def payload(prompt: dict[str, Any], model: str, seed: int, max_tokens: int) -> d
 
 
 def training_row(
-    prompt: dict[str, Any], answer: str, model: str, revision: str, rendered_tokens: int
+    prompt: dict[str, Any],
+    answer: str,
+    model: str,
+    revision: str,
+    rendered_tokens: int,
+    verification: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     meta = dict(prompt.get("meta") or {})
     source = str(prompt["source"])
     group = str(meta.get("group") or prompt["id"])
+    row_meta = {
+        "source": source,
+        "license": str(meta.get("license", "unknown")),
+        "group": group,
+        "split": "train",
+        "letters": "",
+        "noise": "clean",
+        "wording": "new",
+        "panel": "general",
+        "clean_letters": "",
+        "dialogue_id": str(prompt["id"]),
+        "turn_index": len(prompt["messages"]) // 2 + 1,
+        "scenario_group": f"{meta.get('dataset', source)}:{meta.get('revision', 'unknown')}:{group}",
+        "near_duplicate": False,
+        "distilled": True,
+        "model": model,
+        "model_revision": revision,
+        "rendered_tokens": rendered_tokens,
+    }
+    for key in ("prompt_kind", "constraint_families", "constraint_count"):
+        if key in meta:
+            row_meta[key] = meta[key]
+    if isinstance(prompt.get("checks"), list):
+        row_meta["checks"] = prompt["checks"]
+    if verification is not None:
+        row_meta["verification"] = verification
     return {
         "id": str(prompt["id"]),
         "messages": [*prompt["messages"], {"role": "assistant", "content": answer}],
-        "meta": {
-            "source": source,
-            "license": str(meta.get("license", "unknown")),
-            "group": group,
-            "split": "train",
-            "letters": "",
-            "noise": "clean",
-            "wording": "new",
-            "panel": "general",
-            "clean_letters": "",
-            "dialogue_id": str(prompt["id"]),
-            "turn_index": len(prompt["messages"]) // 2 + 1,
-            "scenario_group": f"{meta.get('dataset', source)}:{meta.get('revision', 'unknown')}:{group}",
-            "near_duplicate": False,
-            "distilled": True,
-            "model": model,
-            "model_revision": revision,
-            "rendered_tokens": rendered_tokens,
-        },
+        "meta": row_meta,
     }
 
 
@@ -189,6 +245,135 @@ def ordered_by_input(rows_by_id: dict[str, dict[str, Any]], prompts: list[dict[s
     return [rows_by_id[str(prompt["id"])] for prompt in prompts if str(prompt["id"]) in rows_by_id]
 
 
+def evaluate_candidate(
+    prompt: dict[str, Any],
+    name: str,
+    answer: str,
+    finish_reason: str,
+    renderer: Any,
+    max_rendered_tokens: int,
+    render_cache: dict[str, int],
+    verify: str,
+) -> dict[str, Any]:
+    basic_reason = response_drop_reason(answer, finish_reason)
+    results = constraint_results(answer, prompt["checks"]) if verify == "constraint" and basic_reason is None else {}
+    reason = basic_reason
+    rendered_tokens = 0
+    if reason is None:
+        if answer not in render_cache:
+            messages = [*prompt["messages"], {"role": "assistant", "content": answer}]
+            render_cache[answer] = renderer.count(messages)
+        rendered_tokens = render_cache[answer]
+        if rendered_tokens > max_rendered_tokens:
+            reason = "over_max_rendered_tokens"
+    constraints_passed = bool(results) and all(results.values())
+    return {
+        "name": name,
+        "answer": answer,
+        "finish_reason": finish_reason,
+        "reason": reason,
+        "scored": basic_reason is None,
+        "rendered_tokens": rendered_tokens,
+        "constraint_results": results,
+        "constraints_passed": constraints_passed,
+    }
+
+
+def selectable(candidate: dict[str, Any], verify: str) -> bool:
+    if candidate["reason"] is not None:
+        return False
+    return verify != "constraint" or bool(candidate["constraints_passed"])
+
+
+def verification_detail(
+    checks: list[dict[str, Any]], candidates: list[dict[str, Any]], selected: dict[str, Any] | None
+) -> dict[str, Any]:
+    return {
+        "checks": checks,
+        "candidates": [
+            {
+                "name": candidate["name"],
+                "drop_reason": candidate["reason"],
+                "scored": candidate["scored"],
+                "rendered_tokens": candidate["rendered_tokens"],
+                "constraints": candidate["constraint_results"],
+                "selected": selected is not None and candidate["name"] == selected["name"],
+            }
+            for candidate in candidates
+        ],
+    }
+
+
+def unselected_reason(candidates: list[dict[str, Any]], verify: str) -> str:
+    reasons = [str(candidate["reason"]) for candidate in candidates if candidate["reason"] is not None]
+    if len(reasons) == len(candidates) and reasons:
+        return reasons[0]
+    return "constraint_failed" if verify == "constraint" else "empty_answer"
+
+
+def verification_summary(
+    rows: list[dict[str, Any]], drops: list[dict[str, Any]], samples: int, temperature: float
+) -> dict[str, Any]:
+    details = []
+    for row in rows:
+        detail = (row.get("meta") or {}).get("verification")
+        if not isinstance(detail, dict):
+            raise ValueError(f"row {row.get('id')!r} has no verification details")
+        details.append(detail)
+    for drop in drops:
+        detail = drop.get("verification")
+        if not isinstance(detail, dict):
+            raise ValueError(f"dropped row {drop.get('id')!r} has no verification details")
+        details.append(detail)
+
+    family_prompts: Counter = Counter()
+    family_answers: Counter = Counter()
+    family_passing: Counter = Counter()
+    candidate_drops: Counter = Counter()
+    selected_by: Counter = Counter()
+    candidates = 0
+    scored = 0
+    passing = 0
+    for detail in details:
+        family_prompts.update(str(check["type"]) for check in detail["checks"])
+        for candidate in detail["candidates"]:
+            candidates += 1
+            if candidate["drop_reason"] is not None:
+                candidate_drops[str(candidate["drop_reason"])] += 1
+            if candidate["scored"]:
+                scored += 1
+                for family, passed in candidate["constraints"].items():
+                    family_answers[str(family)] += 1
+                    family_passing[str(family)] += int(bool(passed))
+            constraints_passed = bool(candidate["constraints"]) and all(candidate["constraints"].values())
+            if candidate["drop_reason"] is None and constraints_passed:
+                passing += 1
+            if candidate["selected"]:
+                selected_by["greedy" if candidate["name"] == "greedy" else "sample"] += 1
+
+    families = {}
+    for family in sorted(family_prompts):
+        answers = family_answers[family]
+        passed = family_passing[family]
+        families[family] = {
+            "prompts": family_prompts[family],
+            "answers": answers,
+            "passing": passed,
+            "pass_rate": (passed / answers) if answers else 0.0,
+        }
+    return {
+        "mode": "constraint",
+        "samples_per_prompt": samples,
+        "sample_temperature": temperature,
+        "candidates": candidates,
+        "candidates_scored": scored,
+        "passing_candidates": passing,
+        "candidate_drops": dict(sorted(candidate_drops.items())),
+        "selected_by": dict(sorted(selected_by.items())),
+        "families": families,
+    }
+
+
 def distill(
     input_path: Path,
     output_dir: Path,
@@ -204,21 +389,31 @@ def distill(
     max_rendered_tokens: int = MAX_RENDERED_TOKENS,
     max_items: int | None = None,
     split_sizes: dict[str, int] | None = None,
+    samples: int = SAMPLES,
+    temperature: float = TEMPERATURE,
+    verify: str = VERIFY,
     renderer: Any = None,
     client: Any = None,
 ) -> dict[str, Any]:
+    if verify not in {"none", "constraint"}:
+        raise ValueError("verify must be none or constraint")
+    if samples < 0:
+        raise ValueError("samples must be non-negative")
+    if samples and verify != "constraint":
+        raise ValueError("samples require constraint verification")
     prompts = read_jsonl(input_path)
     if max_items is not None:
         prompts = prompts[:max_items]
     for index, prompt in enumerate(prompts, 1):
-        validate_prompt(prompt, input_path, index)
+        validate_prompt(prompt, input_path, index, require_checks=verify == "constraint")
     prompt_ids = [str(prompt["id"]) for prompt in prompts]
     if len(set(prompt_ids)) != len(prompt_ids):
         raise ValueError("prompt input contains duplicate ids")
 
+    stem = output_stem(verify)
     output_dir.mkdir(parents=True, exist_ok=True)
-    output_path = output_dir / "general-sd.jsonl"
-    drops_path = output_dir / "general-sd-dropped.jsonl"
+    output_path = output_dir / f"{stem}.jsonl"
+    drops_path = output_dir / f"{stem}-dropped.jsonl"
     output_by_id = check_existing(existing_rows(output_path), set(prompt_ids), output_path)
     drops_by_id = check_existing(existing_rows(drops_path), set(prompt_ids), drops_path)
     completed = set(output_by_id) | set(drops_by_id)
@@ -234,25 +429,61 @@ def distill(
 
     for start in range(0, len(remaining), batch_size):
         batch = remaining[start : start + batch_size]
-        payloads = [payload(prompt, model, seed, max_tokens) for prompt in batch]
-        responses = client.chat_batch(payloads, workers)
+        greedy_payloads = [payload(prompt, model, seed, max_tokens) for prompt in batch]
+        sample_payloads = []
+        if samples:
+            sample_payloads = [
+                payload(prompt, model, seed, max_tokens, temperature=temperature, count=samples) for prompt in batch
+            ]
+        responses = client.chat_batch([*greedy_payloads, *sample_payloads], workers)
+        greedy_responses = responses[: len(batch)]
+        sample_responses = responses[len(batch) :]
         batch_rows = []
         batch_drops = []
-        for prompt, response in zip(batch, responses, strict=True):
-            answer, finish_reason = response_choice(response)
-            reason = response_drop_reason(answer, finish_reason)
-            rendered_tokens = 0
-            if reason is None:
-                messages = [*prompt["messages"], {"role": "assistant", "content": answer}]
-                rendered_tokens = renderer.count(messages)
-                if rendered_tokens > max_rendered_tokens:
-                    reason = "over_max_rendered_tokens"
-            if reason is None:
-                row = training_row(prompt, answer, model, revision, rendered_tokens)
+        for position, prompt in enumerate(batch):
+            render_cache: dict[str, int] = {}
+            answer, finish_reason = response_choice(greedy_responses[position])
+            candidates = [
+                evaluate_candidate(
+                    prompt,
+                    "greedy",
+                    answer,
+                    finish_reason,
+                    renderer,
+                    max_rendered_tokens,
+                    render_cache,
+                    verify,
+                )
+            ]
+            if samples:
+                for index, sample_answer, sample_finish in response_choices(sample_responses[position], samples):
+                    candidates.append(
+                        evaluate_candidate(
+                            prompt,
+                            f"sample-{index}",
+                            sample_answer,
+                            sample_finish,
+                            renderer,
+                            max_rendered_tokens,
+                            render_cache,
+                            verify,
+                        )
+                    )
+            selected = next((candidate for candidate in candidates if selectable(candidate, verify)), None)
+            verification = None
+            if verify == "constraint":
+                verification = verification_detail(prompt["checks"], candidates, selected)
+            if selected is not None:
+                row = training_row(
+                    prompt, selected["answer"], model, revision, selected["rendered_tokens"], verification
+                )
                 batch_rows.append(row)
                 output_by_id[str(prompt["id"])] = row
             else:
+                reason = unselected_reason(candidates, verify)
                 drop = {"id": str(prompt["id"]), "source": str(prompt["source"]), "reason": reason}
+                if verification is not None:
+                    drop["verification"] = verification
                 batch_drops.append(drop)
                 drops_by_id[str(prompt["id"])] = drop
         append_jsonl(output_path, batch_rows)
@@ -270,10 +501,10 @@ def distill(
     sizes = split_sizes or SPLIT_SIZES
     split_infos = {}
     for name, target in sorted(sizes.items()):
-        if max_items is not None:
+        if max_items is not None or verify == "constraint":
             target = min(target, len(rows))
         split_rows = stratified_split(rows, seed, target)
-        path = output_dir / f"general-sd-{name}.jsonl"
+        path = output_dir / f"{stem}-{name}.jsonl"
         write_jsonl(path, split_rows)
         split_infos[name] = file_info(path)
 
@@ -310,12 +541,18 @@ def distill(
             },
         },
         "outputs": {
-            "general-sd": file_info(output_path),
+            stem: file_info(output_path),
             "dropped": file_info(drops_path),
             "splits": split_infos,
         },
     }
-    write_json(output_dir / "general-sd.manifest.json", manifest)
+    if verify == "constraint":
+        manifest["output_stem"] = stem
+        manifest["settings"]["samples"] = samples
+        manifest["settings"]["sample_temperature"] = temperature
+        manifest["settings"]["verify"] = verify
+        manifest["verification"] = verification_summary(rows, drops, samples, temperature)
+    write_json(output_dir / f"{stem}.manifest.json", manifest)
     return manifest
 
 
@@ -333,9 +570,14 @@ def main() -> None:
     parser.add_argument("--timeout", type=float, default=300.0)
     parser.add_argument("--max-tokens", type=int, default=MAX_NEW_TOKENS)
     parser.add_argument("--max-items", type=int)
+    parser.add_argument("--samples", type=int, default=SAMPLES)
+    parser.add_argument("--temperature", type=float, default=TEMPERATURE)
+    parser.add_argument("--verify", choices=("none", "constraint"), default=VERIFY)
     args = parser.parse_args()
     if not args.endpoint:
         parser.error("set VLLM_SERVER_URL or pass --endpoint")
+    if args.samples and args.verify != "constraint":
+        parser.error("--samples requires --verify constraint")
     manifest = distill(
         args.input,
         args.output_dir,
@@ -349,7 +591,11 @@ def main() -> None:
         timeout=args.timeout,
         max_tokens=args.max_tokens,
         max_items=args.max_items,
+        samples=args.samples,
+        temperature=args.temperature,
+        verify=args.verify,
     )
+    stem = manifest.get("output_stem", "general-sd")
     for source, count in sorted(manifest["counts"]["written_by_source"].items()):
         print(f"rows {source} {count}")
     drop_totals = Counter()
@@ -357,10 +603,10 @@ def main() -> None:
         drop_totals.update(reason_count)
     for reason, count in sorted(drop_totals.items()):
         print(f"dropped {reason} {count}")
-    output = manifest["outputs"]["general-sd"]
-    print(f"file general-sd rows={output['rows']} sha256={output['sha256']}")
+    output = manifest["outputs"][stem]
+    print(f"file {stem} rows={output['rows']} sha256={output['sha256']}")
     for name, info in sorted(manifest["outputs"]["splits"].items()):
-        print(f"file general-sd-{name} rows={info['rows']} sha256={info['sha256']}")
+        print(f"file {stem}-{name} rows={info['rows']} sha256={info['sha256']}")
 
 
 if __name__ == "__main__":

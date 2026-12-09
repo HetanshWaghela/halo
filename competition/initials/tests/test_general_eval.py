@@ -120,6 +120,9 @@ class GeneralEvalTest(unittest.TestCase):
         self.assertTrue(check_constraint("lower case", {"type": "change_case:english_lowercase"}))
         self.assertTrue(check_constraint("UPPER CASE", {"type": "change_case:english_capital"}))
         self.assertTrue(check_constraint("The end.", {"type": "startend:end_checker", "end_phrase": "The end."}))
+        self.assertTrue(check_constraint('"quoted"', {"type": "startend:quotation"}))
+        self.assertTrue(score_answer("anything", "", "ifeval", {"checks": []}))
+        self.assertFalse(score_answer("anything", "", "ifeval", {"checks": [{"type": "unknown"}]}))
 
     def test_paired_bootstrap_is_deterministic(self):
         rows = [{"base_correct": index % 2 == 0, "tuned_correct": index % 3 == 0} for index in range(20)]

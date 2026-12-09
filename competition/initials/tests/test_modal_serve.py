@@ -53,6 +53,26 @@ class ModalServeTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             modal_serve.resolve_model("/tmp/not-on-the-volume")
 
+    def test_constraint_pool_commands_add_verified_sampling(self):
+        output = Path("/mnt/halo/distill/cf-v1")
+        prompt_command = modal_serve.constraint_prompts_command(output)
+        self.assertEqual(["python", "-m", "competition.initials.data.constraint_prompts"], prompt_command[:3])
+        self.assertEqual(str(output), prompt_command[prompt_command.index("--output-dir") + 1])
+        command = modal_serve.self_distill_command(
+            output / "constraint-prompts.jsonl", output, "http://127.0.0.1:8123", "constraint"
+        )
+        self.assertEqual("4", command[command.index("--samples") + 1])
+        self.assertEqual("0.7", command[command.index("--temperature") + 1])
+        self.assertEqual("constraint", command[command.index("--verify") + 1])
+        default_command = modal_serve.self_distill_command(
+            output / "distill-prompts.jsonl", output, "http://127.0.0.1:8123"
+        )
+        self.assertNotIn("--samples", default_command)
+        self.assertNotIn("--verify", default_command)
+        self.assertEqual("constraint", modal_serve.parse_pool("constraint"))
+        with self.assertRaises(ValueError):
+            modal_serve.parse_pool("other")
+
     def test_evaluation_command_carries_seed_input_hash_and_endpoint(self):
         panel = {"panel": "tm1", "path": Path("/workspace/data/tm1.jsonl"), "sha256": "abc123"}
         command = modal_serve.evaluation_command(panel, "adapter", "http://127.0.0.1:8123", Path("/out/tm1"))

@@ -114,6 +114,13 @@ def parse_panels(value: str | list[str]) -> list[str]:
     return panels
 
 
+def parse_pool(value: str) -> str:
+    pool = value.strip()
+    if pool not in {"general", "constraint"}:
+        raise ValueError("pool must be general or constraint")
+    return pool
+
+
 def volume_path(value: str) -> Path:
     path = Path(value)
     if not path.is_absolute():
@@ -413,8 +420,20 @@ def distill_prompts_command(output_dir: Path) -> list[str]:
     ]
 
 
-def self_distill_command(input_path: Path, output_dir: Path, endpoint: str) -> list[str]:
+def constraint_prompts_command(output_dir: Path) -> list[str]:
     return [
+        "python",
+        "-m",
+        "competition.initials.data.constraint_prompts",
+        "--cache",
+        str(DATA_CACHE),
+        "--output-dir",
+        str(output_dir),
+    ]
+
+
+def self_distill_command(input_path: Path, output_dir: Path, endpoint: str, pool: str = "general") -> list[str]:
+    command = [
         "python",
         "-m",
         "competition.initials.scripts.self_distill",
@@ -435,6 +454,9 @@ def self_distill_command(input_path: Path, output_dir: Path, endpoint: str) -> l
         "--batch-size",
         "256",
     ]
+    if parse_pool(pool) == "constraint":
+        command += ["--samples", "4", "--temperature", "0.7", "--verify", "constraint"]
+    return command
 
 
 def run_general(endpoint: str, tuned_model: str, output_dir: Path) -> dict[str, Any]:
@@ -614,12 +636,13 @@ def evaluate(model: str, panels: list[str], run_name: str, commit: str, digest: 
 
 
 @app.function(image=image, gpu="H100", volumes={"/mnt/halo": volume}, timeout=2 * 60 * 60)
-def distill(run_name: str, commit: str, digest: str) -> dict[str, Any]:
+def distill(run_name: str, commit: str, digest: str, pool: str = "general") -> dict[str, Any]:
     start = time.time()
     for subdir in ("hf", "tmp", "billing"):
         (VOLUME_ROOT / subdir).mkdir(parents=True, exist_ok=True)
     os.chdir("/workspace")
     run_name = clean_name(run_name, "run name")
+    pool = parse_pool(pool)
     output_dir = VOLUME_ROOT / "distill" / run_name
     output_dir.mkdir(parents=True, exist_ok=True)
     print(f"commit={commit}", flush=True)
@@ -631,12 +654,19 @@ def distill(run_name: str, commit: str, digest: str) -> dict[str, Any]:
             run_logged(distill_prompts_command(output_dir), output_dir / "distill-prompts"), "distill prompts"
         )
         input_path = output_dir / "distill-prompts.jsonl"
+        if pool == "constraint":
+            require_success(
+                run_logged(constraint_prompts_command(output_dir), output_dir / "constraint-prompts"),
+                "constraint prompts",
+            )
+            input_path = output_dir / "constraint-prompts.jsonl"
         with vllm_server([], output_dir / "vllm.server.log") as endpoint:
             require_success(
-                run_logged(self_distill_command(input_path, output_dir, endpoint), output_dir / "self-distill"),
+                run_logged(self_distill_command(input_path, output_dir, endpoint, pool), output_dir / "self-distill"),
                 "self distill",
             )
-        manifest = json.loads((output_dir / "general-sd.manifest.json").read_text(encoding="utf-8"))
+        stem = "general-cf" if pool == "constraint" else "general-sd"
+        manifest = json.loads((output_dir / f"{stem}.manifest.json").read_text(encoding="utf-8"))
         billed = math.ceil(time.time() - start)
         document: dict[str, Any] = {
             "schema": 1,
@@ -645,6 +675,7 @@ def distill(run_name: str, commit: str, digest: str) -> dict[str, Any]:
             "commit": commit,
             "image_digest": digest,
             "seed": SEED,
+            "pool": pool,
             "output_dir": str(output_dir),
             "manifest": manifest,
             "billed_seconds": billed,
@@ -760,10 +791,11 @@ def print_distill_summary(document: dict[str, Any]) -> None:
     for source, reasons in sorted(manifest["counts"]["dropped_by_source_reason"].items()):
         for reason, count in sorted(reasons.items()):
             print(f"dropped {source} {reason} {count}")
-    output = manifest["outputs"]["general-sd"]
-    print(f"file general-sd rows={output['rows']} sha256={output['sha256']}")
+    stem = manifest.get("output_stem", "general-sd")
+    output = manifest["outputs"][stem]
+    print(f"file {stem} rows={output['rows']} sha256={output['sha256']}")
     for name, info in sorted(manifest["outputs"]["splits"].items()):
-        print(f"file general-sd-{name} rows={info['rows']} sha256={info['sha256']}")
+        print(f"file {stem}-{name} rows={info['rows']} sha256={info['sha256']}")
 
 
 def print_pick_summary(document: dict[str, Any]) -> None:
@@ -788,6 +820,7 @@ def main(
     panels: str = "dev",
     run_name: str = "pilot",
     checkpoints: str = "",
+    pool: str = "general",
 ) -> None:
     commit = repo_commit()
     digest = image_digest()
@@ -804,7 +837,7 @@ def main(
         print_pick_summary(document)
         return
     if mode == "distill":
-        document = distill.remote(run_name, commit, digest)
+        document = distill.remote(run_name, commit, digest, parse_pool(pool))
         print_distill_summary(document)
         return
     raise ValueError("mode must be preflight, eval, pick or distill")

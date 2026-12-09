@@ -35,15 +35,35 @@ class DistillHandler(Handler):
         with self.state.lock:
             self.state.requests.append(payload)
         content = str(payload["messages"][-1]["content"])
-        finish = "stop"
-        if "length-case" in content:
-            answer, finish = "truncated answer", "length"
-        elif "empty-case" in content:
-            answer = ""
-        elif "thinking-case" in content:
-            answer = "<|think|>scratch<|think|> answer"
-        else:
-            answer = f"Base answer to {content}"
+        count = int(payload.get("n", 1))
+        temperature = float(payload.get("temperature", 0.0))
+
+        def answer_for(sampled):
+            finish = "stop"
+            if "length-case" in content:
+                return "truncated answer", "length"
+            if "empty-case" in content:
+                return "", finish
+            if "thinking-case" in content:
+                return "<|think|>scratch<|think|> answer", finish
+            if not sampled:
+                if "cf-pass-sample" in content or "cf-none-pass" in content:
+                    return "a failing, answer", finish
+                if "cf-pass-greedy" in content:
+                    return "a clean answer", finish
+                return f"Base answer to {content}", finish
+            if "cf-pass-sample" in content:
+                return ["another failing, answer", "a clean answer"][min(sampled - 1, 1)], finish
+            if "cf-none-pass" in content:
+                return "a failing, answer", finish
+            return "a sampled, answer", finish
+
+        choices = []
+        for index in range(count):
+            answer, finish = answer_for(index + 1 if temperature else 0)
+            choices.append(
+                {"index": index, "message": {"role": "assistant", "content": answer}, "finish_reason": finish}
+            )
         self._send(
             200,
             {
@@ -51,9 +71,7 @@ class DistillHandler(Handler):
                 "object": "chat.completion",
                 "created": 0,
                 "model": str(payload.get("model", "test-model")),
-                "choices": [
-                    {"index": 0, "message": {"role": "assistant", "content": answer}, "finish_reason": finish}
-                ],
+                "choices": choices,
                 "usage": {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0},
             },
         )
@@ -148,6 +166,9 @@ class SelfDistillTest(unittest.TestCase):
             self.assertTrue(row["meta"]["distilled"])
             self.assertEqual(manifest["server"]["vllm_version"], "0.0-test")
             self.assertEqual(manifest["server"]["vllm_halo_patches"], "0.0-test|test-patch")
+            self.assertNotIn("output_stem", manifest)
+            self.assertNotIn("samples", manifest["settings"])
+            self.assertNotIn("verify", manifest["settings"])
             self.assertEqual(len(read_jsonl(output / "general-sd-pilot5.jsonl")), 2)
             self.assertEqual(len(read_jsonl(output / "general-sd-pilot20.jsonl")), 4)
 
@@ -204,6 +225,81 @@ class SelfDistillTest(unittest.TestCase):
                 (fresh_output / "general-sd-dropped.jsonl").read_bytes(),
                 (full_output / "general-sd-dropped.jsonl").read_bytes(),
             )
+
+    def test_constraint_verification_prefers_greedy_then_first_passing_sample(self):
+        def row(row_id, content):
+            value = prompt_row(row_id, "oasst2", content)
+            value["checks"] = [{"type": "punctuation:no_comma"}]
+            return value
+
+        specs = [
+            row("c01", "cf-pass-greedy question"),
+            row("c02", "cf-pass-sample question"),
+            row("c03", "cf-none-pass question"),
+            row("c04", "length-case question"),
+            row("c05", "empty-case question"),
+            row("c06", "thinking-case question"),
+            row("c07", "render-case question"),
+        ]
+        with tempfile.TemporaryDirectory() as first, tempfile.TemporaryDirectory() as second:
+            manifests = []
+            outputs = []
+            for directory in (Path(first), Path(second)):
+                input_path = directory / "constraint-prompts.jsonl"
+                write_jsonl(input_path, specs)
+                output = directory / "out"
+                manifest = distill(
+                    input_path,
+                    output,
+                    self.endpoint,
+                    "test-model",
+                    "test-revision",
+                    None,
+                    workers=3,
+                    batch_size=4,
+                    samples=2,
+                    temperature=0.7,
+                    verify="constraint",
+                    renderer=LengthRenderer(),
+                )
+                manifests.append(manifest)
+                outputs.append(output)
+            manifest = manifests[0]
+            output = outputs[0]
+            rows = read_jsonl(output / "general-cf.jsonl")
+            drops = read_jsonl(output / "general-cf-dropped.jsonl")
+            self.assertEqual([row["id"] for row in rows], ["c01", "c02"])
+            self.assertEqual(rows[0]["messages"][-1]["content"], "a clean answer")
+            self.assertEqual(rows[1]["messages"][-1]["content"], "a clean answer")
+            verification0 = rows[0]["meta"]["verification"]
+            verification1 = rows[1]["meta"]["verification"]
+            self.assertTrue(verification0["candidates"][0]["selected"])
+            self.assertFalse(verification1["candidates"][0]["selected"])
+            self.assertTrue(verification1["candidates"][2]["selected"])
+            self.assertEqual(rows[0]["meta"]["checks"], [{"type": "punctuation:no_comma"}])
+            reasons = {drop["id"]: drop["reason"] for drop in drops}
+            self.assertEqual(
+                reasons,
+                {
+                    "c03": "constraint_failed",
+                    "c04": "length",
+                    "c05": "empty_answer",
+                    "c06": "thinking_tags",
+                    "c07": "over_max_rendered_tokens",
+                },
+            )
+            families = manifest["verification"]["families"]["punctuation:no_comma"]
+            self.assertEqual(families["prompts"], 7)
+            self.assertEqual(families["answers"], 12)
+            self.assertEqual(families["passing"], 3)
+            self.assertEqual(manifest["verification"]["selected_by"], {"greedy": 1, "sample": 1})
+            self.assertEqual(manifest["output_stem"], "general-cf")
+            self.assertEqual(
+                (outputs[0] / "general-cf.jsonl").read_bytes(), (outputs[1] / "general-cf.jsonl").read_bytes()
+            )
+            requests = list(DistillHandler.state.requests)
+            self.assertTrue(any(request["n"] == 2 and request["temperature"] == 0.7 for request in requests))
+            self.assertTrue(any(request["n"] == 1 and request["temperature"] == 0.0 for request in requests))
 
     def test_stratified_split_is_deterministic_and_keeps_source_order(self):
         rows = []

@@ -12,11 +12,12 @@ from pathlib import Path
 from typing import Any
 
 from .client import ChatClient, completion_texts
+from .constraints import check_constraint as check_constraint
+from .constraints import constraints_pass
 from .jsonl import read_jsonl, sha256_file, sha256_text, write_json, write_jsonl
 from .text_units import normalize_words
 
 _NUMBER = re.compile(r"[-+]?(?:\d+(?:\.\d*)?|\.\d+)")
-_WORD = re.compile(r"\b\w+\b", re.UNICODE)
 _CHOICES_BLOCK = re.compile(
     r"(?:^|\n)Choices:\s*(.*?)\n\s*\nAnswer with only the correct choice text\.?\s*$",
     re.DOTALL,
@@ -66,66 +67,6 @@ def _json_value(text: str) -> Any:
 
 def _canonical_json(text: str) -> Any:
     return json.loads(json.dumps(_json_value(text), sort_keys=True))
-
-
-def _relation(count: int, relation: str, expected: int) -> bool:
-    if relation == "at least":
-        return count >= expected
-    if relation == "less than":
-        return count < expected
-    if relation in {"exactly", "equal to"}:
-        return count == expected
-    raise ValueError(f"unsupported relation {relation!r}")
-
-
-def _keyword_count(output: str, keyword: str) -> int:
-    return output.casefold().count(keyword.casefold())
-
-
-def _paragraph_count(output: str) -> int:
-    pieces = re.split(r"\n?\s*\*\*\*\s*\n?", output.strip())
-    return sum(1 for piece in pieces if piece.strip())
-
-
-def _capital_words(output: str) -> int:
-    return sum(1 for word in _WORD.findall(output) if len(word) > 1 and word.isupper())
-
-
-def check_constraint(output: str, check: dict[str, Any]) -> bool:
-    kind = str(check["type"])
-    if kind == "punctuation:no_comma":
-        return "," not in output
-    if kind == "length_constraints:number_words":
-        return _relation(len(_WORD.findall(output)), str(check["relation"]), int(check["num_words"]))
-    if kind == "keywords:existence":
-        return all(_keyword_count(output, str(keyword)) > 0 for keyword in check["keywords"])
-    if kind == "keywords:forbidden_words":
-        return all(_keyword_count(output, str(keyword)) == 0 for keyword in check["forbidden_words"])
-    if kind == "keywords:frequency":
-        count = _keyword_count(output, str(check["keyword"]))
-        return _relation(count, str(check["relation"]), int(check["frequency"]))
-    if kind == "keywords:letter_frequency":
-        count = output.casefold().count(str(check["letter"]).casefold())
-        return _relation(count, str(check["let_relation"]), int(check["let_frequency"]))
-    if kind == "detectable_format:number_bullet_lists":
-        count = len(re.findall(r"(?m)^\s*[*-]\s+", output))
-        return count == int(check["num_bullets"])
-    if kind == "length_constraints:number_paragraphs":
-        return _paragraph_count(output) == int(check["num_paragraphs"])
-    if kind == "change_case:english_lowercase":
-        return not any(char.isupper() for char in output)
-    if kind == "change_case:english_capital":
-        return not any(char.islower() for char in output)
-    if kind == "change_case:capital_word_frequency":
-        return _relation(_capital_words(output), str(check["capital_relation"]), int(check["capital_frequency"]))
-    if kind == "startend:end_checker":
-        return output.strip().endswith(str(check["end_phrase"]))
-    if kind == "detectable_format:number_highlighted_sections":
-        return len(re.findall(r"\*[^\n*]+\*", output)) >= int(check["num_highlights"])
-    if kind == "detectable_format:multiple_sections":
-        pattern = re.escape(str(check["section_spliter"])) + r"\s+\S+"
-        return len(re.findall(pattern, output)) == int(check["num_sections"])
-    raise ValueError(f"unsupported instruction check {kind!r}")
 
 
 def _prompt_text(row: dict[str, Any]) -> str:
@@ -239,10 +180,7 @@ def score_answer(output: str, expected: str, method: str, row: dict[str, Any] | 
         checks = (row or {}).get("checks")
         if not isinstance(checks, list):
             return False
-        try:
-            return all(check_constraint(output, check) for check in checks)
-        except (KeyError, TypeError, ValueError):
-            return False
+        return constraints_pass(output, checks)
     return normalize_words(output) == normalize_words(expected)
 
 
