@@ -7,7 +7,7 @@ from pathlib import Path
 
 from evaluation.jsonl import read_jsonl
 from evaluation.mock_server import Handler, serve
-from evaluation.panels import abbreviation_length, tm1_paper_rows, turk_dialogue_rows
+from evaluation.panels import abbreviation_length, tm1_user2_rows, turk_dialogue_rows
 from evaluation.repair import first_wrong_alpha_run, letters_with_spelled_words, spelled_word_actions
 from evaluation.run import completion_draws, load_instructed_examples, run
 
@@ -177,12 +177,12 @@ class ProtocolTest(unittest.TestCase):
                 "meta": {"turn_index": 0, "letters": "h", "group": "tm1-000001"},
             },
         ]
-        panel = tm1_paper_rows(rows)
+        panel = tm1_user2_rows(rows)
         self.assertEqual(1, len(panel))
         self.assertEqual("I would like to order a pizza from Domino's.", panel[0]["messages"][1]["content"])
         self.assertEqual("i w l t o a p f d s", panel[0]["meta"]["letters"])
         self.assertIn("Letters: i w l t o a p f d s", panel[0]["messages"][0]["content"])
-        self.assertEqual("tm1-paper", panel[0]["meta"]["panel"])
+        self.assertEqual("tm1-user2", panel[0]["meta"]["panel"])
         self.assertLessEqual(abbreviation_length(panel[0]["meta"]["letters"]), 10)
 
     def test_turk_panel_selection(self) -> None:

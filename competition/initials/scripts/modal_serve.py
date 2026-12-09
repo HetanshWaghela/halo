@@ -26,7 +26,13 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from competition.initials.evaluation.decoding import parse_decode_mode  # noqa: E402
-from competition.initials.evaluation.jsonl import sha256_file, write_json  # noqa: E402
+from competition.initials.evaluation.jsonl import read_jsonl, sha256_file, write_json, write_jsonl  # noqa: E402
+from competition.initials.evaluation.panels import (  # noqa: E402
+    build_turk_corrected_panel,
+    tm1_cai_rows_from_files,
+    training_texts_from_jsonl,
+)
+from competition.initials.evaluation.paper_noise import apply_paper_noise  # noqa: E402
 from competition.initials.evaluation.rerank import DEFAULT_MIX_WEIGHT, parse_rank_mode  # noqa: E402
 from competition.initials.evaluation.server import free_port  # noqa: E402
 from competition.initials.scripts import pick_checkpoint  # noqa: E402
@@ -70,6 +76,11 @@ PANEL_KEYS = {
     "dev": "dev",
     "tm1": "taskmaster1-test",
     "tm1-paper": "tm1-paper",
+    "tm1-user2": "tm1-user2",
+    "tm1-cai": "tm1-cai",
+    "turk-corrected": "turk-corrected",
+    "turk-noise": "turk-noise",
+    "tm1-cai-noise": "tm1-cai-noise",
     "tm3": "taskmaster3-test",
     "imagine-test": "imagine-test",
     "spanish": "spanish-original-test",
@@ -107,6 +118,8 @@ GRID_PASS_THROUGH = {
     "rank": "rank",
     "mix-weight": "mix_weight",
     "score-base": "score_base",
+    "repair-sim": "repair_sim",
+    "repair-max-steps": "repair_max_steps",
 }
 GRID_ENTRY_KEYS = {"model", "panels", "general", "repeats", *GRID_PASS_THROUGH}
 
@@ -125,6 +138,8 @@ class EvaluationOptions:
     rank: str = "freq"
     mix_weight: float = DEFAULT_MIX_WEIGHT
     score_base: bool = False
+    repair_sim: str = "none"
+    repair_max_steps: int = 0
 
 
 def print_timing(stage: str, start: float) -> float:
@@ -164,6 +179,14 @@ def validate_evaluation_options(options: EvaluationOptions) -> EvaluationOptions
         raise ValueError("mix_weight must be a finite non-negative number")
     if not isinstance(options.score_base, bool):
         raise ValueError("score_base must be true or false")
+    if options.repair_sim not in {"none", "strategy1"}:
+        raise ValueError("repair_sim must be none or strategy1")
+    if (
+        not isinstance(options.repair_max_steps, int)
+        or isinstance(options.repair_max_steps, bool)
+        or options.repair_max_steps < 0
+    ):
+        raise ValueError("repair_max_steps must be a non-negative integer")
     return options
 
 
@@ -197,6 +220,8 @@ def result_tag(spec: dict[str, Any], options: EvaluationOptions, seed: int = SEE
         parts.append(f"mixw{number_tag(float(options.mix_weight))}")
     if options.score_base:
         parts.append("scorebase")
+    if options.repair_sim != "none":
+        parts.append(f"{options.repair_sim}{options.repair_max_steps}")
     if seed != SEED:
         parts.append(f"seed{seed}")
     return clean_name("-".join(parts), "result tag")
@@ -487,6 +512,9 @@ def clean_name(value: str, field: str) -> str:
 def parse_panels(value: str | list[str]) -> list[str]:
     panels = value if isinstance(value, list) else [part.strip() for part in value.split(",")]
     panels = [panel for panel in panels if panel]
+    if "tm1-paper" in panels:
+        print("warning: tm1-paper is deprecated; use tm1-user2", flush=True)
+        panels = ["tm1-user2" if panel == "tm1-paper" else panel for panel in panels]
     unknown = [panel for panel in panels if panel not in PANEL_KEYS]
     if unknown:
         raise ValueError(f"unknown panels {unknown}; choose from {sorted(PANEL_KEYS)}")
@@ -834,30 +862,71 @@ def prepare_panel_command(manifest_path: Path, cache_dir: Path, split: str) -> l
     ]
 
 
+def _write_runtime_rows(path: Path, rows: list[dict[str, Any]]) -> dict[str, Any]:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    write_jsonl(path, rows)
+    return {"path": str(path), "sha256": sha256_file(path), "rows": len(rows)}
+
+
+def prepare_runtime_panels(panels: list[str], processed_dir: Path) -> None:
+    inputs = PREPARED_EVAL_CACHE / "inputs"
+    needed = set(panels)
+    if "tm1-cai-noise" in needed:
+        needed.add("tm1-cai")
+    if "turk-noise" in needed:
+        needed.add("turk")
+    if "tm1-cai" in needed:
+        training_texts = training_texts_from_jsonl(processed_dir / "train.jsonl")
+        rows = tm1_cai_rows_from_files(
+            DATA_CACHE / "raw" / "taskmaster1" / "self-dialogs.json",
+            DATA_CACHE / "raw" / "taskmaster1" / "test.csv",
+            training_texts,
+        )
+        _write_runtime_rows(inputs / "tm1-cai.jsonl", rows)
+    if "turk-corrected" in needed:
+        build_turk_corrected_panel(PREPARED_EVAL_CACHE, inputs / "turk-corrected.jsonl")
+    if "tm1-cai-noise" in needed:
+        rows = read_jsonl(inputs / "tm1-cai.jsonl")
+        noisy, stats = apply_paper_noise(rows, seed=42)
+        info = _write_runtime_rows(inputs / "tm1-cai-noise.jsonl", noisy)
+        write_json(inputs / "tm1-cai-noise.stats.json", {**info, **stats})
+    if "turk-noise" in needed:
+        rows = read_jsonl(Path(str(panel_input("turk", processed_dir=processed_dir)["path"])))
+        noisy, stats = apply_paper_noise(rows, seed=42)
+        info = _write_runtime_rows(inputs / "turk-noise.jsonl", noisy)
+        write_json(inputs / "turk-noise.stats.json", {**info, **stats})
+
+
 def prepare_evaluation_panels(panels: list[str], processed_dir: Path, log_dir: Path) -> None:
-    if "tm1-paper" in panels:
+    if "tm1-user2" in panels or "tm1-paper" in panels:
         require_success(
             run_logged(
-                prepare_panel_command(processed_dir / "manifest.json", PREPARED_EVAL_CACHE, "tm1-paper"),
+                prepare_panel_command(processed_dir / "manifest.json", PREPARED_EVAL_CACHE, "tm1-user2"),
                 log_dir / "prepare-tm1-paper",
             ),
-            "tm1-paper preparation",
+            "tm1-user2 preparation",
         )
-    if "turk" in panels:
+    if "turk" in panels or "turk-noise" in panels:
         require_success(
             run_logged(prepare_panel_command(TURK_MANIFEST, PREPARED_EVAL_CACHE, "turk"), log_dir / "prepare-turk"),
             "turk preparation",
         )
+    prepare_runtime_panels(panels, processed_dir)
 
 
 def panel_input(panel: str, processed_dir: Path = PROCESSED_DIR, cache_dir: Path = DATA_CACHE) -> dict[str, Any]:
     if panel not in PANEL_KEYS:
         raise ValueError(f"unknown panel {panel!r}")
-    if panel in {"tm1-paper", "turk"}:
+    if panel in {"tm1-paper", "tm1-user2", "turk"}:
         prepared_path = PREPARED_EVAL_CACHE / "prepared.json"
         prepared = json.loads(prepared_path.read_text(encoding="utf-8"))
-        info = prepared["splits"][panel]
+        info = prepared["splits"][PANEL_KEYS[panel]]
         path = Path(str(info["path"]))
+    elif panel in {"tm1-cai", "turk-corrected", "turk-noise", "tm1-cai-noise"}:
+        path = PREPARED_EVAL_CACHE / "inputs" / f"{panel}.jsonl"
+        with open(path, encoding="utf-8") as handle:
+            row_count = sum(1 for _ in handle)
+        info = {"sha256": sha256_file(path), "rows": row_count}
     elif panel == "spanish":
         manifest_path = cache_dir / "spanish" / "manifest.json"
         manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
@@ -886,6 +955,8 @@ def evaluation_command(
     top_p: float = 0.9,
     prompt_variant: str = "plain",
     repair_words: int = 0,
+    repair_sim: str = "none",
+    repair_max_steps: int = 0,
     seed: int = SEED,
     rank: str = "freq",
     mix_weight: float = DEFAULT_MIX_WEIGHT,
@@ -930,6 +1001,8 @@ def evaluation_command(
             rank=rank,
             mix_weight=mix_weight,
             score_base=score_base,
+            repair_sim=repair_sim,
+            repair_max_steps=repair_max_steps,
         )
     )
     if row_limit is not None:
@@ -951,6 +1024,10 @@ def evaluation_command(
         options.rank,
         "--mix-weight",
         number_tag(float(options.mix_weight)),
+        "--repair-sim",
+        options.repair_sim,
+        "--repair-max-steps",
+        str(options.repair_max_steps),
     ]
     if options.score_base:
         command += ["--score-base"]
@@ -1113,6 +1190,8 @@ def run_evaluation_panels(
                 top_p=float(options.top_p),
                 prompt_variant=options.prompt_variant,
                 repair_words=options.repair_words,
+                repair_sim=options.repair_sim,
+                repair_max_steps=options.repair_max_steps,
                 seed=seed,
                 rank=options.rank,
                 mix_weight=float(options.mix_weight),
@@ -1172,6 +1251,8 @@ def evaluation_document(
         "rank": options.rank,
         "mix_weight": float(options.mix_weight),
         "score_base": options.score_base,
+        "repair_sim": options.repair_sim,
+        "repair_max_steps": options.repair_max_steps,
         "model": {
             "spec": spec["spec"],
             "kind": spec["kind"],
@@ -1297,6 +1378,8 @@ def evaluate(
     top_p: float = 0.9,
     prompt_variant: str = "plain",
     repair_words: int = 0,
+    repair_sim: str = "none",
+    repair_max_steps: int = 0,
     general: bool = True,
 ) -> dict[str, Any]:
     start = time.time()
@@ -1316,6 +1399,8 @@ def evaluate(
             top_p=top_p,
             prompt_variant=prompt_variant,
             repair_words=repair_words,
+            repair_sim=repair_sim,
+            repair_max_steps=repair_max_steps,
         )
     )
     spec = resolve_model(model)

@@ -27,7 +27,7 @@ from .decoding import (
     max_tokens_for_letters,
 )
 from .jsonl import read_jsonl, sha256_file, sha256_text, write_json, write_jsonl
-from .repair import first_wrong_alpha_run, letters_with_spelled_words, spelled_word_actions
+from .repair import first_wrong_alpha_run, letters_with_spelled_words, simulate_strategy1, spelled_word_actions
 from .rerank import (
     DEFAULT_MIX_WEIGHT,
     RANK_MODES,
@@ -41,6 +41,7 @@ from .rerank import (
 )
 from .scoring import exact_at_k, rank_draws, score_item, summarize_scores
 from .server import managed_server
+from .text_units import normalize_words
 
 DRAW_COUNT = 8
 TEMPERATURE = 0.7
@@ -365,6 +366,57 @@ def _request_and_rank(
     }
 
 
+# Strategy 1 repair simulation hook: the rest of generation is unchanged.
+def _add_strategy1_repair_sim(
+    item: dict[str, Any],
+    row: dict[str, Any],
+    initial_ranked: list[dict[str, Any]],
+    client: ChatClient,
+    served_model: str,
+    seed: int,
+    sampler: dict[str, Any],
+    decode: str,
+    prompt_variant: str,
+    examples: list[dict[str, str]],
+    max_steps: int,
+) -> None:
+    initial_texts = [str(entry["text"]) for entry in initial_ranked]
+    runs = {}
+    for k in (3, 5):
+        calls = [0]
+
+        def query(spelled_letters: str, k: int = k, calls: list[int] = calls) -> list[str]:
+            calls[0] += 1
+            repair_prompt = replace_prompt_letters(row["prompt"], spelled_letters)
+            response = _request_and_rank(
+                row,
+                repair_prompt,
+                row["letters"],
+                client,
+                served_model,
+                seed + 1000 * k + calls[0],
+                int(sampler["draws"]),
+                float(sampler["temperature"]),
+                float(sampler["top_p"]),
+                sampler["top_k"],
+                decode,
+                prompt_variant,
+                examples,
+            )
+            return [str(entry["text"]) for entry in response["ranked"]]
+
+        runs[f"top{k}"] = simulate_strategy1(
+            row["target"],
+            row["letters"],
+            initial_texts,
+            query,
+            lambda target, candidate: normalize_words(target) == normalize_words(candidate),
+            k,
+            max_steps,
+        )
+    item["repair_sim"] = {"strategy": "strategy1", "max_steps": max_steps, "runs": runs}
+
+
 def _generate_one(
     row: dict[str, Any],
     client: ChatClient,
@@ -380,6 +432,8 @@ def _generate_one(
     mix_weight: float = DEFAULT_MIX_WEIGHT,
     score_base: bool = False,
     base_model: str | None = None,
+    repair_sim: str = "none",
+    repair_max_steps: int = 0,
 ) -> dict[str, Any]:
     result = _request_and_rank(
         row,
@@ -425,6 +479,20 @@ def _generate_one(
         "agreement": result["agreement"],
         "draw_request": result["request"],
     }
+    if repair_sim == "strategy1":
+        _add_strategy1_repair_sim(
+            item,
+            row,
+            result["ranked"],
+            client,
+            served_model,
+            seed,
+            sampler,
+            decode,
+            prompt_variant,
+            examples,
+            repair_max_steps,
+        )
     if repair_words:
         initial_ranked = result["ranked"]
         current_ranked = initial_ranked
@@ -519,6 +587,8 @@ def generate_items(
     mix_weight: float = DEFAULT_MIX_WEIGHT,
     score_base: bool = False,
     base_model: str | None = None,
+    repair_sim: str = "none",
+    repair_max_steps: int = 0,
 ) -> list[dict[str, Any]]:
     output: list[dict[str, Any]] = []
     sampler = _sampler(seed, draws_count, temperature, top_p, top_k)
@@ -542,6 +612,8 @@ def generate_items(
                 mix_weight,
                 score_base,
                 base_model,
+                repair_sim,
+                repair_max_steps,
             )
 
         with ThreadPoolExecutor(max_workers=max(1, min(workers, len(batch)))) as pool:
@@ -734,6 +806,8 @@ def _generate_with_endpoint(args: argparse.Namespace, rows: list[dict[str, Any]]
         float(getattr(args, "mix_weight", DEFAULT_MIX_WEIGHT)),
         bool(getattr(args, "score_base", False)),
         getattr(args, "base_model", None),
+        str(getattr(args, "repair_sim", "none")),
+        int(getattr(args, "repair_max_steps", 0)),
     )
 
 
@@ -767,6 +841,8 @@ def main() -> None:
     parser.add_argument("--top-p", type=float, default=TOP_P)
     parser.add_argument("--prompt-variant", choices=PROMPT_VARIANTS, default="plain")
     parser.add_argument("--repair-words", type=int, choices=(0, 1, 2), default=0)
+    parser.add_argument("--repair-sim", choices=("none", "strategy1"), default="none")
+    parser.add_argument("--repair-max-steps", type=int, default=0)
     args = parser.parse_args()
     if args.batch_size < 1 or args.workers < 1:
         parser.error("--batch-size and --workers must be positive")
@@ -782,6 +858,8 @@ def main() -> None:
         parser.error("--top-p must be greater than 0 and at most 1")
     if not args.mix_weight >= 0 or args.mix_weight in (float("inf"), float("-inf")):
         parser.error("--mix-weight must be a finite non-negative number")
+    if args.repair_max_steps < 0:
+        parser.error("--repair-max-steps must be non-negative")
     run(args)
 
 
