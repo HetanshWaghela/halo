@@ -10,7 +10,7 @@ from pathlib import Path
 from typing import Any
 
 from .jsonl import read_jsonl, sha256_file, write_json, write_jsonl
-from .panels import tm1_paper_rows, turk_dialogue_rows
+from .panels import tm1_user2_rows, turk_dialogue_rows
 
 
 def _entries(document: dict[str, Any], source: Path) -> list[dict[str, Any]]:
@@ -94,7 +94,7 @@ def prepare(manifest_path: Path, cache: Path, only_splits: set[str] | None = Non
     for entry in _entries(document, manifest_path):
         split = str(entry["split"])
         if only_splits:
-            dependency = "tm1-paper" in requested and split == "taskmaster1-test"
+            dependency = bool({"tm1-paper", "tm1-user2"} & requested) and split == "taskmaster1-test"
             if split not in only_splits and aliases.get(split) not in only_splits and not dependency:
                 continue
         elif split == "train" or split.startswith("pilot-"):
@@ -125,26 +125,28 @@ def prepare(manifest_path: Path, cache: Path, only_splits: set[str] | None = Non
         actions[split] = action
         if source_split == "taskmaster1-test":
             tm1_source = target
-    if tm1_source is not None and (only_splits is None or "tm1-paper" in requested):
-        target = inputs_dir / "tm1-paper.jsonl"
-        rows_out = tm1_paper_rows(read_jsonl(tm1_source))
+    if tm1_source is not None and (only_splits is None or {"tm1-paper", "tm1-user2"} & requested):
+        target = inputs_dir / "tm1-user2.jsonl"
+        rows_out = tm1_user2_rows(read_jsonl(tm1_source))
         write_jsonl(target, rows_out)
         rows = _validate_rows(target)
         actual = sha256_file(target)
-        splits["tm1-paper"] = {
+        splits["tm1-user2"] = {
             "path": str(target),
             "sha256": actual,
             "bytes": target.stat().st_size,
             "rows": rows,
             "license": "CC-BY-4.0",
             "source": str(tm1_source),
-            "format": "tm1-paper",
+            "format": "tm1-user2",
             "source_sha256": sha256_file(tm1_source),
         }
-        actions["tm1-paper"] = "built"
+        splits["tm1-paper"] = {**splits["tm1-user2"], "deprecated_alias_of": "tm1-user2"}
+        actions["tm1-user2"] = "built"
+        actions["tm1-paper"] = "alias"
         if (
             only_splits
-            and "tm1-paper" in requested
+            and {"tm1-paper", "tm1-user2"} & requested
             and "public-v1" not in requested
             and "taskmaster1-test" not in requested
         ):

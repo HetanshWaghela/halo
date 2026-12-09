@@ -263,6 +263,8 @@ class ModalServeTest(unittest.TestCase):
         self.assertEqual("0.9", command[command.index("--top-p") + 1])
         self.assertEqual("plain", command[command.index("--prompt-variant") + 1])
         self.assertEqual("0", command[command.index("--repair-words") + 1])
+        self.assertEqual("none", command[command.index("--repair-sim") + 1])
+        self.assertEqual("0", command[command.index("--repair-max-steps") + 1])
         self.assertNotIn("--top-k", command)
 
     def test_result_tag_keeps_default_shape_and_separates_sweeps(self):
@@ -304,7 +306,7 @@ class ModalServeTest(unittest.TestCase):
         self.assertEqual(1, len(entries))
         entry = entries[0]
         self.assertEqual("base", entry["model"])
-        self.assertEqual(["dev", "tm1-paper", "turk"], entry["panels"])
+        self.assertEqual(["dev", "tm1-user2", "turk"], entry["panels"])
         self.assertFalse(entry["general"])
         self.assertEqual(3, entry["repeats"])
         options = entry["options"]
@@ -314,6 +316,8 @@ class ModalServeTest(unittest.TestCase):
         self.assertEqual(0.8, options["top_p"])
         self.assertEqual("instructed", options["prompt_variant"])
         self.assertEqual(1, options["repair_words"])
+        self.assertEqual("none", options["repair_sim"])
+        self.assertEqual(0, options["repair_max_steps"])
         expanded = modal_serve.expand_grid_entries(entries)
         self.assertEqual([42, 17, 73], [row["seed"] for row in expanded])
         self.assertEqual(3, len({row["output_tag"] for row in expanded}))
