@@ -96,4 +96,8 @@ class ParityFileTest(unittest.TestCase):
         self.assertEqual(modal_export.parity_dir_name("model-q4_k_m.gguf"), "parity")
         self.assertEqual(modal_export.parity_dir_name("model-q5_k_m.gguf"), "parity-q5_k_m")
         self.assertEqual(modal_export.parity_dir_name("model-f16.gguf"), "parity-f16")
-        self.assertEqual(modal_export.GGUF_FILES, {"model-f16.gguf", "model-q4_k_m.gguf", "model-q5_k_m.gguf"})
+        self.assertEqual(modal_export.parity_dir_name("model-q8_0.gguf"), "parity-q8_0")
+        self.assertEqual(
+            modal_export.GGUF_FILES,
+            {"model-f16.gguf", "model-q4_k_m.gguf", "model-q5_k_m.gguf", "model-q6_k.gguf", "model-q8_0.gguf"},
+        )

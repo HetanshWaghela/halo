@@ -240,7 +240,13 @@ def convert(adapter: str, run_name: str, commit: str, digest: str) -> dict[str, 
 
 
 DEFAULT_GGUF = "model-q4_k_m.gguf"
-GGUF_FILES = {"model-f16.gguf", "model-q4_k_m.gguf", "model-q5_k_m.gguf"}
+GGUF_FILES = {
+    "model-f16.gguf",
+    "model-q4_k_m.gguf",
+    "model-q5_k_m.gguf",
+    "model-q6_k.gguf",
+    "model-q8_0.gguf",
+}
 
 
 def parity_dir_name(gguf_name: str) -> str:
