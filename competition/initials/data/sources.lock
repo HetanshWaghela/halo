@@ -75,7 +75,7 @@
       "license": "MIT",
       "license_finding": "The dataset card declares mit.",
       "license_text_location": "README.md license field in the pinned dataset revision; full text at https://opensource.org/license/mit",
-      "notes": "One hundred test questions are used with a numeric-only instruction, and fifty variants omit that instruction.",
+      "notes": "Four hundred test questions are used with a numeric-only instruction, and two hundred more omit that instruction.",
       "revision": "740312add88f781978c0658806c59bc2815b9866",
       "role": "general-prompts"
     },
@@ -125,7 +125,7 @@
       "license": "CC-BY-4.0",
       "license_finding": "The dataset card declares cc-by-4.0 and its licensing section says the dataset is released under CC BY 4.0.",
       "license_text_location": "README.md license field and licensing section in the pinned dataset revision; full text at https://creativecommons.org/licenses/by/4.0/",
-      "notes": "One hundred validation questions are used with the gold answer text as a containment check.",
+      "notes": "Four hundred validation questions are used with the gold answer text as a containment check.",
       "revision": "a34ba204eb9a33b919c10cc08f4f1c8dae5ec070",
       "role": "general-prompts"
     },

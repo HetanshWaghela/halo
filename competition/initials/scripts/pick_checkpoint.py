@@ -184,7 +184,7 @@ def main() -> None:
     parser.add_argument("--general-tuned-model", help="tuned model name or template with {checkpoint} and {step}")
     parser.add_argument("--general-endpoint", help="endpoint for the general gate; defaults to --endpoint")
     parser.add_argument("--general-max-items", type=int)
-    parser.add_argument("--general-max-tokens", type=int, default=256)
+    parser.add_argument("--general-max-tokens", type=int, default=1024)
     parser.add_argument("--general-fail-drop", type=float, default=2.0)
     args = parser.parse_args()
     summary = pick(args)

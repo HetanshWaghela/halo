@@ -26,6 +26,7 @@ _CHOICE_MARKER = re.compile(r"\(([A-Z])\)")
 _CHOICE_TOKEN = re.compile(r"^\s*(?:\(\s*([A-Za-z])\s*\)|([A-Za-z])([.)])?)(?=\s|$)")
 _SINGLE_LETTER_WORDS = {"A", "I"}
 BOOTSTRAP_REPLICATES = 10_000
+DEFAULT_MAX_TOKENS = 1024
 
 
 def _messages(row: dict[str, Any]) -> list[dict[str, str]]:
@@ -200,14 +201,26 @@ def _payload(model: str, row: dict[str, Any], seed: int, max_tokens: int) -> dic
     return payload
 
 
-def _response_output(response: dict[str, Any]) -> str:
+def _hit_length_cap(response: dict[str, Any], choice: dict[str, Any], max_tokens: int) -> bool:
+    finish_reason = choice.get("finish_reason")
+    if finish_reason is not None:
+        return finish_reason == "length"
+    usage = response.get("usage")
+    completion_tokens = usage.get("completion_tokens") if isinstance(usage, dict) else None
+    return isinstance(completion_tokens, int) and completion_tokens >= max_tokens
+
+
+def _response_output(response: dict[str, Any], max_tokens: int) -> tuple[str, bool]:
     choices = response.get("choices")
     if not isinstance(choices, list) or len(choices) != 1:
         raise RuntimeError(
             f"server returned {len(choices) if isinstance(choices, list) else 0} completions, expected 1"
         )
     choice = choices[0]
-    message = choice.get("message", {}) if isinstance(choice, dict) else {}
+    if not isinstance(choice, dict):
+        raise RuntimeError("server returned a malformed completion choice")
+    cap_hit = _hit_length_cap(response, choice, max_tokens)
+    message = choice.get("message", {})
     tool_calls = message.get("tool_calls") if isinstance(message, dict) else None
     if tool_calls:
         call = tool_calls[0]
@@ -221,11 +234,11 @@ def _response_output(response: dict[str, Any]) -> str:
             ensure_ascii=False,
             sort_keys=True,
             separators=(",", ":"),
-        )
+        ), cap_hit
     texts = completion_texts(response)
     if len(texts) != 1:
         raise RuntimeError(f"server returned {len(texts)} completions, expected 1")
-    return texts[0]
+    return texts[0], cap_hit
 
 
 def _answer_batch(
@@ -235,10 +248,10 @@ def _answer_batch(
     seed: int,
     workers: int,
     max_tokens: int,
-) -> list[str]:
+) -> list[tuple[str, bool]]:
     payloads = [_payload(model, row, seed, max_tokens) for row in rows]
     responses = client.chat_batch(payloads, workers)
-    return [_response_output(response) for response in responses]
+    return [_response_output(response, max_tokens) for response in responses]
 
 
 def paired_bootstrap_interval(rows: list[dict[str, Any]], seed: int, category: str) -> list[float]:
@@ -286,6 +299,10 @@ def summarize_categories(
         subset = [row for row in result_rows if row["category"] == category]
         base_hits = sum(row["base_correct"] for row in subset)
         tuned_hits = sum(row["tuned_correct"] for row in subset)
+        base_cap_hits = sum(bool(row.get("base_cap_hit")) for row in subset)
+        tuned_cap_hits = sum(bool(row.get("tuned_cap_hit")) for row in subset)
+        base_cap_hit_records = sum(isinstance(row.get("base_cap_hit"), bool) for row in subset)
+        tuned_cap_hit_records = sum(isinstance(row.get("tuned_cap_hit"), bool) for row in subset)
         base_rate = base_hits / len(subset)
         tuned_rate = tuned_hits / len(subset)
         drop = 100.0 * (base_rate - tuned_rate)
@@ -294,6 +311,10 @@ def summarize_categories(
             "items": len(subset),
             "base_hits": base_hits,
             "tuned_hits": tuned_hits,
+            "base_cap_hits": base_cap_hits,
+            "tuned_cap_hits": tuned_cap_hits,
+            "base_cap_hit_records": base_cap_hit_records,
+            "tuned_cap_hit_records": tuned_cap_hit_records,
             "base_rate": base_rate,
             "tuned_rate": tuned_rate,
             "drop_points": drop,
@@ -317,11 +338,11 @@ def evaluate_general(args: argparse.Namespace) -> dict[str, Any]:
     if not endpoint:
         raise ValueError("set VLLM_SERVER_URL or pass --endpoint")
     client = ChatClient(endpoint, timeout=args.timeout)
-    base_outputs = _answer_batch(client, rows, args.base_model, args.seed, args.workers, args.max_tokens)
-    tuned_outputs = _answer_batch(client, rows, args.tuned_model, args.seed, args.workers, args.max_tokens)
+    base_results = _answer_batch(client, rows, args.base_model, args.seed, args.workers, args.max_tokens)
+    tuned_results = _answer_batch(client, rows, args.tuned_model, args.seed, args.workers, args.max_tokens)
 
     result_rows = []
-    for row, base, tuned in zip(rows, base_outputs, tuned_outputs, strict=True):
+    for row, (base, base_cap_hit), (tuned, tuned_cap_hit) in zip(rows, base_results, tuned_results, strict=True):
         method = str(row["scoring"])
         result_rows.append(
             {
@@ -333,6 +354,8 @@ def evaluate_general(args: argparse.Namespace) -> dict[str, Any]:
                 "tuned_model": args.tuned_model,
                 "base_output": base,
                 "tuned_output": tuned,
+                "base_cap_hit": base_cap_hit,
+                "tuned_cap_hit": tuned_cap_hit,
                 "base_correct": score_answer(base, str(row["answer"]), method, row),
                 "tuned_correct": score_answer(tuned, str(row["answer"]), method, row),
             }
@@ -349,6 +372,11 @@ def evaluate_general(args: argparse.Namespace) -> dict[str, Any]:
         "seed": args.seed,
         "base_model": args.base_model,
         "tuned_model": args.tuned_model,
+        "max_tokens": args.max_tokens,
+        "cap_hits": {
+            "base": sum(bool(row["base_cap_hit"]) for row in result_rows),
+            "tuned": sum(bool(row["tuned_cap_hit"]) for row in result_rows),
+        },
         "categories": categories,
         "max_drop_points": max_drop,
         "fail_drop_points": args.fail_drop,
@@ -369,7 +397,7 @@ def main() -> None:
     parser.add_argument("--endpoint")
     parser.add_argument("--workers", type=int, default=8)
     parser.add_argument("--timeout", type=float, default=300.0)
-    parser.add_argument("--max-tokens", type=int, default=256)
+    parser.add_argument("--max-tokens", type=int, default=DEFAULT_MAX_TOKENS)
     parser.add_argument("--max-items", type=int)
     parser.add_argument("--fail-drop", type=float, default=2.0)
     args = parser.parse_args()
@@ -379,6 +407,7 @@ def main() -> None:
     for category, data in sorted(summary["categories"].items()):
         print(
             f"{category}: base={data['base_hits']}/{data['items']} tuned={data['tuned_hits']}/{data['items']} "
+            f"cap_hits base={data['base_cap_hits']} tuned={data['tuned_cap_hits']} "
             f"drop={data['drop_points']:.2f} points ci95={data['tuned_minus_base_points_ci95']}"
         )
     print(f"max_drop_points={summary['max_drop_points']:.2f} fail_drop={args.fail_drop:.2f}")

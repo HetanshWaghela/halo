@@ -1,15 +1,15 @@
 {
   "counts": {
-    "arithmetic": 150,
+    "arithmetic": 600,
     "instruction": 298,
-    "knowledge": 100,
+    "knowledge": 400,
     "tool": 130
   },
   "output": {
-    "bytes": 416782,
+    "bytes": 822629,
     "path": "general_prompts.jsonl",
-    "rows": 678,
-    "sha256": "bbcf809daacda5ccde69aeb41b82bbb776c9ac5b9ecd1a3effe419a87e7041c7"
+    "rows": 1428,
+    "sha256": "33956f08f40a5c3dccda9e9583aab7d22187f9cb7757b8407262206402113d28"
   },
   "schema": 1,
   "seed": 42,
@@ -34,5 +34,5 @@
       "split": "validation"
     }
   },
-  "total_rows": 678
+  "total_rows": 1428
 }

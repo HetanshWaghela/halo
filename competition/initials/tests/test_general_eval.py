@@ -6,10 +6,13 @@ import unittest
 from pathlib import Path
 
 from competition.initials.evaluation.general import (
+    DEFAULT_MAX_TOKENS,
+    _response_output,
     check_constraint,
     evaluate_general,
     paired_bootstrap_interval,
     score_answer,
+    summarize_categories,
 )
 from competition.initials.evaluation.mock_server import Handler, serve
 
@@ -63,6 +66,53 @@ class GeneralEvalTest(unittest.TestCase):
         self.assertTrue(score_answer("because 2 + 3 = 5", "5", "last_numeric"))
         self.assertFalse(score_answer("51", "5", "numeric"))
         self.assertFalse(score_answer("the answer is 5 then 6", "5", "last_numeric"))
+
+    def test_default_answer_length_cap_is_1024(self):
+        self.assertEqual(DEFAULT_MAX_TOKENS, 1024)
+
+    def test_response_output_marks_length_cap_hits(self):
+        def response(finish_reason, completion_tokens=0):
+            choice = {"message": {"role": "assistant", "content": "partial answer"}}
+            if finish_reason is not None:
+                choice["finish_reason"] = finish_reason
+            return {"choices": [choice], "usage": {"completion_tokens": completion_tokens}}
+
+        self.assertEqual(_response_output(response("length"), 64), ("partial answer", True))
+        self.assertEqual(_response_output(response("stop"), 64), ("partial answer", False))
+        self.assertEqual(_response_output(response(None, 64), 64), ("partial answer", True))
+        self.assertEqual(_response_output(response(None, 63), 64), ("partial answer", False))
+
+    def test_cap_hits_are_counted_per_model_and_category(self):
+        rows = [
+            {
+                "category": "arithmetic",
+                "base_correct": True,
+                "tuned_correct": False,
+                "base_cap_hit": True,
+                "tuned_cap_hit": False,
+            },
+            {
+                "category": "arithmetic",
+                "base_correct": False,
+                "tuned_correct": True,
+                "base_cap_hit": False,
+                "tuned_cap_hit": True,
+            },
+            {
+                "category": "knowledge",
+                "base_correct": True,
+                "tuned_correct": True,
+            },
+        ]
+        categories, _, _ = summarize_categories(rows, 42, 2.0)
+        self.assertEqual(categories["arithmetic"]["base_cap_hits"], 1)
+        self.assertEqual(categories["arithmetic"]["tuned_cap_hits"], 1)
+        self.assertEqual(categories["arithmetic"]["base_cap_hit_records"], 2)
+        self.assertEqual(categories["arithmetic"]["tuned_cap_hit_records"], 2)
+        self.assertEqual(categories["knowledge"]["base_cap_hits"], 0)
+        self.assertEqual(categories["knowledge"]["tuned_cap_hits"], 0)
+        self.assertEqual(categories["knowledge"]["base_cap_hit_records"], 0)
+        self.assertEqual(categories["knowledge"]["tuned_cap_hit_records"], 0)
 
     def test_containment_json_and_tool_call(self):
         self.assertTrue(
@@ -129,6 +179,8 @@ class GeneralEvalTest(unittest.TestCase):
         self.assertEqual(paired_bootstrap_interval(rows, 42, "x"), paired_bootstrap_interval(rows, 42, "x"))
 
     def test_mock_server_end_to_end_and_tool_payload(self):
+        with Handler.state.lock:
+            Handler.state.requests.clear()
         server = serve("127.0.0.1", 0)
         thread = threading.Thread(target=server.serve_forever, daemon=True)
         thread.start()
@@ -167,7 +219,16 @@ class GeneralEvalTest(unittest.TestCase):
                 summary = evaluate_general(args)
                 self.assertTrue(summary["passes"])
                 self.assertEqual(set(summary["categories"]), {"arithmetic", "knowledge", "instruction", "tool"})
+                self.assertEqual(summary["max_tokens"], 64)
+                self.assertEqual(summary["cap_hits"], {"base": 0, "tuned": 0})
+                for data in summary["categories"].values():
+                    self.assertEqual(data["base_cap_hits"], 0)
+                    self.assertEqual(data["tuned_cap_hits"], 0)
+                    self.assertEqual(data["base_cap_hit_records"], 1)
+                    self.assertEqual(data["tuned_cap_hit_records"], 1)
             with Handler.state.lock:
+                self.assertEqual(8, len(Handler.state.requests))
+                self.assertTrue(all(request["max_tokens"] == 64 for request in Handler.state.requests))
                 native = [
                     request
                     for request in Handler.state.requests

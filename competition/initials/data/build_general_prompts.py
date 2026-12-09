@@ -24,6 +24,11 @@ GSM8K_REVISION = "740312add88f781978c0658806c59bc2815b9866"
 IFEVAL_REVISION = "966cd89545d6b6acfd7638bc708b98261ca58e84"
 INSTRUCTION_ROWS = 300
 LEGACY_INSTRUCTION_ROWS = 100
+ARITHMETIC_NUMERIC_ROWS = 400
+ARITHMETIC_FREE_ROWS = 200
+LEGACY_ARITHMETIC_NUMERIC_ROWS = 100
+LEGACY_ARITHMETIC_FREE_ROWS = 50
+KNOWLEDGE_ROWS = 400
 
 
 def canonical(row: dict[str, Any]) -> str:
@@ -78,12 +83,12 @@ def read_gsm8k(path: Path, seed: int) -> list[dict[str, Any]]:
                 "variant": "numeric-only",
             }
         )
-        if len(selected) == 100:
+        if len(selected) == ARITHMETIC_NUMERIC_ROWS:
             break
-    if len(selected) < 100:
+    if len(selected) < ARITHMETIC_NUMERIC_ROWS:
         raise RuntimeError("not enough usable GSM8K rows")
     variants = []
-    for row in selected[:50]:
+    for row in selected[:ARITHMETIC_FREE_ROWS]:
         prompt = row["prompt"].removesuffix("\n\nAnswer with only the final number.")
         variants.append(
             {
@@ -94,7 +99,13 @@ def read_gsm8k(path: Path, seed: int) -> list[dict[str, Any]]:
                 "variant": "free-response",
             }
         )
-    return selected + variants
+    # The first 150 rows keep the original ids; all added rows are appended after them.
+    return [
+        *selected[:LEGACY_ARITHMETIC_NUMERIC_ROWS],
+        *variants[:LEGACY_ARITHMETIC_FREE_ROWS],
+        *selected[LEGACY_ARITHMETIC_NUMERIC_ROWS:],
+        *variants[LEGACY_ARITHMETIC_FREE_ROWS:],
+    ]
 
 
 def read_qasc(path: Path, seed: int) -> list[dict[str, Any]]:
@@ -122,7 +133,7 @@ def read_qasc(path: Path, seed: int) -> list[dict[str, Any]]:
                 "source_item": source_item,
             }
         )
-        if len(selected) == 100:
+        if len(selected) == KNOWLEDGE_ROWS:
             return selected
     raise RuntimeError("not enough usable QASC rows")
 

@@ -31,9 +31,9 @@ This directory builds training and evaluation rows from public dialogue and mess
 
 ## General-skills prompts
 
-- **GSM8K**, MIT. One hundred test questions are arithmetic prompts with gold final numbers. Fifty variants omit the numeric-only instruction and are scored on the last number in the reply.
-- **QASC**, AllenAI, CC BY 4.0. One hundred validation questions are short-knowledge prompts with gold answer text.
-- **IFEval**, Google, Apache 2.0. One hundred prompts whose constraints are implemented exactly by the deterministic checker are used for instruction following.
+- **GSM8K**, MIT. Four hundred test questions are arithmetic prompts with gold final numbers. Two hundred more omit the numeric-only instruction and are scored on the last number in the reply.
+- **QASC**, AllenAI, CC BY 4.0. Four hundred validation questions are short-knowledge prompts with gold answer text.
+- **IFEval**, Google, Apache 2.0. Two hundred ninety-eight prompts whose constraints are implemented exactly by the deterministic checker are used for instruction following.
 - **Function-argument prompts**, written for this project and dedicated with CC0 1.0. One hundred fixed prompts ask for JSON arguments and carry hand-written gold objects. Thirty native tool-call prompts carry gold function names and arguments.
 
 ## Transformations
