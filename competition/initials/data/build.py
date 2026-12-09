@@ -490,7 +490,11 @@ def first_letter_drop_reason(row: RowSeed) -> str | None:
     if PROFANITY_RE.search(target):
         return "profanity"
     if word_count(target) <= 1:
-        return "one_word_target"
+        normalized = normalize_words(target)
+        if normalized in {"uh", "hm", "um", "hmm", "umm", "er", "erm"}:
+            return "one_word_target"
+        if not row.history and not target.rstrip().endswith((".", "!")):
+            return "one_word_target"
     if adjacent_repeated_phrase(target):
         return "adjacent_repeated_phrase"
     if any(OVERLONG_ASCII_TOKEN_RE.search(text) for text in history_texts):

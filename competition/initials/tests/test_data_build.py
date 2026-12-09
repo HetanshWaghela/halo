@@ -139,6 +139,10 @@ class DataBuildTest(unittest.TestCase):
             first_letter_drop_reason(seed_row("g-t00", "Please stop.", history)), "abusive_or_threatening_context"
         )
         self.assertEqual(first_letter_drop_reason(seed_row("g-t00", "Pardon?")), "one_word_target")
+        self.assertIsNone(first_letter_drop_reason(seed_row("g-t00", "Sure.", (("A", "Can you help?"),))))
+        self.assertEqual(
+            first_letter_drop_reason(seed_row("g-t00", "Uh", (("A", "Can you help?"),))), "one_word_target"
+        )
         repeated = "Hi, can you help me find can you help me find a new artist?"
         self.assertEqual(first_letter_drop_reason(seed_row("g-t00", repeated)), "adjacent_repeated_phrase")
         messy = (("A", "I donothavereservationnumbers at the moment."),)

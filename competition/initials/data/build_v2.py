@@ -1,0 +1,843 @@
+"""Build the version-two first-letter training mixture and unchanged evaluation panels."""
+
+import argparse
+import hashlib
+import json
+import re
+import zipfile
+from collections import Counter, defaultdict
+from collections.abc import Iterable, Iterator
+from dataclasses import dataclass, replace
+from pathlib import Path
+
+from competition.initials.common.letters import letters_for, slot_units
+from competition.initials.common.prompt import build_prompt
+from competition.initials.data.build import (
+    ERROR_RATES,
+    TM2_DOMAINS,
+    apply_error_rate,
+    choose_dev_scenarios,
+    collect_rows,
+    copy_selected_lines,
+    count_tm2_scenarios,
+    ensure_source_files,
+    fetch_generated_rows,
+    first_letter_drop_reason,
+    label_test_rows,
+    length_percentiles,
+    replay_training_texts,
+    resolve_generated_source,
+    row_object,
+    rows_for_tm2,
+    select_tm3_dialogues,
+    source_license,
+    word_count,
+    write_json_document,
+    write_rows,
+)
+from competition.initials.data.contamination import normalize_words, unique_token_sets
+from competition.initials.data.dialogues import (
+    Dialogue,
+    iter_imagine,
+    iter_multiwoz_file,
+    iter_personachat,
+    iter_soda,
+    iter_taskmaster_file,
+)
+from competition.initials.data.noise import (
+    apply_count_noise,
+    apply_keyboard_noise,
+    stable_int,
+    stable_rng,
+    stable_shuffle,
+)
+from competition.initials.data.sentences import first_sentence
+from competition.initials.data.v2_sources import (
+    iter_blended_skill_talk,
+    iter_empathetic,
+    iter_multidogo,
+    iter_sgd,
+    iter_turk_dialogues,
+    iter_vertanen_messages,
+)
+
+SEED = 42
+FIRST_LETTER_ROWS = 200_000
+FIRST_SENTENCE_SHARE = 0.70
+AGENT_CAP = 0.35
+SERVICE_SOURCES = {"taskmaster2", "multiwoz22", "sgd", "multidogo"}
+SOCIAL_SOURCES = {"personachat", "soda", "empatheticdialogues", "blendedskilltalk", "aac-turk"}
+DISFLUENCIES = {"uh", "hm", "um", "hmm", "umm", "er", "erm"}
+INPUT_FORMS = ("clean", "slots", "keyboard", "skipped", "doubled")
+DEFAULT_FORM_SHARES = {"clean": 0.62, "slots": 0.23, "keyboard": 0.12, "count": 0.03}
+PREFIXES = {
+    "taskmaster2": "tm2",
+    "taskmaster1": "tm1",
+    "taskmaster3": "tm3",
+    "multiwoz22": "mw",
+    "sgd": "sgd",
+    "multidogo": "md",
+    "personachat": "pc",
+    "soda": "soda",
+    "empatheticdialogues": "ed",
+    "blendedskilltalk": "bst",
+    "aac-turk": "turk",
+    "aac-comm2": "comm2",
+    "aac-imagine": "imtr",
+    "imagine-test": "imte",
+}
+
+
+@dataclass(frozen=True)
+class V2Seed:
+    source: str
+    license_name: str
+    group: str
+    split: str
+    scenario_group: str
+    dialogue_id: str
+    turn_index: int
+    target: str
+    history: tuple[tuple[str, str], ...]
+    letters: str
+    speaker_role: str
+    target_form: str = "whole_turn"
+
+    @property
+    def key(self) -> str:
+        return f"{self.group}-t{self.turn_index:02d}"
+
+
+def speaker_role(source: str, speaker: str) -> str:
+    if source in SERVICE_SOURCES:
+        return "user" if speaker == "writer" else "agent"
+    return "speaker1" if speaker == "writer" else "speaker2"
+
+
+def rows_from_dialogue(
+    dialogue: Dialogue,
+    group: str,
+    split: str,
+    target_speakers: set[str] | None = None,
+    source_label: str | None = None,
+) -> Iterator[V2Seed]:
+    source = source_label or dialogue.source
+    for turn_index, (speaker, text) in enumerate(dialogue.turns):
+        if target_speakers is not None and speaker not in target_speakers:
+            continue
+        history = tuple(
+            ("B" if old_speaker == speaker else "A", old_text)
+            for old_speaker, old_text in dialogue.turns[max(0, turn_index - 6) : turn_index]
+        )
+        letters = letters_for(text)
+        if not any(part.isalnum() for part in letters.split()):
+            continue
+        yield V2Seed(
+            source=source,
+            license_name=dialogue.license,
+            group=group,
+            split=split,
+            scenario_group=f"{dialogue.source}:{dialogue.scenario}",
+            dialogue_id=dialogue.dialogue_id,
+            turn_index=turn_index,
+            target=text,
+            history=history,
+            letters=letters,
+            speaker_role=speaker_role(source, speaker),
+        )
+
+
+def collect_v2_rows(
+    dialogues: Iterable[Dialogue],
+    prefix: str,
+    counters: defaultdict[str, int],
+    target_speakers: set[str] | None = None,
+    max_original_words: int | None = None,
+) -> list[V2Seed]:
+    rows = []
+    for dialogue in dialogues:
+        counters[prefix] += 1
+        group = f"{prefix}-{counters[prefix]:06d}"
+        for row in rows_from_dialogue(dialogue, group, "train", target_speakers):
+            if max_original_words is not None and word_count(row.target) > max_original_words:
+                continue
+            rows.append(row)
+    return rows
+
+
+def apply_first_sentence_targets(rows: list[V2Seed], seed: int, share: float) -> list[V2Seed]:
+    output = []
+    for row in rows:
+        use_first = stable_int(seed, "first-sentence", row.key, row.source) % 10_000 < int(share * 10_000)
+        if not use_first:
+            output.append(row)
+            continue
+        target = first_sentence(row.target)
+        output.append(replace(row, target=target, letters=letters_for(target), target_form="first_sentence"))
+    return output
+
+
+def v2_drop_reason(row: V2Seed) -> str | None:
+    reason = first_letter_drop_reason(row)  # type: ignore[arg-type]
+    if reason != "one_word_target":
+        return reason
+    normalized = normalize_words(row.target)
+    if normalized in DISFLUENCIES:
+        return "one_word_target"
+    if not row.history and not row.target.rstrip().endswith((".", "!")):
+        return "one_word_target"
+    return None
+
+
+def filter_v2_rows(rows: list[V2Seed]) -> tuple[list[V2Seed], dict, dict[str, list[dict]]]:
+    kept = []
+    counts: dict[str, object] = {"before": len(rows), "one_word_target_dropped": 0}
+    examples: dict[str, list[dict]] = {"one_word_target": []}
+    by_source: dict[str, Counter] = defaultdict(Counter)
+    for row in rows:
+        reason = v2_drop_reason(row)
+        if reason is None:
+            kept.append(row)
+            continue
+        counts[f"{reason}_dropped"] = int(counts.get(f"{reason}_dropped", 0)) + 1
+        by_source[row.source][reason] += 1
+        examples.setdefault(reason, [])
+        if len(examples[reason]) < 10:
+            examples[reason].append({"source": row.source, "group": row.group, "target": row.target})
+    counts["by_source"] = {source: dict(sorted(values.items())) for source, values in sorted(by_source.items())}
+    counts["after"] = len(kept)
+    return kept, counts, examples
+
+
+def cap_agent_rows(rows: list[V2Seed], seed: int, source: str) -> list[V2Seed]:
+    agents = [row for row in rows if row.speaker_role == "agent"]
+    others = [row for row in rows if row.speaker_role != "agent"]
+    if not agents:
+        return rows
+    allowed = int(len(others) * AGENT_CAP / (1 - AGENT_CAP))
+    if len(agents) <= allowed:
+        return rows
+    ordered = sorted(agents, key=lambda row: (stable_int(seed, "agent-cap", source, row.key), row.key))
+    return [*others, *ordered[:allowed]]
+
+
+def normalized_cap(target: str) -> int:
+    return 15 if word_count(target) <= 4 else 5
+
+
+def select_mixture(
+    pools: dict[str, list[V2Seed]],
+    quotas: dict[str, int],
+    seed: int,
+    total_rows: int,
+    flexible_sources: list[str],
+) -> tuple[list[V2Seed], dict]:
+    selected: dict[str, list[V2Seed]] = {source: [] for source in pools}
+    overflow: dict[str, list[V2Seed]] = {source: [] for source in pools}
+    seen_pairs = set()
+    target_counts: Counter = Counter()
+    duplicate_rows = 0
+    capped_rows = 0
+
+    def admissible(row: V2Seed) -> bool:
+        nonlocal duplicate_rows, capped_rows
+        pair = (build_prompt(row.history, row.letters), row.target)
+        if pair in seen_pairs:
+            duplicate_rows += 1
+            return False
+        normalized = normalize_words(row.target)
+        if target_counts[normalized] >= normalized_cap(row.target):
+            capped_rows += 1
+            return False
+        seen_pairs.add(pair)
+        target_counts[normalized] += 1
+        return True
+
+    for source in sorted(pools):
+        quota = quotas.get(source, 0)
+        ordered = sorted(
+            pools[source],
+            key=lambda row: (
+                0 if word_count(row.target) == 1 else 1,
+                stable_int(seed, "mixture", source, row.key),
+                row.key,
+            ),
+        )
+        for row in ordered:
+            if len(selected[source]) >= quota:
+                overflow[source].append(row)
+                continue
+            if admissible(row):
+                selected[source].append(row)
+
+    deficit = total_rows - sum(len(rows) for rows in selected.values())
+    redistribution = 0
+    positions = dict.fromkeys(flexible_sources, 0)
+    while deficit > 0:
+        progressed = False
+        for source in flexible_sources:
+            if deficit <= 0:
+                break
+            rows = overflow.get(source, [])
+            while positions[source] < len(rows):
+                row = rows[positions[source]]
+                positions[source] += 1
+                if admissible(row):
+                    selected[source].append(row)
+                    redistribution += 1
+                    deficit -= 1
+                    progressed = True
+                    break
+        if not progressed:
+            break
+
+    final_rows = [row for source in sorted(selected) for row in selected[source]]
+    stats = {
+        "target_rows": total_rows,
+        "selected_rows": len(final_rows),
+        "shortfall": total_rows - len(final_rows),
+        "exact_prompt_target_duplicates_dropped": duplicate_rows,
+        "target_cap_rows_dropped": capped_rows,
+        "redistributed_rows": redistribution,
+        "selected_by_source": {source: len(selected[source]) for source in sorted(selected)},
+        "pool_rows_by_source": {source: len(pools[source]) for source in sorted(pools)},
+        "unique_normalized_targets": len(target_counts),
+    }
+    return final_rows, stats
+
+
+def form_for_row(row: V2Seed, seed: int, shares: dict[str, float]) -> str:
+    value = stable_int(seed, "input-form", row.key) % 1_000_000 / 1_000_000
+    cursor = shares["clean"]
+    if value < cursor:
+        return "clean"
+    cursor += shares["slots"]
+    if value < cursor:
+        return "slots"
+    cursor += shares["keyboard"]
+    if value < cursor:
+        return "keyboard"
+    return "doubled" if stable_int(seed, "count-form", row.key) % 2 else "skipped"
+
+
+def weighted_positions(weights: list[float], count: int, rng) -> list[int]:
+    positions = []
+    available = list(range(len(weights)))
+    current = list(weights)
+    for _ in range(min(count, len(available))):
+        if sum(current) <= 0:
+            break
+        choice = rng.choices(available, weights=current, k=1)[0]
+        positions.append(choice)
+        index = available.index(choice)
+        available.pop(index)
+        current.pop(index)
+    return positions
+
+
+def word_slots(row: V2Seed, frequencies: Counter, seed: int) -> str:
+    units = slot_units(row.target)
+    base = row.letters.split()
+    if len(units) != len(base):
+        return row.letters
+    weights = []
+    for unit in units:
+        normalized = normalize_words(unit)
+        if not normalized or len(unit) <= 1 or not any(char.isalnum() for char in unit):
+            weights.append(0.0)
+        elif any(char.isdigit() for char in unit):
+            weights.append(6.0)
+        elif unit[:1].isupper():
+            weights.append(5.0)
+        elif frequencies[normalized] <= 5 and len(unit) >= 4:
+            weights.append(3.0)
+        else:
+            weights.append(1.0)
+    rng = stable_rng(seed, "word-slots", row.key)
+    count = 1 + (stable_int(seed, "word-slot-count", row.key) % min(3, max(1, len(units))))
+    changed = 0
+    for position in weighted_positions(weights, count, rng):
+        unit = units[position]
+        if len(unit) <= 1:
+            continue
+        length = rng.randint(2, min(4, len(unit))) if len(unit) <= 4 or rng.random() < 0.70 else len(unit)
+        base[position] = unit[:length].lower()
+        changed += 1
+    return " ".join(base) if changed else row.letters
+
+
+def training_rows_v2(rows: list[V2Seed], seed: int, shares: dict[str, float]) -> list[dict]:
+    frequencies = Counter()
+    for row in rows:
+        for unit in slot_units(row.target):
+            normalized = normalize_words(unit)
+            if normalized:
+                frequencies[normalized] += 1
+    ordered = stable_shuffle(seed, rows, "v2-train-order")
+    output = []
+    for row in ordered:
+        form = form_for_row(row, seed, shares)
+        rng = stable_rng(seed, "v2-noise", row.key, form)
+        if form == "clean":
+            typed = row.letters
+        elif form == "slots":
+            typed = word_slots(row, frequencies, seed)
+        elif form == "keyboard":
+            typed = apply_keyboard_noise(row.letters, rng)
+        else:
+            typed = apply_count_noise(row.letters, form, rng)
+        item = row_object(row, typed, form, f"{row.key}-{form}", "train", "new")  # type: ignore[arg-type]
+        item["meta"]["speaker_role"] = row.speaker_role
+        item["meta"]["target_form"] = row.target_form
+        output.append(item)
+    return output
+
+
+def ngrams(tokens: list[str], size: int) -> list[tuple[str, ...]]:
+    return list(zip(*(tokens[index:] for index in range(size)), strict=False)) if len(tokens) >= size else []
+
+
+def trigram_coverage(train_rows: list[dict], test_texts: list[str]) -> float:
+    profile = set()
+    for row in train_rows:
+        tokens = normalize_words(row["messages"][-1]["content"]).split()
+        profile.update(ngrams(tokens, 3))
+    values = []
+    for text in test_texts:
+        tokens = normalize_words(text).split()
+        grams = ngrams(tokens, 3)
+        if grams:
+            values.append(sum(1 for gram in grams if gram in profile) / len(grams))
+    return sum(values) / len(values) if values else 0.0
+
+
+def text_stats(rows: Iterable[dict]) -> dict:
+    rows = list(rows)
+    if not rows:
+        return {"rows": 0}
+    targets = [row["messages"][-1]["content"] for row in rows]
+    counts = [word_count(text) for text in targets]
+    counts.sort()
+    median = counts[len(counts) // 2]
+
+    def share(predicate) -> float:
+        return sum(1 for text in targets if predicate(text)) / len(targets)
+
+    abbreviation_lengths = [len(str(row.get("meta", {}).get("clean_letters", "")).replace(" ", "")) for row in rows]
+    return {
+        "rows": len(rows),
+        "median_words": median,
+        "at_most_8_words": sum(1 for count in counts if count <= 8) / len(counts),
+        "multi_sentence": share(lambda text: len(re.findall(r"[.!?](?:\s|$)", text)) > 1),
+        "digit": share(lambda text: bool(re.search(r"\d", text))),
+        "one_word": sum(1 for count in counts if count == 1) / len(counts),
+        "abbreviation_at_most_10_chars": sum(1 for length in abbreviation_lengths if length <= 10) / len(rows),
+    }
+
+
+def ensure_v2_sources(lock: dict, raw_dir: Path, include_sgd: bool) -> int:
+    needed = {
+        "taskmaster1",
+        "taskmaster2",
+        "taskmaster3",
+        "multiwoz22",
+        "personachat",
+        "soda",
+        "imagine",
+        "vertanen-aac",
+        "empatheticdialogues",
+        "blendedskilltalk",
+        "multidogo",
+    }
+    if include_sgd:
+        needed.add("sgd")
+    subset = {"sources": {name: lock["sources"][name] for name in needed if name in lock["sources"]}}
+    return ensure_source_files(subset, raw_dir)
+
+
+def vertanen_test_texts(raw_dir: Path) -> tuple[set[str], set[str]]:
+    with zipfile.ZipFile(raw_dir / "vertanen-aac" / "turk.zip") as archive:
+        name = next(name for name in archive.namelist() if name.endswith("en/turk_test.json"))
+        turk_rows = json.loads(archive.read(name).decode("utf-8"))
+    turk_texts = {normalize_words(turn.get("turn", "")) for row in turk_rows for turn in row.get("turns", [])}
+    with zipfile.ZipFile(raw_dir / "vertanen-aac" / "imagine.zip") as archive:
+        name = next(name for name in archive.namelist() if name.endswith("en/imagine_test.json"))
+        imagine_rows = json.loads(archive.read(name).decode("utf-8"))
+    imagine_texts = {normalize_words(row.get("text", "")) for row in imagine_rows}
+    return turk_texts - {""}, imagine_texts - {""}
+
+
+def build_v2(
+    cache: Path,
+    output_dir: Path,
+    include_sgd: bool = False,
+    seed: int = SEED,
+    form_shares: dict[str, float] | None = None,
+) -> dict:
+    shares = dict(DEFAULT_FORM_SHARES if form_shares is None else form_shares)
+    if abs(sum(shares.values()) - 1.0) > 1e-9:
+        raise ValueError("input form shares must sum to 1")
+    lock_path = Path(__file__).with_name("sources.lock")
+    lock = json.loads(lock_path.read_text(encoding="utf-8"))
+    raw_dir = cache / "raw"
+    processed = output_dir
+    processed.mkdir(parents=True, exist_ok=True)
+    checked = ensure_v2_sources(lock, raw_dir, include_sgd)
+    generated_url, generated_sha256 = resolve_generated_source(lock)
+    generated = fetch_generated_rows(generated_url, generated_sha256, raw_dir, processed, {"pilot5": 0, "pilot20": 0})
+    if generated["quality_filter"].get("missing_previous_context_dropped"):
+        raise RuntimeError("replay quality filter would remove rows; refusing to alter the pinned replay")
+
+    counters: defaultdict[str, int] = defaultdict(int)
+    tm2_license = source_license(lock, "taskmaster2")
+    scenario_counts, movie_dialogues = count_tm2_scenarios(raw_dir, tm2_license)
+    dev_scenarios = choose_dev_scenarios(scenario_counts, seed)
+
+    turk_test_texts, imagine_test_texts = vertanen_test_texts(raw_dir)
+    forbidden_aac_test_texts = turk_test_texts | imagine_test_texts
+
+    pools: dict[str, list[V2Seed]] = {}
+    tm2_dialogues = []
+    for domain in TM2_DOMAINS:
+        if domain == "movies":
+            continue
+        path = raw_dir / "taskmaster2" / f"{domain}.json"
+        tm2_dialogues.extend(
+            dialogue
+            for dialogue in iter_taskmaster_file(path, "taskmaster2", tm2_license, domain)
+            if dialogue.scenario not in dev_scenarios
+        )
+    pools["taskmaster2"] = collect_v2_rows(tm2_dialogues, PREFIXES["taskmaster2"], counters)
+
+    mw_license = source_license(lock, "multiwoz22")
+    mw_dialogues = []
+    for shard in sorted((raw_dir / "multiwoz22").glob("dialogues_*.json")):
+        mw_dialogues.extend(iter_multiwoz_file(shard, mw_license))
+    pools["multiwoz22"] = collect_v2_rows(mw_dialogues, PREFIXES["multiwoz22"], counters)
+
+    pools["personachat"] = collect_v2_rows(
+        iter_personachat(raw_dir / "personachat" / "personachat.tgz", source_license(lock, "personachat")),
+        PREFIXES["personachat"],
+        counters,
+        max_original_words=10,
+    )
+    pools["soda"] = collect_v2_rows(
+        iter_soda(
+            raw_dir / "soda" / "train.parquet", source_license(lock, "soda"), seed, scan_limit=100_000, keep_percent=35
+        ),
+        PREFIXES["soda"],
+        counters,
+        max_original_words=10,
+    )
+    aac_license = source_license(lock, "vertanen-aac")
+    aac_root = raw_dir / "vertanen-aac"
+    pools["aac-turk"] = collect_v2_rows(
+        iter_turk_dialogues(aac_root / "turk.zip", aac_license), PREFIXES["aac-turk"], counters
+    )
+    pools["aac-comm2"] = collect_v2_rows(
+        iter_vertanen_messages(aac_root / "comm2.zip", "aac-comm2", aac_license, "en/comm2.json"),
+        PREFIXES["aac-comm2"],
+        counters,
+    )
+    pools["aac-comm2"].extend(
+        collect_v2_rows(
+            iter_vertanen_messages(aac_root / "comm2.zip", "aac-comm2", aac_license, "en/comm2_aac.json"),
+            "comm2a",
+            counters,
+        )
+    )
+    pools["aac-imagine"] = collect_v2_rows(
+        iter_vertanen_messages(aac_root / "imagine.zip", "aac-imagine", aac_license, "en/imagine_train.json"),
+        PREFIXES["aac-imagine"],
+        counters,
+    )
+    pools["empatheticdialogues"] = collect_v2_rows(
+        iter_empathetic(raw_dir / "empatheticdialogues" / "ed.tgz", source_license(lock, "empatheticdialogues")),
+        PREFIXES["empatheticdialogues"],
+        counters,
+        max_original_words=10,
+    )
+    pools["blendedskilltalk"] = collect_v2_rows(
+        iter_blended_skill_talk(raw_dir / "blendedskilltalk" / "bst.tgz", source_license(lock, "blendedskilltalk")),
+        PREFIXES["blendedskilltalk"],
+        counters,
+        max_original_words=10,
+    )
+    pools["multidogo"] = collect_v2_rows(
+        iter_multidogo(raw_dir / "multidogo" / "multidogo.zip", source_license(lock, "multidogo")),
+        PREFIXES["multidogo"],
+        counters,
+        target_speakers={"writer"},
+    )
+    if include_sgd:
+        pools["sgd"] = collect_v2_rows(
+            iter_sgd(raw_dir / "sgd" / "sgd.zip", source_license(lock, "sgd")), PREFIXES["sgd"], counters
+        )
+
+    pool_stats = {}
+    quality_examples = {}
+    for source, rows in sorted(pools.items()):
+        rows = apply_first_sentence_targets(rows, seed, FIRST_SENTENCE_SHARE)
+        rows, quality, examples = filter_v2_rows(rows)
+        before_test_filter = len(rows)
+        if source.startswith("aac-"):
+            rows = [
+                row
+                for row in rows
+                if normalize_words(row.target) not in forbidden_aac_test_texts
+                and not any(normalize_words(text) in forbidden_aac_test_texts for _, text in row.history)
+            ]
+        quality["aac_test_exact_rows_dropped"] = before_test_filter - len(rows)
+        if source in SERVICE_SOURCES:
+            rows = cap_agent_rows(rows, seed, source)
+        if source == "multidogo":
+            rows = [
+                row
+                for row in rows
+                if word_count(row.target) >= 3
+                or (word_count(row.target) >= 2 and any(char.isdigit() for char in row.target))
+            ]
+        if source == "sgd":
+            short = [row for row in rows if word_count(row.target) <= 12]
+            rows = short if len(short) >= 45_000 else rows
+        pools[source] = rows
+        pool_stats[source] = {"quality": quality, "after_agent_cap": len(rows), "length": length_percentiles(rows)}
+        quality_examples[source] = examples
+
+    if include_sgd:
+        quotas = {
+            "taskmaster2": 55_000,
+            "sgd": 45_000,
+            "multiwoz22": 30_000,
+            "multidogo": 20_000,
+            "personachat": 18_000,
+            "soda": 13_000,
+            "empatheticdialogues": 3_000,
+            "blendedskilltalk": 3_000,
+            "aac-turk": 10**9,
+            "aac-comm2": 10**9,
+            "aac-imagine": 10**9,
+        }
+        flexible = ["taskmaster2", "sgd", "multiwoz22", "multidogo"]
+    else:
+        quotas = {
+            "taskmaster2": 80_000,
+            "multiwoz22": 50_000,
+            "multidogo": 20_000,
+            "personachat": 18_000,
+            "soda": 13_000,
+            "empatheticdialogues": 3_000,
+            "blendedskilltalk": 3_000,
+            "aac-turk": 10**9,
+            "aac-comm2": 10**9,
+            "aac-imagine": 10**9,
+        }
+        flexible = ["taskmaster2", "multiwoz22", "multidogo"]
+    mixture, mixture_stats = select_mixture(pools, quotas, seed, FIRST_LETTER_ROWS, flexible)
+    train_rows = training_rows_v2(mixture, seed, shares)
+    train_info = write_rows(processed / "train.jsonl", train_rows)
+
+    training_texts = set()
+    for row in mixture:
+        training_texts.add(normalize_words(row.target))
+        for _, text in row.history:
+            normalized = normalize_words(text)
+            if normalized:
+                training_texts.add(normalized)
+    training_texts.update(replay_training_texts(generated["rows"]))
+    training_texts.discard("")
+    token_variants, token_index = unique_token_sets(training_texts)
+
+    # Evaluation panels use the unchanged writer-side, whole-turn construction from version one.
+    legacy_counters: defaultdict[str, int] = defaultdict(int)
+    _tm2_train_unused, tm2_dev = rows_for_tm2(raw_dir, tm2_license, dev_scenarios, legacy_counters)
+    dev_ids = json.loads((Path(__file__).with_name("dev_panel_v1_ids.json")).read_text(encoding="utf-8"))
+    dev_by_key = {row.key: row for row in tm2_dev}
+    missing = [key for key in dev_ids if key not in dev_by_key]
+    if missing:
+        raise RuntimeError(f"dev panel rows missing from Taskmaster-2: {missing[:3]}")
+    dev_selected = [dev_by_key[key] for key in dev_ids]
+    dev_rows = [
+        row_object(row, row.letters, "clean", f"{row.key}-clean", "dev", wording, near)
+        for row, wording, near in label_test_rows(dev_selected, training_texts, token_variants, token_index)
+    ]
+    dev_info = write_rows(processed / "dev.jsonl", dev_rows)
+
+    tm1_license = source_license(lock, "taskmaster1")
+    with open(raw_dir / "taskmaster1" / "test.csv", encoding="utf-8") as handle:
+        test_ids = {line.strip().rstrip(",") for line in handle if line.strip()}
+    tm1_test = collect_rows(
+        (
+            dialogue
+            for dialogue in iter_taskmaster_file(
+                raw_dir / "taskmaster1" / "self-dialogs.json", "taskmaster1", tm1_license
+            )
+            if dialogue.dialogue_id in test_ids
+        ),
+        PREFIXES["taskmaster1"],
+        "test",
+        legacy_counters,
+    )
+    tm3_license = source_license(lock, "taskmaster3")
+    tm3_dialogues = []
+    for shard in sorted((raw_dir / "taskmaster3").glob("data_*.json")):
+        tm3_dialogues.extend(iter_taskmaster_file(shard, "taskmaster3", tm3_license))
+    tm3_selected = select_tm3_dialogues(tm3_dialogues, seed)
+    tm3_test = collect_rows(
+        (dialogue for dialogue in tm3_dialogues if dialogue.dialogue_id in tm3_selected),
+        PREFIXES["taskmaster3"],
+        "test",
+        legacy_counters,
+    )
+    imagine_test = collect_rows(
+        iter_imagine(raw_dir / "imagine" / "sent_test_aac.txt", source_license(lock, "imagine"), "test"),
+        PREFIXES["imagine-test"],
+        "test",
+        legacy_counters,
+        source_label="imagine",
+    )
+
+    panel_infos = {"dev": dev_info}
+    base_test_rows = []
+    labels_before_after = Counter()
+    for panel, rows in (
+        ("taskmaster1-test", tm1_test),
+        ("taskmaster3-test", tm3_test),
+        ("imagine-test", imagine_test),
+    ):
+        labelled = label_test_rows(rows, training_texts, token_variants, token_index)
+        output_rows = [
+            row_object(row, row.letters, "clean", f"{row.key}-clean", panel, wording, near)
+            for row, wording, near in labelled
+        ]
+        labels_before_after.update(wording for _, wording, _ in labelled)
+        panel_infos[panel] = write_rows(processed / f"{panel}.jsonl", output_rows)
+        base_test_rows.extend((row, wording, near, panel) for row, wording, near in labelled)
+    noisy_infos = {}
+    for _digits, suffix, rate in ERROR_RATES:
+        noisy_rows = []
+        for row, wording, near, panel in base_test_rows:
+            noisy = apply_error_rate(row.letters, rate, stable_rng(seed, "test-noise", row.key, suffix))
+            noisy_rows.append(
+                row_object(
+                    row, noisy, f"error-{suffix}", f"{row.key}-e{suffix}", panel, wording, near, noise_rate=rate
+                )
+            )
+        noisy_infos[f"test-noisy-{suffix}"] = write_rows(processed / f"test-noisy-{suffix}.jsonl", noisy_rows)
+
+    train_texts = {normalize_words(row["messages"][-1]["content"]) for row in train_rows}
+    aac_train_texts = {
+        normalize_words(row.target)
+        for source in ("aac-turk", "aac-comm2", "aac-imagine")
+        for row in pools.get(source, [])
+    }
+    contamination_checks = {
+        "turk_test_target_overlap_in_training": len(turk_test_texts & train_texts),
+        "turk_test_target_overlap_in_aac_training": len(turk_test_texts & aac_train_texts),
+        "imagine_test_target_overlap_in_training": len(imagine_test_texts & train_texts),
+        "imagine_test_target_overlap_in_aac_training": len(imagine_test_texts & aac_train_texts),
+    }
+    train_dialogues = {(row.scenario_group, row.dialogue_id) for row in mixture if row.source == "taskmaster2"}
+    dev_dialogues = {(row.scenario_group, row.dialogue_id) for row in tm2_dev}
+    dialogue_disjointness = {
+        "dev_tm2_shared_dialogues": len(train_dialogues & dev_dialogues),
+        "taskmaster1_train_rows": sum(1 for row in mixture if row.source == "taskmaster1"),
+    }
+
+    outputs = {"train": train_info, "general-sd": generated["info"], **panel_infos, **noisy_infos}
+    form_counts = Counter(row["meta"]["noise"] for row in train_rows)
+    speaker_counts = Counter(row["meta"].get("speaker_role", "unknown") for row in train_rows)
+    source_counts = Counter(row["meta"]["source"] for row in train_rows)
+    one_word_share = sum(1 for row in train_rows if word_count(row["messages"][-1]["content"]) == 1) / len(train_rows)
+    comparison = {"train": text_stats(train_rows), "dev": text_stats(dev_rows)}
+    panel_rows_for_stats = {}
+    for name, rows in (("taskmaster1-test", tm1_test), ("taskmaster3-test", tm3_test), ("imagine-test", imagine_test)):
+        labelled = label_test_rows(rows, training_texts, token_variants, token_index)
+        clean_rows = [
+            row_object(row, row.letters, "clean", f"{row.key}-clean", name, wording, near)
+            for row, wording, near in labelled
+        ]
+        panel_rows_for_stats[name] = clean_rows
+        comparison[name] = text_stats(clean_rows)
+    coverage = {}
+    for name, rows in panel_rows_for_stats.items():
+        texts = [row["messages"][-1]["content"] for row in rows if row["meta"].get("wording") == "new"]
+        coverage[name] = trigram_coverage(train_rows, texts)
+    with zipfile.ZipFile(raw_dir / "vertanen-aac" / "turk.zip") as archive:
+        name = next(name for name in archive.namelist() if name.endswith("en/turk_test.json"))
+        turk_rows = json.loads(archive.read(name).decode("utf-8"))
+    turk_text_list = [turn["turn"] for row in turk_rows for turn in row.get("turns", [])]
+    coverage["turk-test"] = trigram_coverage(train_rows, turk_text_list)
+
+    audit_info = copy_selected_lines(
+        processed / "train.jsonl",
+        processed / "audit-200.jsonl",
+        sorted(stable_shuffle(seed, list(range(train_info["rows"])), "audit-200")[:200]),
+    )
+    drop_info = write_json_document(processed / "dropped-examples.json", quality_examples)
+    manifest = {
+        "schema": 2,
+        "seed": seed,
+        "include_sgd": include_sgd,
+        "source_files_verified": checked,
+        "input_form_shares": shares,
+        "input_form_counts": dict(sorted(form_counts.items())),
+        "speaker_role_counts": dict(sorted(speaker_counts.items())),
+        "rows_by_source": dict(sorted(source_counts.items())),
+        "one_word_target_share": one_word_share,
+        "mixture": mixture_stats,
+        "pool_stats": pool_stats,
+        "distribution_comparison": comparison,
+        "trigram_coverage_new_wording": coverage,
+        "contamination_checks": contamination_checks,
+        "dialogue_disjointness": dialogue_disjointness,
+        "test_wording_counts": dict(sorted(labels_before_after.items())),
+        "taskmaster2_movie_dialogues_excluded": movie_dialogues,
+        "taskmaster2_dev_scenarios": sorted(dev_scenarios),
+        "generated_quality_filter": generated["quality_filter"],
+        "artifacts": {"dropped_examples": drop_info, "audit_200": audit_info},
+        "splits": {
+            name: {"path": info["path"], "rows": info["rows"], "sha256": info["sha256"], "bytes": info["bytes"]}
+            for name, info in sorted(outputs.items())
+        },
+    }
+    payload = (json.dumps(manifest, ensure_ascii=False, sort_keys=True, indent=2) + "\n").encode("utf-8")
+    (processed / "manifest.json").write_bytes(payload)
+    manifest["manifest_sha256"] = hashlib.sha256(payload).hexdigest()
+    return manifest
+
+
+def parse_share(value: str) -> dict[str, float]:
+    parts = {}
+    for item in value.split(","):
+        name, _, number = item.partition("=")
+        if name not in DEFAULT_FORM_SHARES or not number:
+            raise ValueError("shares use clean=0.62,slots=0.23,keyboard=0.12,count=0.03")
+        parts[name] = float(number)
+    if set(parts) != set(DEFAULT_FORM_SHARES):
+        raise ValueError("all input form shares must be given")
+    return parts
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Build the version-two first-letter data mixture")
+    parser.add_argument("--cache", required=True, type=Path)
+    parser.add_argument("--output", required=True, type=Path)
+    parser.add_argument("--include-sgd", action="store_true")
+    parser.add_argument("--seed", type=int, default=SEED)
+    parser.add_argument("--input-form-shares", type=parse_share, default=None)
+    args = parser.parse_args()
+    manifest = build_v2(args.cache, args.output, args.include_sgd, args.seed, args.input_form_shares)
+    print(f"rows train {manifest['mixture']['selected_rows']}")
+    for source, count in sorted(manifest["rows_by_source"].items()):
+        print(f"rows {source} train {count}")
+    for form, count in sorted(manifest["input_form_counts"].items()):
+        print(f"input-form {form} {count}")
+    print(f"one-word-target-share {manifest['one_word_target_share']:.4f}")
+    for name, entry in sorted(manifest["splits"].items()):
+        print(f"file {name} rows={entry['rows']} sha256={entry['sha256']}")
+    print(f"manifest_sha256 {manifest['manifest_sha256']}")
+
+
+if __name__ == "__main__":
+    main()

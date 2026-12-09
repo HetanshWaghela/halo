@@ -52,6 +52,30 @@
   },
   "schema": 1,
   "sources": {
+    "blendedskilltalk": {
+      "files": [
+        {
+          "bytes": 38101408,
+          "path": "blendedskilltalk/bst.tgz",
+          "sha256": "5fbed0068ee89e2d43b93c3ecb341e784617033efa5e8e911a219d4eda6134a6",
+          "url": "https://parl.ai/downloads/blended_skill_talk/blended_skill_talk.tar.gz"
+        }
+      ],
+      "license": "CC-BY-4.0",
+      "license_note": "Official ParlAI archive; the task license documentation states CC BY 4.0."
+    },
+    "empatheticdialogues": {
+      "files": [
+        {
+          "bytes": 28022709,
+          "path": "empatheticdialogues/ed.tgz",
+          "sha256": "56f234d77b7dd1f005fd365bb17769cfe346c3c84295b69bc069c8ccb83be03d",
+          "url": "https://parl.ai/downloads/empatheticdialogues/empatheticdialogues.tar.gz"
+        }
+      ],
+      "license": "CC-BY-4.0",
+      "license_note": "Official ParlAI archive; the task license documentation states CC BY 4.0."
+    },
     "general-gsm8k": {
       "files": [
         {
@@ -163,6 +187,18 @@
       "notes": "sent_train_aac.txt is train; sent_test_aac.txt is the official test panel.",
       "revision": "7/2011 initial release; content pinned by file checksums",
       "role": "train-and-test"
+    },
+    "multidogo": {
+      "files": [
+        {
+          "bytes": 60802528,
+          "path": "multidogo/multidogo.zip",
+          "sha256": "29ebb60cef4d507e3e04d7987c6a966979b8d315d47c4a680385c8e5aa49f587",
+          "url": "https://codeload.github.com/awslabs/multi-domain-goal-oriented-dialogues-dataset/zip/baa30639c4b271f394b81443c842193407cdf26d"
+        }
+      ],
+      "license": "CDLA-Permissive-1.0",
+      "license_note": "MultiDoGO at commit baa30639; full unannotated conversations are joined to annotated train customer turns."
     },
     "multiwoz22": {
       "files": [
@@ -402,6 +438,18 @@
       "notes": "One hundred function-argument formatting prompts are generated from fixed templates.",
       "revision": "1",
       "role": "general-prompts"
+    },
+    "sgd": {
+      "files": [
+        {
+          "bytes": 36978458,
+          "path": "sgd/sgd.zip",
+          "sha256": "19da4aa3159d113a073ae1bce75ae46c290323d73e512df7d58c8e616dc776b9",
+          "url": "https://codeload.github.com/google-research-datasets/dstc8-schema-guided-dialogue/zip/e852981ae34990f4358979625854259302feaa78"
+        }
+      ],
+      "license": "CC-BY-SA-4.0",
+      "license_note": "Schema-Guided Dialogue at commit e852981a; share-alike licence applies to published derived rows."
     },
     "soda": {
       "files": [
@@ -646,6 +694,30 @@
       "notes": "Sealed fresh-domain evaluation panel only.",
       "revision": "d92cb6af3005f1dc09c39e75e7daf4a04905e00b",
       "role": "test-only"
+    },
+    "vertanen-aac": {
+      "files": [
+        {
+          "bytes": 1977700,
+          "path": "vertanen-aac/comm2.zip",
+          "sha256": "b56420ec03e60b8beab36aea29248633c61c5bda917b0f2bee374e85228556bd",
+          "url": "https://zenodo.org/api/records/23565608/files/comm2.zip/content"
+        },
+        {
+          "bytes": 3221130,
+          "path": "vertanen-aac/imagine.zip",
+          "sha256": "2af5a86f7605c8d8434fa7f67f51adfa02276ed4f9732969944ad92ee9281419",
+          "url": "https://zenodo.org/api/records/23565608/files/imagine.zip/content"
+        },
+        {
+          "bytes": 14947323,
+          "path": "vertanen-aac/turk.zip",
+          "sha256": "c260b5fa367ce6bc56eec5b5e3070abdae21fb74dabf9be17920026c5c3571be",
+          "url": "https://zenodo.org/api/records/23565608/files/turk.zip/content"
+        }
+      ],
+      "license": "CC-BY-4.0",
+      "license_note": "Zenodo record 23565608; per-archive LICENSE.txt files checked. daily.zip is not used because it is CC BY-NC-SA."
     }
   }
 }

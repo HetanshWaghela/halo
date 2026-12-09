@@ -1,5 +1,16 @@
 # First-letter data build
 
+
+Build the version-two mixture:
+
+```bash
+python -m competition.initials.data.build_v2 --cache /path/to/cache --output /tmp/initials-data/processed-v2
+```
+
+Add `--include-sgd` for the CC BY-SA 4.0 Schema-Guided Dialogue configuration. Input-form shares can be changed with `--input-form-shares clean=0.62,slots=0.23,keyboard=0.12,count=0.03`; the four values must sum to one. The version-two command writes `train.jsonl`, the pinned byte-identical `general-sd.jsonl`, unchanged evaluation panels, deterministic noisy panel copies, a 200-row audit sample, dropped-row examples and `manifest.json`.
+
+Version-two targets use both speakers of service dialogues, with agent rows capped at 35% of each service-corpus pool. Seventy percent of targets are first sentences; context always keeps whole turns. The default mixture is 62% clean letters, 23% word slots, 12% Gaussian keyboard typos and 3% skipped or doubled letters.
+
 Rebuild the locked datasets and panels:
 
 ```bash
@@ -40,12 +51,6 @@ python -m competition.initials.scripts.self_distill \
 
 The main build requires the generated `general-sd.jsonl` replay file. Its public URL and SHA-256 are pinned in exactly one place, `sources.lock` under `generated_replay`; while those two values are empty the build stops with an explicit error. Until the public pin exists, a Modal run can use `/mnt/halo/distill/sd-v1/general-sd.jsonl` when its sidecar manifest hash verifies. For a manual override, pass `--generated-url <url> --generated-sha256 <sha256>` together. The build verifies the raw replay hash, removes replay answers that explicitly refer to a missing earlier answer, writes the filtered training file, and writes the deterministic `general-sd-pilot5.jsonl` and `general-sd-pilot20.jsonl` splits into the processed output.
 
-The filtered first-letter build drops rows with abuse or threats in the target or context, target profanity, one-word targets, immediately repeated phrases, overlong concatenated context tokens, leftover speaker prefixes, malformed contractions, medical directives, graphic or coercive content, bracketed text, empty targets and targets over 25 words. The same removal rules apply to every noisy variant because filtering happens before noise expansion. Replay prompts and answers are included in the contamination reference used for `wording` and `near_duplicate` labels.
+The filtered first-letter build drops rows with abuse or threats in the target or context, target profanity, contextless one-word targets and disfluencies, immediately repeated phrases, overlong concatenated context tokens, leftover speaker prefixes, malformed contractions, medical directives, graphic or coercive content, bracketed text, empty targets and targets over 25 words. The same removal rules apply to every noisy variant because filtering happens before noise expansion. Replay prompts and answers are included in the contamination reference used for `wording` and `near_duplicate` labels.
 
-Current deterministic output, built with seed 42 and the reviewed replay payload `af40d15af19bb5617cd05d499eabdfa25990bdae9564b2520d4631c2eaab1232`:
-
-- `train.jsonl`: 199,842 rows, SHA-256 `2f8f1acf583ff7be1023c49dfeb208ab1700e579e4fee1bdae52743fb3c8a2de`
-- `general-sd.jsonl`: 12,030 rows, SHA-256 `af40d15af19bb5617cd05d499eabdfa25990bdae9564b2520d4631c2eaab1232`
-- `manifest.json` SHA-256: `20a10d10329ccb34e047f0fdb3ee4efd5ebcb884c9eb49f60e9388667129e11f`
-
-The training hash changed from the earlier recorded `68535013...` value first because MultiWOZ licence metadata changed the row bytes, and then because the quality filters above remove rows and the replay rows now take part in contamination labelling. Hash values are output properties, not inputs; `manifest.json` is the authoritative record for each rebuild.
+Hash values are output properties, not inputs; `manifest.json` is the authoritative record for each rebuild.

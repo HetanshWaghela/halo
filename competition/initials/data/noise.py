@@ -116,3 +116,41 @@ def apply_error_rate(letters: str, rate: float, rng: random.Random) -> str:
         elif action == "doubled":
             output.extend((token, token))
     return " ".join(output)
+
+
+KEYBOARD_ROWS = ("qwertyuiop", "asdfghjkl!", "zxcvbnm,.?")
+KEYBOARD_CENTERS = {
+    key: (column + 0.5, row + 0.5) for row, keys in enumerate(KEYBOARD_ROWS) for column, key in enumerate(keys)
+}
+
+
+def keyboard_key(key: str, rng: random.Random, sigma: float = 0.3) -> str:
+    """Sample one keypress on the published 30-key rectangular grid."""
+    center = KEYBOARD_CENTERS.get(key)
+    if center is None:
+        return key
+    x = rng.gauss(center[0], sigma)
+    y = rng.gauss(center[1], sigma)
+    return min(
+        KEYBOARD_CENTERS,
+        key=lambda candidate: (KEYBOARD_CENTERS[candidate][0] - x) ** 2 + (KEYBOARD_CENTERS[candidate][1] - y) ** 2,
+    )
+
+
+def apply_keyboard_noise(letters: str, rng: random.Random, sigma: float = 0.3) -> str:
+    return " ".join(keyboard_key(token, rng, sigma) if len(token) == 1 else token for token in letters.split())
+
+
+def apply_count_noise(letters: str, kind: str, rng: random.Random) -> str:
+    tokens = letters.split()
+    positions = _letter_positions(tokens)
+    if not positions:
+        return letters
+    index = rng.choice(positions)
+    if kind == "skipped":
+        del tokens[index]
+    elif kind == "doubled":
+        tokens.insert(index + 1, tokens[index])
+    else:
+        raise ValueError(f"unknown count noise kind {kind!r}")
+    return " ".join(tokens)

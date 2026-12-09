@@ -1,6 +1,6 @@
 import unittest
 
-from competition.initials.common.letters import letters_for
+from competition.initials.common.letters import letters_for, slot_units, slots_match
 
 CASES = [
     ("I have to go to the bathroom.", "i h t g t t b"),
@@ -57,6 +57,22 @@ class LettersTest(unittest.TestCase):
             if actual != expected:
                 failures.append((sentence, expected, actual))
         self.assertEqual([], failures)
+
+    def test_slots_match_contractions_numbers_and_punctuation(self) -> None:
+        self.assertEqual(
+            slot_units("I can't pay 20.50, please."), ["I", "can", "t", "pay", "20", ".", "50", ",", "please"]
+        )
+        self.assertTrue(slots_match("I can't pay 20.50, please.", "i ca t p 20 . 50 , p"))
+        self.assertTrue(slots_match("Room 101 is ready.", "r 101 i rea"))
+        self.assertTrue(slots_match("OK, but be quick.", "o , b be q"))
+        self.assertFalse(slots_match("OK, but be quick.", "o , b ba q"))
+        self.assertTrue(slots_match("Room 101 is ready.", "r 10 i r"))
+        self.assertFalse(slots_match("OK, but be quick.", "o . b b q"))
+        self.assertFalse(slots_match("I can't go.", "i c t g g"))
+
+    def test_single_letter_slots_match_letter_rule(self) -> None:
+        for sentence, expected in CASES:
+            self.assertTrue(slots_match(sentence, expected))
 
 
 if __name__ == "__main__":
