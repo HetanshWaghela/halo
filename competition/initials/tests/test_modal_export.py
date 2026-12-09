@@ -89,3 +89,11 @@ class ModalExportTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class ParityFileTest(unittest.TestCase):
+    def test_q4_keeps_its_folder_and_others_get_their_own(self):
+        self.assertEqual(modal_export.parity_dir_name("model-q4_k_m.gguf"), "parity")
+        self.assertEqual(modal_export.parity_dir_name("model-q5_k_m.gguf"), "parity-q5_k_m")
+        self.assertEqual(modal_export.parity_dir_name("model-f16.gguf"), "parity-f16")
+        self.assertEqual(modal_export.GGUF_FILES, {"model-f16.gguf", "model-q4_k_m.gguf", "model-q5_k_m.gguf"})

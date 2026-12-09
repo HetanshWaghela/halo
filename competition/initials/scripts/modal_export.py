@@ -239,9 +239,20 @@ def convert(adapter: str, run_name: str, commit: str, digest: str) -> dict[str, 
         volume.commit()
 
 
+DEFAULT_GGUF = "model-q4_k_m.gguf"
+GGUF_FILES = {"model-f16.gguf", "model-q4_k_m.gguf", "model-q5_k_m.gguf"}
+
+
+def parity_dir_name(gguf_name: str) -> str:
+    """Keep the Q4_K_M results where they have always been; other files get their own folder."""
+    if gguf_name == DEFAULT_GGUF:
+        return "parity"
+    return "parity-" + gguf_name.removeprefix("model-").removesuffix(".gguf")
+
+
 @app.function(image=serve_image, gpu="H100", volumes={"/mnt/halo": volume}, timeout=2 * 60 * 60)
-def parity(run_name: str, commit: str, digest: str) -> dict[str, Any]:
-    """Serve the merged BF16 model and the Q4_K_M GGUF, then compare exact@3 on the first dev turns."""
+def parity(run_name: str, commit: str, digest: str, gguf_name: str = DEFAULT_GGUF) -> dict[str, Any]:
+    """Serve the merged BF16 model and one GGUF file, then compare exact@3 on the first dev turns."""
     start = time.time()
     for subdir in ("hf", "tmp", "billing"):
         (VOLUME_ROOT / subdir).mkdir(parents=True, exist_ok=True)
@@ -249,7 +260,9 @@ def parity(run_name: str, commit: str, digest: str) -> dict[str, Any]:
     run_name = clean_name(run_name, "run name")
     output_dir = EXPORT_ROOT / run_name
     merged_dir = output_dir / "merged"
-    gguf_path = output_dir / "model-q4_k_m.gguf"
+    if gguf_name not in GGUF_FILES:
+        raise ValueError(f"gguf must be one of {sorted(GGUF_FILES)}")
+    gguf_path = output_dir / gguf_name
     if not merged_dir.is_dir():
         raise FileNotFoundError(f"merged model not found under {merged_dir}; run the convert step first")
     if not gguf_path.is_file():
@@ -264,7 +277,7 @@ def parity(run_name: str, commit: str, digest: str) -> dict[str, Any]:
     try:
         modal_serve.rebuild_data(output_dir / "setup")
         panel = modal_serve.panel_input("dev")
-        parity_dir = output_dir / "parity"
+        parity_dir = output_dir / parity_dir_name(gguf_name)
         parity_dir.mkdir(parents=True, exist_ok=True)
         vllm_port = free_port()
         gguf_port = free_port()
@@ -318,14 +331,16 @@ def parity(run_name: str, commit: str, digest: str) -> dict[str, Any]:
             "commit": commit,
             "image_digest": digest,
             "llama_cpp_commit": LLAMA_CPP_COMMIT,
+            "gguf_file": gguf_name,
             "seed": SEED,
             "dev_input": {"path": str(panel["path"]), "sha256": panel["sha256"]},
             "parity": parity_summary,
             "artifacts": rows,
             "billed_seconds": billed,
         }
-        write_json(output_dir / "export-summary.json", document)
-        (output_dir / "parity-table.txt").write_text(parity_table(document), encoding="utf-8")
+        summary_dir = output_dir if gguf_name == DEFAULT_GGUF else parity_dir
+        write_json(summary_dir / "export-summary.json", document)
+        (summary_dir / "parity-table.txt").write_text(parity_table(document), encoding="utf-8")
         billing_record(
             "export-parity",
             run_name,
@@ -366,6 +381,7 @@ def main(
     adapter: str = "/mnt/halo/checkpoints/2a2dabedd5bf/initials-main-lr1/checkpoint-13241",
     run_name: str = "export-test",
     mode: str = "all",
+    gguf: str = DEFAULT_GGUF,
 ) -> None:
     commit = modal_serve.repo_commit()
     if mode in ("all", "convert"):
@@ -373,7 +389,7 @@ def main(
         for row in document["artifacts"]:
             print(f"{row['file']} bytes={row['bytes']} sha256={row['sha256']}")
     if mode in ("all", "parity"):
-        document = parity.remote(run_name, commit, modal_serve.image_digest())
+        document = parity.remote(run_name, commit, modal_serve.image_digest(), gguf)
         print_export_summary(document)
         return
     if mode not in ("all", "convert", "parity"):
