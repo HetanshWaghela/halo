@@ -9,7 +9,8 @@ import urllib.request
 from pathlib import Path
 from typing import Any
 
-from .jsonl import read_jsonl, sha256_file, write_json
+from .jsonl import read_jsonl, sha256_file, write_json, write_jsonl
+from .panels import tm1_paper_rows, turk_dialogue_rows
 
 
 def _entries(document: dict[str, Any], source: Path) -> list[dict[str, Any]]:
@@ -32,7 +33,7 @@ def _entries(document: dict[str, Any], source: Path) -> list[dict[str, Any]]:
 
 def _download(url: str, target: Path, expected_sha256: str) -> None:
     temporary = target.with_suffix(target.suffix + ".download")
-    request = urllib.request.Request(url)
+    request = urllib.request.Request(url, headers={"User-Agent": "halo-evaluation-prepare/1.0"})
     with urllib.request.urlopen(request, timeout=120.0) as response, open(temporary, "wb") as handle:
         shutil.copyfileobj(response, handle, length=1024 * 1024)
     actual = sha256_file(temporary)
@@ -88,16 +89,26 @@ def prepare(manifest_path: Path, cache: Path, only_splits: set[str] | None = Non
     splits: dict[str, Any] = {}
     actions: dict[str, str] = {}
     aliases = {"taskmaster1-test": "public-v1"}
+    tm1_source: Path | None = None
+    requested = set(only_splits or ())
     for entry in _entries(document, manifest_path):
         split = str(entry["split"])
         if only_splits:
-            if split not in only_splits and aliases.get(split) not in only_splits:
+            dependency = "tm1-paper" in requested and split == "taskmaster1-test"
+            if split not in only_splits and aliases.get(split) not in only_splits and not dependency:
                 continue
         elif split == "train" or split.startswith("pilot-"):
             continue
+        source_split = split
         split = aliases.get(split, split)
         target = inputs_dir / f"{split}.jsonl"
-        action = _copy_or_download(entry, target, manifest_path.parent)
+        if entry.get("format") == "turk-dialogues":
+            raw_target = cache / "sources" / "turk-dialogues.txt"
+            action = _copy_or_download(entry, raw_target, manifest_path.parent)
+            rows_out = turk_dialogue_rows(raw_target.read_text(encoding="utf-8"), str(entry.get("license", "")))
+            write_jsonl(target, rows_out)
+        else:
+            action = _copy_or_download(entry, target, manifest_path.parent)
         rows = _validate_rows(target)
         actual = sha256_file(target)
         splits[split] = {
@@ -108,9 +119,48 @@ def prepare(manifest_path: Path, cache: Path, only_splits: set[str] | None = Non
             "license": str(entry.get("license", "")),
             "source": str(entry.get("url") or entry.get("path") or ""),
         }
+        if entry.get("format"):
+            splits[split]["format"] = str(entry["format"])
+            splits[split]["source_sha256"] = sha256_file(cache / "sources" / "turk-dialogues.txt")
         actions[split] = action
+        if source_split == "taskmaster1-test":
+            tm1_source = target
+    if tm1_source is not None and (only_splits is None or "tm1-paper" in requested):
+        target = inputs_dir / "tm1-paper.jsonl"
+        rows_out = tm1_paper_rows(read_jsonl(tm1_source))
+        write_jsonl(target, rows_out)
+        rows = _validate_rows(target)
+        actual = sha256_file(target)
+        splits["tm1-paper"] = {
+            "path": str(target),
+            "sha256": actual,
+            "bytes": target.stat().st_size,
+            "rows": rows,
+            "license": "CC-BY-4.0",
+            "source": str(tm1_source),
+            "format": "tm1-paper",
+            "source_sha256": sha256_file(tm1_source),
+        }
+        actions["tm1-paper"] = "built"
+        if (
+            only_splits
+            and "tm1-paper" in requested
+            and "public-v1" not in requested
+            and "taskmaster1-test" not in requested
+        ):
+            splits.pop("public-v1", None)
+            actions.pop("public-v1", None)
+    prepared_path = cache / "prepared.json"
+    if prepared_path.is_file():
+        existing = json.loads(prepared_path.read_text(encoding="utf-8"))
+        for split, data in (existing.get("splits") or {}).items():
+            if split in splits or not isinstance(data, dict):
+                continue
+            path = Path(str(data.get("path", "")))
+            if path.is_file() and sha256_file(path) == data.get("sha256"):
+                splits[split] = data
     prepared = {"schema": 1, "splits": splits}
-    write_json(cache / "prepared.json", prepared)
+    write_json(prepared_path, prepared)
     return {"prepared": prepared, "actions": actions}
 
 
@@ -124,7 +174,9 @@ def main() -> None:
     args = parser.parse_args()
     result = prepare(args.manifest, args.cache, set(args.splits) if args.splits else None)
     for split, data in sorted(result["prepared"]["splits"].items()):
-        print(f"{split}: {data['rows']} rows sha256={data['sha256']} ({result['actions'][split]})")
+        print(
+            f"{split}: {data['rows']} rows sha256={data['sha256']} ({result['actions'].get(split, 'previously prepared')})"
+        )
     print(f"wrote {args.cache / 'prepared.json'}")
 
 

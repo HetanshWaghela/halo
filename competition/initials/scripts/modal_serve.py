@@ -12,7 +12,8 @@ import sys
 import time
 import urllib.error
 import urllib.request
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -25,7 +26,7 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from competition.initials.evaluation.decoding import parse_decode_mode  # noqa: E402
-from competition.initials.evaluation.jsonl import write_json  # noqa: E402
+from competition.initials.evaluation.jsonl import sha256_file, write_json  # noqa: E402
 from competition.initials.evaluation.server import free_port  # noqa: E402
 from competition.initials.scripts import pick_checkpoint  # noqa: E402
 
@@ -61,14 +62,375 @@ GENERAL_PROMPTS = Path("/workspace/competition/initials/data/general_prompts.jso
 DATA_PYTHON_DEPS = DATA_CACHE / "python-deps"
 DATA_PYTHON_REQUIREMENTS = ("pyarrow==24.0.0", "jinja2==3.1.6", "markupsafe==3.0.3")
 RESULTS_ROOT = VOLUME_ROOT / "results"
+PREPARED_EVAL_CACHE = DATA_CACHE / "eval-prepared"
+GENERATED_REPLAY = VOLUME_ROOT / "distill" / "sd-v1" / "general-sd.jsonl"
+TURK_MANIFEST = Path("/workspace/competition/initials/evaluation/turk.manifest.json")
 PANEL_KEYS = {
     "dev": "dev",
     "tm1": "taskmaster1-test",
+    "tm1-paper": "tm1-paper",
     "tm3": "taskmaster3-test",
     "imagine-test": "imagine-test",
     "spanish": "spanish-original-test",
+    "turk": "turk",
 }
 EXACT_METRICS = ("exact_words@1", "exact_words@3", "exact_words@5")
+PROCESSED_CACHE_ROOT = VOLUME_ROOT / "processed-cache"
+VLLM_CACHE_VOLUME = VOLUME_ROOT / "vllm-cache"
+REPEAT_SEEDS = (42, 17, 73)
+VLLM_LORA_RANKS = (64, 128, 256, 320, 512)
+DATA_INPUT_FILES = (
+    "competition/initials/common/letters.py",
+    "competition/initials/common/prompt.py",
+    "competition/initials/evaluation/jsonl.py",
+    "competition/initials/data/build.py",
+    "competition/initials/data/dialogues.py",
+    "competition/initials/data/distill_split.py",
+    "competition/initials/data/general.py",
+    "competition/initials/data/general_prompts.jsonl",
+    "competition/initials/data/noise.py",
+    "competition/initials/data/sources.lock",
+    "competition/initials/data/spanish/build.py",
+    "competition/initials/data/spanish/sources.lock",
+)
+GRID_PASS_THROUGH = {
+    "decode": "decode",
+    "row-limit": "row_limit",
+    "wording": "wording",
+    "draws": "draws",
+    "temperature": "temperature",
+    "top-k": "top_k",
+    "top-p": "top_p",
+    "prompt-variant": "prompt_variant",
+    "repair-words": "repair_words",
+}
+GRID_ENTRY_KEYS = {"model", "panels", "general", "repeats", *GRID_PASS_THROUGH}
+
+
+@dataclass(frozen=True)
+class EvaluationOptions:
+    decode: str = "free"
+    row_limit: int | None = None
+    wording: str = ""
+    draws: int = 8
+    temperature: float = 0.7
+    top_k: int = 0
+    top_p: float = 0.9
+    prompt_variant: str = "plain"
+    repair_words: int = 0
+
+
+def print_timing(stage: str, start: float) -> float:
+    elapsed = time.monotonic() - start
+    print(f"timing stage={stage} seconds={elapsed:.3f}", flush=True)
+    return elapsed
+
+
+def validate_evaluation_options(options: EvaluationOptions) -> EvaluationOptions:
+    parse_decode_mode(options.decode)
+    if options.row_limit is not None and (
+        not isinstance(options.row_limit, int) or isinstance(options.row_limit, bool) or options.row_limit < 1
+    ):
+        raise ValueError("row_limit must be a positive integer")
+    if not isinstance(options.wording, str):
+        raise ValueError("wording must be a string")
+    if not isinstance(options.draws, int) or isinstance(options.draws, bool) or options.draws < 1:
+        raise ValueError("draws must be a positive integer")
+    if not isinstance(options.temperature, int | float) or isinstance(options.temperature, bool):
+        raise ValueError("temperature must be a number")
+    if float(options.temperature) < 0.0:
+        raise ValueError("temperature must not be negative")
+    if not isinstance(options.top_k, int) or isinstance(options.top_k, bool) or options.top_k < 0:
+        raise ValueError("top_k must be a non-negative integer")
+    if not isinstance(options.top_p, int | float) or isinstance(options.top_p, bool):
+        raise ValueError("top_p must be a number")
+    if not 0.0 < float(options.top_p) <= 1.0:
+        raise ValueError("top_p must be greater than 0 and at most 1")
+    if options.prompt_variant not in {"plain", "instructed"}:
+        raise ValueError("prompt_variant must be plain or instructed")
+    if options.repair_words not in {0, 1, 2}:
+        raise ValueError("repair_words must be 0, 1 or 2")
+    return options
+
+
+def number_tag(value: float) -> str:
+    return format(value, ".12g")
+
+
+def result_tag(spec: dict[str, Any], options: EvaluationOptions, seed: int = SEED) -> str:
+    parts = [spec["tag"]]
+    if options.decode != "free":
+        parts.append(options.decode)
+    if options.row_limit is not None:
+        parts.append(f"rows{options.row_limit}")
+    if options.wording:
+        parts.append(f"wording-{options.wording}")
+    if options.draws != 8:
+        parts.append(f"draws{options.draws}")
+    if float(options.temperature) != 0.7:
+        parts.append(f"temperature{number_tag(float(options.temperature))}")
+    if options.top_k:
+        parts.append(f"topk{options.top_k}")
+    if float(options.top_p) != 0.9:
+        parts.append(f"topp{number_tag(float(options.top_p))}")
+    if options.prompt_variant != "plain":
+        parts.append(f"prompt-{options.prompt_variant}")
+    if options.repair_words:
+        parts.append(f"repair{options.repair_words}")
+    if seed != SEED:
+        parts.append(f"seed{seed}")
+    return clean_name("-".join(parts), "result tag")
+
+
+def workspace_root() -> Path:
+    mounted = Path("/workspace/competition/initials")
+    return Path("/workspace") if mounted.is_dir() else REPO_ROOT
+
+
+def data_input_fingerprint(root: Path) -> str:
+    entries = {}
+    for relative in DATA_INPUT_FILES:
+        path = root / relative
+        if not path.is_file():
+            raise FileNotFoundError(f"data input is missing: {path}")
+        entries[relative] = sha256_file(path)
+    entries["/mnt/halo/distill/sd-v1/general-sd.jsonl"] = (
+        sha256_file(GENERATED_REPLAY) if GENERATED_REPLAY.is_file() else "absent"
+    )
+    payload = json.dumps(entries, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+
+def data_cache_key(commit: str, root: Path) -> tuple[str, str]:
+    lock_path = root / "competition/initials/data/sources.lock"
+    lock_hash = sha256_file(lock_path)
+    return f"{clean_name(commit, 'commit')}-{lock_hash}", lock_hash
+
+
+def processed_output_error(processed_dir: Path) -> str | None:
+    manifest_path = processed_dir / "manifest.json"
+    if not manifest_path.is_file():
+        return f"missing {manifest_path}"
+    try:
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as error:
+        return f"unreadable {manifest_path}: {error}"
+    for section in ("splits", "artifacts"):
+        values = manifest.get(section, {})
+        if not isinstance(values, dict):
+            return f"manifest section {section} is not an object"
+        for name, info in sorted(values.items()):
+            if not isinstance(info, dict) or not info.get("path") or not info.get("sha256"):
+                return f"manifest entry {section}.{name} is incomplete"
+            path = processed_dir / str(info["path"])
+            if not path.is_file():
+                return f"missing {path}"
+            if "bytes" in info and path.stat().st_size != int(info["bytes"]):
+                return f"size mismatch for {path}"
+            actual = sha256_file(path)
+            if actual != str(info["sha256"]):
+                return f"hash mismatch for {path}: expected {info['sha256']}, got {actual}"
+    return None
+
+
+def read_cache_metadata(cache_dir: Path) -> dict[str, Any] | None:
+    path = cache_dir / "cache-metadata.json"
+    if not path.is_file():
+        return None
+    try:
+        value = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return None
+    return value if isinstance(value, dict) else None
+
+
+def processed_cache_status(cache_dir: Path, commit: str, fingerprint: str) -> tuple[bool, str]:
+    metadata = read_cache_metadata(cache_dir)
+    if metadata is None:
+        return False, "missing-metadata"
+    if metadata.get("commit") != commit:
+        return False, "commit-mismatch"
+    if metadata.get("input_fingerprint") != fingerprint:
+        return False, "input-fingerprint-mismatch"
+    manifest_path = cache_dir / "processed" / "manifest.json"
+    if not manifest_path.is_file() or sha256_file(manifest_path) != metadata.get("manifest_sha256"):
+        return False, "manifest-hash-mismatch"
+    error = processed_output_error(cache_dir / "processed")
+    if error:
+        return False, error
+    return True, "hit"
+
+
+def unique_name() -> str:
+    return clean_name(f"{socket.gethostname()}-{os.getpid()}-{time.time_ns()}", "unique name")
+
+
+def publish_cache(staging: Path, cache_dir: Path) -> bool:
+    try:
+        staging.rename(cache_dir)
+        return True
+    except OSError:
+        if not cache_dir.is_dir():
+            raise
+    if cache_dir.is_dir() and staging.exists():
+        shutil.rmtree(staging)
+    return False
+
+
+def copy_tree_atomic(source: Path, target: Path) -> dict[str, int]:
+    copied_files = 0
+    copied_bytes = 0
+    if not source.exists():
+        return {"files": 0, "bytes": 0}
+    for path in sorted(item for item in source.rglob("*") if item.is_file() and ".copy-" not in item.name):
+        relative = path.relative_to(source)
+        destination = target / relative
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        if (
+            destination.is_file()
+            and destination.stat().st_size == path.stat().st_size
+            and sha256_file(destination) == sha256_file(path)
+        ):
+            continue
+        temporary = destination.with_name(destination.name + ".copy-" + unique_name())
+        shutil.copyfile(path, temporary)
+        os.replace(temporary, destination)
+        copied_files += 1
+        copied_bytes += path.stat().st_size
+    return {"files": copied_files, "bytes": copied_bytes}
+
+
+def compile_cache_env(session_root: Path) -> dict[str, str]:
+    return {
+        "VLLM_CACHE_ROOT": str(session_root / "vllm"),
+        "TORCHINDUCTOR_CACHE_DIR": str(session_root / "torchinductor"),
+        "TRITON_CACHE_DIR": str(session_root / "triton"),
+    }
+
+
+def adapter_rank(path: Path) -> int:
+    config_path = path / "adapter_config.json"
+    if not config_path.is_file():
+        raise FileNotFoundError(f"adapter_config.json not found under {path}")
+    try:
+        config = json.loads(config_path.read_text(encoding="utf-8"))
+    except json.JSONDecodeError as error:
+        raise ValueError(f"adapter config is not valid JSON: {config_path}") from error
+    rank = config.get("r")
+    if not isinstance(rank, int) or rank < 1:
+        raise ValueError(f"adapter config has no positive integer r field: {config_path}")
+    return rank
+
+
+def repeat_seed(index: int) -> int:
+    if index < len(REPEAT_SEEDS):
+        return REPEAT_SEEDS[index]
+    digest = hashlib.sha256(f"initials-repeat-seed:{index}".encode()).hexdigest()
+    return int(digest[:8], 16)
+
+
+def parse_grid_entry(value: Any, index: int) -> dict[str, Any]:
+    if not isinstance(value, dict):
+        raise ValueError(f"grid entry {index} must be an object")
+    unknown = sorted(set(value) - GRID_ENTRY_KEYS)
+    if unknown:
+        raise ValueError(f"grid entry {index} has unknown options {unknown}")
+    model = value.get("model")
+    if not isinstance(model, str) or not model.strip():
+        raise ValueError(f"grid entry {index} needs a non-empty model")
+    if "panels" not in value:
+        raise ValueError(f"grid entry {index} needs panels")
+    panels_value = value["panels"]
+    if isinstance(panels_value, list) and not all(isinstance(panel, str) for panel in panels_value):
+        raise ValueError(f"grid entry {index} panels must be strings")
+    panels = parse_panels(panels_value)
+    general = value.get("general", True)
+    if not isinstance(general, bool):
+        raise ValueError(f"grid entry {index} general must be true or false")
+    repeats = value.get("repeats", 1)
+    if not isinstance(repeats, int) or isinstance(repeats, bool) or repeats < 1:
+        raise ValueError(f"grid entry {index} repeats must be a positive integer")
+    options = {}
+    for json_key, field in GRID_PASS_THROUGH.items():
+        if json_key in value:
+            options[field] = value[json_key]
+    normalized = validate_evaluation_options(EvaluationOptions(**options))
+    return {
+        "model": model.strip(),
+        "panels": panels,
+        "general": general,
+        "repeats": repeats,
+        "options": dict(vars(normalized)),
+    }
+
+
+def parse_grid_document(document: Any) -> list[dict[str, Any]]:
+    if not isinstance(document, dict):
+        raise ValueError("grid file must contain a JSON object")
+    unknown = sorted(set(document) - {"schema", "runs"})
+    if unknown:
+        raise ValueError(f"grid file has unknown fields {unknown}")
+    if document.get("schema", 1) != 1:
+        raise ValueError("grid schema must be 1")
+    runs = document.get("runs")
+    if not isinstance(runs, list) or not runs:
+        raise ValueError("grid file needs a non-empty runs list")
+    entries = [parse_grid_entry(value, index + 1) for index, value in enumerate(runs)]
+    expand_grid_entries(entries)
+    return entries
+
+
+def load_grid(path: Path) -> list[dict[str, Any]]:
+    try:
+        document = json.loads(path.read_text(encoding="utf-8"))
+    except json.JSONDecodeError as error:
+        raise ValueError(f"grid file is not valid JSON: {path}: {error}") from error
+    return parse_grid_document(document)
+
+
+def expand_grid_entries(entries: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    expanded = []
+    seen_tags = {}
+    for entry_index, entry in enumerate(entries, 1):
+        options = validate_evaluation_options(EvaluationOptions(**entry["options"]))
+        spec = resolve_model(entry["model"])
+        for repeat_index in range(entry["repeats"]):
+            seed = repeat_seed(repeat_index)
+            tag = result_tag(spec, options, seed)
+            if tag in seen_tags:
+                raise ValueError(f"duplicate result tag {tag!r} in grid entries {seen_tags[tag]} and {entry_index}")
+            seen_tags[tag] = entry_index
+            expanded.append(
+                {
+                    **entry,
+                    "entry_index": entry_index,
+                    "repeat_index": repeat_index,
+                    "repeat_number": repeat_index + 1,
+                    "seed": seed,
+                    "output_tag": tag,
+                }
+            )
+    return expanded
+
+
+def grid_adapters(expanded: list[dict[str, Any]]) -> tuple[list[tuple[str, Path]], int]:
+    adapters: list[tuple[str, Path]] = []
+    paths_by_name: dict[str, Path] = {}
+    seen_paths = set()
+    max_rank = 64
+    for entry in expanded:
+        spec = resolve_model(entry["model"])
+        if spec["adapter"] is None or spec["adapter"] in seen_paths:
+            continue
+        seen_paths.add(spec["adapter"])
+        rank = adapter_rank(spec["adapter"])
+        max_rank = max(max_rank, rank)
+        name = spec["tag"]
+        if name in paths_by_name and paths_by_name[name] != spec["adapter"]:
+            raise ValueError(f"duplicate adapter tag {name!r} for {paths_by_name[name]} and {spec['adapter']}")
+        paths_by_name[name] = spec["adapter"]
+        adapters.append((name, spec["adapter"]))
+    return adapters, max_rank
 
 
 def repo_commit() -> str:
@@ -147,13 +509,22 @@ def resolve_model(value: str) -> dict[str, Any]:
     return {
         "kind": "adapter",
         "tag": model_tag(adapter),
-        "served_model": "adapter",
+        "served_model": model_tag(adapter),
         "adapter": adapter,
         "spec": value,
     }
 
 
-def vllm_launch_command(port: int, adapters: list[tuple[str, Path]] | None = None) -> list[str]:
+def supported_lora_rank(rank: int) -> int:
+    for supported in VLLM_LORA_RANKS:
+        if rank <= supported:
+            return supported
+    raise ValueError(f"adapter rank {rank} exceeds vLLM's largest supported LoRA rank 512")
+
+
+def vllm_launch_command(
+    port: int, adapters: list[tuple[str, Path]] | None = None, max_lora_rank: int = 64
+) -> list[str]:
     command = [
         "vllm",
         "serve",
@@ -167,7 +538,13 @@ def vllm_launch_command(port: int, adapters: list[tuple[str, Path]] | None = Non
     ]
     if adapters:
         modules = [f"{name}={path}" for name, path in adapters]
-        command += ["--enable-lora", "--lora-modules", *modules, "--max-lora-rank", "64"]
+        command += [
+            "--enable-lora",
+            "--lora-modules",
+            *modules,
+            "--max-lora-rank",
+            str(supported_lora_rank(max_lora_rank)),
+        ]
         command += ["--max-loras", str(len(adapters))]
     command += ["--enable-auto-tool-choice", "--tool-call-parser", "gemma4"]
     return command
@@ -190,26 +567,47 @@ def wait_for_health(url: str, process: subprocess.Popen[Any], timeout: float = 1
 
 
 @contextmanager
-def vllm_server(adapters: list[tuple[str, Path]], log_path: Path):
+def vllm_server(adapters: list[tuple[str, Path]], log_path: Path, max_lora_rank: int = 64):
     port = free_port()
-    command = vllm_launch_command(port, adapters)
+    command = vllm_launch_command(port, adapters, max_lora_rank=max_lora_rank)
     log_path.parent.mkdir(parents=True, exist_ok=True)
+    shared_cache = VLLM_CACHE_VOLUME / "shared"
+    session_cache = VLLM_CACHE_VOLUME / "sessions" / unique_name()
+    seed_start = time.monotonic()
+    seeded = copy_tree_atomic(shared_cache, session_cache)
+    print(
+        f"compile-cache-seed files={seeded['files']} bytes={seeded['bytes']} "
+        f"seconds={time.monotonic() - seed_start:.3f}",
+        flush=True,
+    )
     env = os.environ.copy()
     env["PYTHONPATH"] = SERVE_PYTHONPATH
+    env.update(compile_cache_env(session_cache))
     print("command=" + " ".join(command), flush=True)
-    with open(log_path, "wb") as log:
-        process = subprocess.Popen(command, cwd="/workspace", stdout=log, stderr=subprocess.STDOUT, env=env)
-        url = f"http://127.0.0.1:{port}"
-        try:
-            wait_for_health(url, process)
-            yield url
-        finally:
-            process.terminate()
+    try:
+        with open(log_path, "wb") as log:
+            process = subprocess.Popen(command, cwd="/workspace", stdout=log, stderr=subprocess.STDOUT, env=env)
+            url = f"http://127.0.0.1:{port}"
             try:
-                process.wait(timeout=30.0)
-            except subprocess.TimeoutExpired:
-                process.kill()
-                process.wait(timeout=10.0)
+                wait_for_health(url, process)
+                yield url
+            finally:
+                process.terminate()
+                try:
+                    process.wait(timeout=30.0)
+                except subprocess.TimeoutExpired:
+                    process.kill()
+                    process.wait(timeout=10.0)
+    finally:
+        merge_start = time.monotonic()
+        merged = copy_tree_atomic(session_cache, shared_cache)
+        print(
+            f"compile-cache-merge files={merged['files']} bytes={merged['bytes']} "
+            f"seconds={time.monotonic() - merge_start:.3f}",
+            flush=True,
+        )
+        if session_cache.exists():
+            shutil.rmtree(session_cache)
 
 
 def subprocess_env() -> dict[str, str]:
@@ -284,7 +682,16 @@ def require_success(result: subprocess.CompletedProcess, label: str) -> None:
         raise RuntimeError(f"{label} exited {result.returncode}")
 
 
-def data_build_commands(spanish: bool = False) -> list[tuple[list[str], str]]:
+def spanish_build_command() -> list[str]:
+    return [
+        "python",
+        "competition/initials/data/spanish/build.py",
+        "--cache",
+        str(DATA_CACHE),
+    ]
+
+
+def data_build_commands(spanish: bool = False, output_dir: Path = PROCESSED_DIR) -> list[tuple[list[str], str]]:
     commands = [
         (
             [
@@ -294,36 +701,144 @@ def data_build_commands(spanish: bool = False) -> list[tuple[list[str], str]]:
                 "--cache",
                 str(DATA_CACHE),
                 "--output",
-                str(PROCESSED_DIR),
+                str(output_dir),
             ],
             "data-build",
         )
     ]
     if spanish:
-        commands.append(
-            (
-                [
-                    "python",
-                    "competition/initials/data/spanish/build.py",
-                    "--cache",
-                    str(DATA_CACHE),
-                ],
-                "spanish-build",
-            )
-        )
+        commands.append((spanish_build_command(), "spanish-build"))
     return commands
 
 
-def rebuild_data(log_dir: Path, spanish: bool = False) -> None:
+def rebuild_data(log_dir: Path, spanish: bool = False, output_dir: Path = PROCESSED_DIR) -> None:
     ensure_data_python(log_dir)
-    for command, name in data_build_commands(spanish):
+    for command, name in data_build_commands(spanish, output_dir):
         require_success(run_logged(command, log_dir / name), name)
+
+
+def spanish_output_error(cache_dir: Path = DATA_CACHE) -> str | None:
+    manifest_path = cache_dir / "spanish" / "manifest.json"
+    if not manifest_path.is_file():
+        return f"missing {manifest_path}"
+    try:
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as error:
+        return f"unreadable {manifest_path}: {error}"
+    outputs = manifest.get("outputs", {})
+    for name in ("test", "trigram_train"):
+        info = outputs.get(name)
+        if not isinstance(info, dict) or not info.get("path") or not info.get("sha256"):
+            return f"Spanish manifest output {name} is incomplete"
+        path = cache_dir / "spanish" / str(info["path"])
+        if not path.is_file():
+            return f"missing {path}"
+        if "bytes" in info and path.stat().st_size != int(info["bytes"]):
+            return f"size mismatch for {path}"
+        actual = sha256_file(path)
+        if actual != str(info["sha256"]):
+            return f"hash mismatch for {path}: expected {info['sha256']}, got {actual}"
+    return None
+
+
+def ensure_spanish_data(log_dir: Path) -> None:
+    error = spanish_output_error()
+    if error is None:
+        print("spanish_data_status=hit", flush=True)
+        return
+    print(f"spanish_data_status=miss reason={error}", flush=True)
+    ensure_data_python(log_dir)
+    require_success(run_logged(spanish_build_command(), log_dir / "spanish-build"), "spanish data build")
+    error = spanish_output_error()
+    if error is not None:
+        raise RuntimeError(f"freshly built Spanish data failed verification: {error}")
+
+
+def prepare_processed_data(commit: str, log_dir: Path, spanish: bool = False) -> Path:
+    data_start = time.monotonic()
+    root = workspace_root()
+    key, lock_hash = data_cache_key(commit, root)
+    fingerprint = data_input_fingerprint(root)
+    cache_dir = PROCESSED_CACHE_ROOT / key
+    check_start = time.monotonic()
+    hit, reason = processed_cache_status(cache_dir, commit, fingerprint)
+    print(f"data_cache_key={key}", flush=True)
+    print(f"data_cache_status={'hit' if hit else 'miss'} reason={reason}", flush=True)
+    print_timing("cache-check", check_start)
+    if hit:
+        if spanish:
+            ensure_spanish_data(log_dir)
+        print_timing("data", data_start)
+        return cache_dir / "processed"
+
+    ensure_data_python(log_dir)
+    staging = PROCESSED_CACHE_ROOT / ("building-" + unique_name())
+    if staging.exists():
+        shutil.rmtree(staging)
+    rebuild_data(log_dir, spanish=spanish, output_dir=staging / "processed")
+    error = processed_output_error(staging / "processed")
+    if error:
+        raise RuntimeError(f"freshly built processed data failed verification: {error}")
+    manifest_path = staging / "processed" / "manifest.json"
+    metadata = {
+        "schema": 1,
+        "commit": commit,
+        "sources_lock_sha256": lock_hash,
+        "input_fingerprint": fingerprint,
+        "manifest_sha256": sha256_file(manifest_path),
+    }
+    write_json(staging / "cache-metadata.json", metadata)
+    if cache_dir.exists():
+        stale = cache_dir.with_name(cache_dir.name + ".stale-" + unique_name())
+        with suppress(OSError):
+            cache_dir.rename(stale)
+    if not publish_cache(staging, cache_dir):
+        hit, reason = processed_cache_status(cache_dir, commit, fingerprint)
+        if not hit:
+            raise RuntimeError(f"concurrently published processed data cache is invalid: {reason}")
+    print_timing("data", data_start)
+    return cache_dir / "processed"
+
+
+def prepare_panel_command(manifest_path: Path, cache_dir: Path, split: str) -> list[str]:
+    return [
+        "python",
+        "-m",
+        "competition.initials.evaluation.prepare",
+        "--manifest",
+        str(manifest_path),
+        "--cache",
+        str(cache_dir),
+        "--split",
+        split,
+    ]
+
+
+def prepare_evaluation_panels(panels: list[str], processed_dir: Path, log_dir: Path) -> None:
+    if "tm1-paper" in panels:
+        require_success(
+            run_logged(
+                prepare_panel_command(processed_dir / "manifest.json", PREPARED_EVAL_CACHE, "tm1-paper"),
+                log_dir / "prepare-tm1-paper",
+            ),
+            "tm1-paper preparation",
+        )
+    if "turk" in panels:
+        require_success(
+            run_logged(prepare_panel_command(TURK_MANIFEST, PREPARED_EVAL_CACHE, "turk"), log_dir / "prepare-turk"),
+            "turk preparation",
+        )
 
 
 def panel_input(panel: str, processed_dir: Path = PROCESSED_DIR, cache_dir: Path = DATA_CACHE) -> dict[str, Any]:
     if panel not in PANEL_KEYS:
         raise ValueError(f"unknown panel {panel!r}")
-    if panel == "spanish":
+    if panel in {"tm1-paper", "turk"}:
+        prepared_path = PREPARED_EVAL_CACHE / "prepared.json"
+        prepared = json.loads(prepared_path.read_text(encoding="utf-8"))
+        info = prepared["splits"][panel]
+        path = Path(str(info["path"]))
+    elif panel == "spanish":
         manifest_path = cache_dir / "spanish" / "manifest.json"
         manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
         info = manifest["outputs"]["test"]
@@ -345,6 +860,13 @@ def evaluation_command(
     decode: str = "free",
     row_limit: int | None = None,
     wording: str = "",
+    draws: int = 8,
+    temperature: float = 0.7,
+    top_k: int = 0,
+    top_p: float = 0.9,
+    prompt_variant: str = "plain",
+    repair_words: int = 0,
+    seed: int = SEED,
 ) -> list[str]:
     command = [
         "python",
@@ -353,7 +875,7 @@ def evaluation_command(
         "--model",
         served_model,
         "--seed",
-        str(SEED),
+        str(seed),
         "--split",
         str(panel["panel"]),
         "--input-file",
@@ -371,10 +893,37 @@ def evaluation_command(
         "--decode",
         parse_decode_mode(decode),
     ]
+    options = validate_evaluation_options(
+        EvaluationOptions(
+            decode=decode,
+            row_limit=row_limit,
+            wording=wording,
+            draws=draws,
+            temperature=temperature,
+            top_k=top_k,
+            top_p=top_p,
+            prompt_variant=prompt_variant,
+            repair_words=repair_words,
+        )
+    )
     if row_limit is not None:
         command += ["--max-items", str(row_limit)]
     if wording:
         command += ["--wording", wording]
+    command += [
+        "--draws",
+        str(options.draws),
+        "--temperature",
+        number_tag(float(options.temperature)),
+        "--top-p",
+        number_tag(float(options.top_p)),
+        "--prompt-variant",
+        options.prompt_variant,
+        "--repair-words",
+        str(options.repair_words),
+    ]
+    if options.top_k:
+        command += ["--top-k", str(options.top_k)]
     return command
 
 
@@ -504,6 +1053,105 @@ def run_general(endpoint: str, tuned_model: str, output_dir: Path) -> dict[str, 
     return summary
 
 
+def run_evaluation_panels(
+    spec: dict[str, Any],
+    panels: list[str],
+    endpoint: str,
+    output_dir: Path,
+    options: EvaluationOptions,
+    seed: int,
+    processed_dir: Path,
+) -> dict[str, Any]:
+    panel_results: dict[str, Any] = {}
+    for panel_name in panels:
+        panel = panel_input(panel_name, processed_dir=processed_dir)
+        panel_dir = output_dir / panel_name
+        result = run_logged(
+            evaluation_command(
+                panel,
+                spec["served_model"],
+                endpoint,
+                panel_dir,
+                decode=options.decode,
+                row_limit=options.row_limit,
+                wording=options.wording,
+                draws=options.draws,
+                temperature=float(options.temperature),
+                top_k=options.top_k,
+                top_p=float(options.top_p),
+                prompt_variant=options.prompt_variant,
+                repair_words=options.repair_words,
+                seed=seed,
+            ),
+            panel_dir / "run",
+        )
+        require_success(result, f"{panel_name} evaluation")
+        panel_results[panel_name] = summarize_panel(panel, panel_dir / "summary.json")
+    return panel_results
+
+
+def run_evaluation_entry(
+    spec: dict[str, Any],
+    panels: list[str],
+    endpoint: str,
+    output_dir: Path,
+    options: EvaluationOptions,
+    seed: int,
+    processed_dir: Path,
+    general: bool = True,
+) -> dict[str, Any]:
+    panels_result = run_evaluation_panels(spec, panels, endpoint, output_dir, options, seed, processed_dir)
+    general_result = (
+        run_general(endpoint, spec["served_model"], output_dir / "general")
+        if general
+        else {"enabled": False, "categories": {}}
+    )
+    return {"panels": panels_result, "general": general_result}
+
+
+def evaluation_document(
+    run_name: str,
+    commit: str,
+    digest: str,
+    seed: int,
+    spec: dict[str, Any],
+    options: EvaluationOptions,
+    results: dict[str, Any],
+) -> dict[str, Any]:
+    return {
+        "schema": 1,
+        "kind": "evaluation",
+        "run_name": run_name,
+        "commit": commit,
+        "image_digest": digest,
+        "seed": seed,
+        "decode": options.decode,
+        "row_limit": options.row_limit,
+        "wording": options.wording or "all",
+        "draws": options.draws,
+        "temperature": float(options.temperature),
+        "top_k": options.top_k,
+        "top_p": float(options.top_p),
+        "prompt_variant": options.prompt_variant,
+        "repair_words": options.repair_words,
+        "model": {
+            "spec": spec["spec"],
+            "kind": spec["kind"],
+            "tag": spec["tag"],
+            "served_model": spec["served_model"],
+            "base_model": BASE_MODEL,
+            "base_revision": BASE_REVISION,
+        },
+        "panels": results["panels"],
+        "general": results["general"],
+    }
+
+
+def write_evaluation_outputs(output_dir: Path, document: dict[str, Any]) -> None:
+    write_json(output_dir / "evaluation-summary.json", document)
+    (output_dir / "summary.txt").write_text(summary_text(document), encoding="utf-8")
+
+
 def percent(rate: float) -> str:
     return f"{100.0 * rate:.2f}%"
 
@@ -605,6 +1253,13 @@ def evaluate(
     decode: str = "free",
     row_limit: int | None = None,
     wording: str = "",
+    draws: int = 8,
+    temperature: float = 0.7,
+    top_k: int = 0,
+    top_p: float = 0.9,
+    prompt_variant: str = "plain",
+    repair_words: int = 0,
+    general: bool = True,
 ) -> dict[str, Any]:
     start = time.time()
     for subdir in ("hf", "tmp", "billing"):
@@ -612,66 +1267,43 @@ def evaluate(
     os.chdir("/workspace")
     run_name = clean_name(run_name, "run name")
     panels = parse_panels(panels)
-    decode = parse_decode_mode(decode)
-    if row_limit is not None and row_limit < 1:
-        raise ValueError("row_limit must be positive")
+    options = validate_evaluation_options(
+        EvaluationOptions(
+            decode=decode,
+            row_limit=row_limit,
+            wording=wording,
+            draws=draws,
+            temperature=temperature,
+            top_k=top_k,
+            top_p=top_p,
+            prompt_variant=prompt_variant,
+            repair_words=repair_words,
+        )
+    )
     spec = resolve_model(model)
-    if spec["adapter"] is not None and not (spec["adapter"] / "adapter_config.json").is_file():
-        raise FileNotFoundError(f"adapter_config.json not found under {spec['adapter']}")
-    result_tag = spec["tag"] if decode == "free" else clean_name(f"{spec['tag']}-{decode}", "result tag")
-    output_dir = RESULTS_ROOT / run_name / result_tag
+    rank = adapter_rank(spec["adapter"]) if spec["adapter"] is not None else 64
+    tag = result_tag(spec, options, SEED)
+    output_dir = RESULTS_ROOT / run_name / tag
     output_dir.mkdir(parents=True, exist_ok=True)
     print(f"commit={commit}", flush=True)
     print(f"serve_image_digest={digest}", flush=True)
     print(f"results={output_dir}", flush=True)
     try:
-        rebuild_data(output_dir / "setup", spanish="spanish" in panels)
-        adapters = [] if spec["adapter"] is None else [("adapter", spec["adapter"])]
-        panel_results: dict[str, Any] = {}
-        with vllm_server(adapters, output_dir / "vllm.server.log") as endpoint:
-            for panel_name in panels:
-                panel = panel_input(panel_name)
-                panel_dir = output_dir / panel_name
-                result = run_logged(
-                    evaluation_command(
-                        panel,
-                        spec["served_model"],
-                        endpoint,
-                        panel_dir,
-                        decode=decode,
-                        row_limit=row_limit,
-                        wording=wording,
-                    ),
-                    panel_dir / "run",
-                )
-                require_success(result, f"{panel_name} evaluation")
-                panel_results[panel_name] = summarize_panel(panel, panel_dir / "summary.json")
-            general = run_general(endpoint, spec["served_model"], output_dir / "general")
-        document: dict[str, Any] = {
-            "schema": 1,
-            "kind": "evaluation",
-            "run_name": run_name,
-            "commit": commit,
-            "image_digest": digest,
-            "seed": SEED,
-            "decode": decode,
-            "row_limit": row_limit,
-            "wording": wording or "all",
-            "model": {
-                "spec": spec["spec"],
-                "kind": spec["kind"],
-                "tag": spec["tag"],
-                "served_model": spec["served_model"],
-                "base_model": BASE_MODEL,
-                "base_revision": BASE_REVISION,
-            },
-            "panels": panel_results,
-            "general": general,
-        }
+        processed_dir = prepare_processed_data(commit, output_dir / "setup", spanish="spanish" in panels)
+        prepare_evaluation_panels(panels, processed_dir, output_dir / "setup")
+        adapters = [] if spec["adapter"] is None else [(spec["tag"], spec["adapter"])]
+        entry_start = time.monotonic()
+        server_start = time.monotonic()
+        with vllm_server(adapters, output_dir / "vllm.server.log", max_lora_rank=rank) as endpoint:
+            print_timing("vllm-ready", server_start)
+            results = run_evaluation_entry(
+                spec, panels, endpoint, output_dir, options, SEED, processed_dir, general=general
+            )
+        print_timing("entry", entry_start)
+        document = evaluation_document(run_name, commit, digest, SEED, spec, options, results)
         billed = math.ceil(time.time() - start)
         document["billed_seconds"] = billed
-        write_json(output_dir / "evaluation-summary.json", document)
-        (output_dir / "summary.txt").write_text(summary_text(document), encoding="utf-8")
+        write_evaluation_outputs(output_dir, document)
         billing_record(
             "eval",
             run_name,
@@ -683,7 +1315,102 @@ def evaluate(
                 "billed_seconds": billed,
                 "returncode": 0,
             },
-            result_tag,
+            tag,
+        )
+        print(f"modal_billed_seconds={billed}", flush=True)
+        return document
+    finally:
+        volume.commit()
+
+
+@app.function(image=image, gpu="H100", volumes={"/mnt/halo": volume}, timeout=4 * 60 * 60)
+def evaluate_grid(entries: list[dict[str, Any]], run_name: str, commit: str, digest: str) -> dict[str, Any]:
+    start = time.time()
+    for subdir in ("hf", "tmp", "billing"):
+        (VOLUME_ROOT / subdir).mkdir(parents=True, exist_ok=True)
+    os.chdir("/workspace")
+    run_name = clean_name(run_name, "run name")
+    expanded = expand_grid_entries(entries)
+    adapters, max_rank = grid_adapters(expanded)
+    all_panels = sorted({panel for entry in expanded for panel in entry["panels"]})
+    grid_root = RESULTS_ROOT / run_name
+    grid_root.mkdir(parents=True, exist_ok=True)
+    print(f"commit={commit}", flush=True)
+    print(f"serve_image_digest={digest}", flush=True)
+    print(f"grid_entries={len(expanded)} adapters={len(adapters)} max_lora_rank={max_rank}", flush=True)
+    stage_times: dict[str, float] = {}
+    entry_times: list[dict[str, Any]] = []
+    try:
+        data_start = time.monotonic()
+        processed_dir = prepare_processed_data(commit, grid_root / "setup", spanish="spanish" in all_panels)
+        prepare_evaluation_panels(all_panels, processed_dir, grid_root / "setup")
+        stage_times["data"] = time.monotonic() - data_start
+        server_start = time.monotonic()
+        with vllm_server(adapters, grid_root / "vllm.server.log", max_lora_rank=max_rank) as endpoint:
+            stage_times["vllm_ready"] = print_timing("vllm-ready", server_start)
+            for position, entry in enumerate(expanded, 1):
+                entry_start = time.monotonic()
+                spec = resolve_model(entry["model"])
+                options = EvaluationOptions(**entry["options"])
+                output_dir = grid_root / entry["output_tag"]
+                output_dir.mkdir(parents=True, exist_ok=True)
+                print(
+                    f"grid_entry={position}/{len(expanded)} tag={entry['output_tag']} "
+                    f"repeat={entry['repeat_number']}/{entry['repeats']} seed={entry['seed']}",
+                    flush=True,
+                )
+                results = run_evaluation_entry(
+                    spec,
+                    entry["panels"],
+                    endpoint,
+                    output_dir,
+                    options,
+                    entry["seed"],
+                    processed_dir,
+                    general=entry["general"],
+                )
+                elapsed = print_timing(f"entry-{position}-{entry['output_tag']}", entry_start)
+                document = evaluation_document(run_name, commit, digest, entry["seed"], spec, options, results)
+                document["billed_seconds"] = math.ceil(elapsed)
+                write_evaluation_outputs(output_dir, document)
+                entry_times.append(
+                    {
+                        "position": position,
+                        "entry_index": entry["entry_index"],
+                        "repeat_index": entry["repeat_index"],
+                        "seed": entry["seed"],
+                        "model": spec["spec"],
+                        "tag": entry["output_tag"],
+                        "panels": entry["panels"],
+                        "general": entry["general"],
+                        "wall_seconds": elapsed,
+                        "output_dir": str(output_dir),
+                    }
+                )
+        billed = math.ceil(time.time() - start)
+        document: dict[str, Any] = {
+            "schema": 1,
+            "kind": "evaluation-grid",
+            "run_name": run_name,
+            "commit": commit,
+            "image_digest": digest,
+            "entries": entry_times,
+            "stage_times": stage_times,
+            "billed_seconds": billed,
+        }
+        write_json(grid_root / "grid-summary.json", document)
+        billing_record(
+            "grid",
+            run_name,
+            {
+                "run_name": run_name,
+                "commit": commit,
+                "image_digest": digest,
+                "billed_seconds": billed,
+                "entries": entry_times,
+                "stage_times": stage_times,
+                "returncode": 0,
+            },
         )
         print(f"modal_billed_seconds={billed}", flush=True)
         return document
@@ -782,11 +1509,12 @@ def pick(checkpoints: str, run_name: str, commit: str, digest: str) -> dict[str,
     print(f"serve_image_digest={digest}", flush=True)
     print(f"results={output_dir}", flush=True)
     try:
-        rebuild_data(output_dir / "setup")
+        processed_dir = prepare_processed_data(commit, output_dir / "setup")
         adapters = [(checkpoint.name, checkpoint) for checkpoint in checkpoint_dirs]
+        max_rank = max(64, *(adapter_rank(checkpoint) for checkpoint in checkpoint_dirs))
         results = []
-        with vllm_server(adapters, output_dir / "vllm.server.log") as endpoint:
-            panel = panel_input("dev")
+        with vllm_server(adapters, output_dir / "vllm.server.log", max_lora_rank=max_rank) as endpoint:
+            panel = panel_input("dev", processed_dir=processed_dir)
             for checkpoint in checkpoint_dirs:
                 panel_dir = output_dir / checkpoint.name
                 result = run_logged(evaluation_command(panel, checkpoint.name, endpoint, panel_dir), panel_dir / "run")
@@ -860,6 +1588,13 @@ def print_distill_summary(document: dict[str, Any]) -> None:
         print(f"file {stem}-{name} rows={info['rows']} sha256={info['sha256']}")
 
 
+def print_grid_summary(document: dict[str, Any]) -> None:
+    print(f"grid entries={len(document['entries'])} billed_seconds={document['billed_seconds']}")
+    print("position  tag                                      seed   seconds")
+    for entry in document["entries"]:
+        print(f"{entry['position']:>8}  {entry['tag']:<40}  {entry['seed']:>5}  {entry['wall_seconds']:>8.1f}")
+
+
 def print_pick_summary(document: dict[str, Any]) -> None:
     best = document["best"]
     metric = document["metric"]
@@ -886,6 +1621,13 @@ def main(
     decode: str = "free",
     row_limit: int = 0,
     wording: str = "",
+    draws: int = 8,
+    temperature: float = 0.7,
+    top_k: int = 0,
+    top_p: float = 0.9,
+    prompt_variant: str = "plain",
+    repair_words: int = 0,
+    grid: str = "",
 ) -> None:
     commit = repo_commit()
     digest = image_digest()
@@ -901,8 +1643,21 @@ def main(
             decode=parse_decode_mode(decode),
             row_limit=row_limit or None,
             wording=wording,
+            draws=draws,
+            temperature=temperature,
+            top_k=top_k,
+            top_p=top_p,
+            prompt_variant=prompt_variant,
+            repair_words=repair_words,
         )
         print_evaluation_summary(document)
+        return
+    if mode == "grid":
+        if not grid:
+            raise ValueError("--grid is required in grid mode")
+        entries = load_grid(Path(grid))
+        document = evaluate_grid.remote(entries, run_name, commit, digest)
+        print_grid_summary(document)
         return
     if mode == "pick":
         if not checkpoints:
@@ -914,4 +1669,4 @@ def main(
         document = distill.remote(run_name, commit, digest, parse_pool(pool))
         print_distill_summary(document)
         return
-    raise ValueError("mode must be preflight, eval, pick or distill")
+    raise ValueError("mode must be preflight, eval, grid, pick or distill")

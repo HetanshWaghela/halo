@@ -48,6 +48,16 @@ _FIXTURES = {
         "I have to go to the store.",
         "I have to go to the bathroom.",
     ],
+    "i h t g t t z": [
+        "I have to go to the zoo.",
+        "I have to go to the zoo.",
+        "I have to go to the zoo.",
+        "I have to go to the zoo.",
+        "I have to go to the zoo.",
+        "I have to go to the zoo.",
+        "I have to go to the zoo.",
+        "I have to go to the zoo.",
+    ],
     "c i h s w": [
         "Can I have some water?",
         "Can I have some water?",

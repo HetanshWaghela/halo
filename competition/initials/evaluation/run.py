@@ -6,6 +6,7 @@ import json
 import os
 import re
 import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
 
@@ -15,16 +16,20 @@ if os.environ.get("INITIALS_OFFLINE") == "1":
     os.environ.setdefault("TRANSFORMERS_OFFLINE", "1")
     os.environ.setdefault("HF_DATASETS_OFFLINE", "1")
 
+from ._compat import build_instructed_messages, replace_prompt_letters
 from .client import ChatClient, completion_texts
 from .decoding import DECODE_MODES, decode_counts, draws_for_ranking, letters_match, letters_regex
 from .jsonl import read_jsonl, sha256_file, sha256_text, write_json, write_jsonl
-from .scoring import rank_draws, score_item, summarize_scores
+from .repair import first_wrong_alpha_run, letters_with_spelled_words, spelled_word_actions
+from .scoring import exact_at_k, rank_draws, score_item, summarize_scores
 from .server import managed_server
 
 DRAW_COUNT = 8
 TEMPERATURE = 0.7
 TOP_P = 0.9
 MAX_TOKENS = 40
+PROMPT_VARIANTS = ("plain", "instructed")
+INSTRUCTED_EXAMPLES_PATH = Path(__file__).with_name("instructed_examples.json")
 
 
 def _model_slug(model: str) -> str:
@@ -98,31 +103,277 @@ def load_prepared_input(cache: Path, split: str) -> tuple[Path, str]:
     return path, actual
 
 
-def _sampler(seed: int) -> dict[str, Any]:
+def load_instructed_examples(path: Path = INSTRUCTED_EXAMPLES_PATH) -> list[dict[str, str]]:
+    examples = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(examples, list) or len(examples) != 4:
+        raise ValueError(f"{path} must contain exactly four worked examples")
+    for index, example in enumerate(examples, 1):
+        if example.get("split") != "train":
+            raise ValueError(f"{path}: example {index} is not from the training split")
+        for field in ("source_id", "prompt", "answer"):
+            if not isinstance(example.get(field), str) or not example[field]:
+                raise ValueError(f"{path}: example {index} has no non-empty {field}")
+    return examples
+
+
+def _sampler(seed: int, draws: int, temperature: float, top_p: float, top_k: int | None) -> dict[str, Any]:
     return {
-        "draws": DRAW_COUNT,
-        "temperature": TEMPERATURE,
-        "top_p": TOP_P,
+        "draws": draws,
+        "temperature": temperature,
+        "top_p": top_p,
+        "top_k": top_k,
         "max_tokens": MAX_TOKENS,
         "seed": seed,
         "extra_body": {"chat_template_kwargs": {"enable_thinking": False}},
     }
 
 
-def _payload(model: str, prompt: str, seed: int, regex_pattern: str | None = None) -> dict[str, Any]:
+def _messages(prompt: str, variant: str, examples: list[dict[str, str]]) -> list[dict[str, str]]:
+    if variant == "plain":
+        return [{"role": "user", "content": prompt}]
+    if variant == "instructed":
+        return build_instructed_messages(prompt, examples)
+    raise ValueError(f"unknown prompt variant {variant!r}")
+
+
+def _payload(
+    model: str,
+    messages: list[dict[str, str]],
+    seed: int,
+    draws: int,
+    temperature: float,
+    top_p: float,
+    top_k: int | None,
+    regex_pattern: str | None = None,
+) -> dict[str, Any]:
     payload = {
         "model": model,
-        "messages": [{"role": "user", "content": prompt}],
-        "n": DRAW_COUNT,
-        "temperature": TEMPERATURE,
-        "top_p": TOP_P,
+        "messages": messages,
+        "n": draws,
+        "temperature": temperature,
+        "top_p": top_p,
         "max_tokens": MAX_TOKENS,
         "seed": seed,
         "chat_template_kwargs": {"enable_thinking": False},
     }
+    if top_k is not None:
+        payload["top_k"] = top_k
     if regex_pattern is not None:
         payload["structured_outputs"] = {"regex": regex_pattern}
     return payload
+
+
+def _draw_limit_error(error: RuntimeError) -> bool:
+    message = str(error).lower()
+    return "n" in message and any(word in message for word in ("max", "exceed", "invalid", "greater"))
+
+
+def completion_draws(client: ChatClient, payload: dict[str, Any], expected: int) -> tuple[list[str], dict[str, Any]]:
+    """Ask for all draws in one response, filling a short or refused response in smaller batches."""
+    try:
+        response = client.chat_completion(payload)
+        texts = completion_texts(response)
+        requests = 1
+    except RuntimeError as error:
+        if expected <= 8 or not _draw_limit_error(error):
+            raise
+        texts = []
+        requests = 0
+    if len(texts) > expected:
+        raise RuntimeError(f"server returned {len(texts)} draws, expected at most {expected}")
+    batch_size = max(1, min(8, len(texts) or 8))
+    while len(texts) < expected:
+        requests += 1
+        if requests > expected + 1:
+            raise RuntimeError(f"server kept returning incomplete draw batches after {requests - 1} requests")
+        missing = expected - len(texts)
+        retry = dict(payload)
+        retry["n"] = min(batch_size, missing)
+        retry["seed"] = int(payload.get("seed", 0) or 0) + requests
+        part = completion_texts(client.chat_completion(retry))
+        if not part:
+            raise RuntimeError("server returned an empty draw batch")
+        if len(part) > retry["n"]:
+            raise RuntimeError(f"server returned {len(part)} draws in a batch of {retry['n']}")
+        texts.extend(part)
+    return texts, {
+        "requests": requests,
+        "batched": requests > 1,
+        "batch_size": batch_size if requests > 1 else expected,
+    }
+
+
+def _agreement(draws: list[str], ranked: list[dict[str, Any]]) -> dict[str, Any]:
+    votes = int(ranked[0]["votes"]) if ranked else 0
+    if votes and votes == len(draws):
+        band = "all"
+    elif votes >= 4:
+        band = "four_or_more"
+    else:
+        band = "fewer"
+    return {"first_votes": votes, "draws": len(draws), "band": band}
+
+
+def _request_and_rank(
+    row: dict[str, Any],
+    prompt: str,
+    constraint_letters: str,
+    client: ChatClient,
+    served_model: str,
+    seed: int,
+    draws_count: int,
+    temperature: float,
+    top_p: float,
+    top_k: int | None,
+    decode: str,
+    prompt_variant: str,
+    examples: list[dict[str, str]],
+) -> dict[str, Any]:
+    pattern = letters_regex(constraint_letters) if decode == "regex" else None
+    payload = _payload(
+        served_model,
+        _messages(prompt, prompt_variant, examples),
+        seed,
+        draws_count,
+        temperature,
+        top_p,
+        top_k,
+        pattern,
+    )
+    try:
+        draws, request_info = completion_draws(client, payload, draws_count)
+    except RuntimeError as error:
+        raise RuntimeError(f"{row['id']}: {error}") from error
+    if len(draws) != draws_count:
+        raise RuntimeError(f"{row['id']}: server returned {len(draws)} draws, expected {draws_count}")
+    ranked_draws, fallback = draws_for_ranking(draws, constraint_letters, decode)
+    decode_info: dict[str, Any] = {
+        "mode": decode,
+        "letter_mismatches": sum(1 for draw in draws if not letters_match(draw, constraint_letters)),
+        "filter_fallback": fallback,
+    }
+    if pattern is not None:
+        decode_info["regex_sha256"] = sha256_text(pattern)
+    ranked = rank_draws(ranked_draws, constraint_letters)
+    return {
+        "draws": draws,
+        "ranked": ranked,
+        "decode": decode_info,
+        "request": request_info,
+        "agreement": _agreement(draws, ranked),
+        "payload_seed": seed,
+    }
+
+
+def _generate_one(
+    row: dict[str, Any],
+    client: ChatClient,
+    served_model: str,
+    model_label: str,
+    seed: int,
+    decode: str,
+    sampler: dict[str, Any],
+    prompt_variant: str,
+    examples: list[dict[str, str]],
+    repair_words: int,
+) -> dict[str, Any]:
+    result = _request_and_rank(
+        row,
+        row["prompt"],
+        row["letters"],
+        client,
+        served_model,
+        seed,
+        int(sampler["draws"]),
+        float(sampler["temperature"]),
+        float(sampler["top_p"]),
+        sampler["top_k"],
+        decode,
+        prompt_variant,
+        examples,
+    )
+    item: dict[str, Any] = {
+        "id": row["id"],
+        "system": model_label,
+        "seed": seed,
+        "group": row["group"],
+        "source": row["source"],
+        "split": row["split"],
+        "noise": row["noise"],
+        "wording": row["wording"],
+        "letters": row["letters"],
+        "prompt_sha256": sha256_text(row["prompt"]),
+        "target_sha256": sha256_text(row["target"]),
+        "sampler": sampler,
+        "decode": result["decode"],
+        "draws": result["draws"],
+        "ranked": result["ranked"],
+        "agreement": result["agreement"],
+        "draw_request": result["request"],
+    }
+    if repair_words:
+        initial_ranked = result["ranked"]
+        current_ranked = initial_ranked
+        current_draws = result["draws"]
+        revealed: dict[int, str] = {}
+        rounds = []
+        stop_reason = "max_words"
+        for step in range(1, repair_words + 1):
+            if exact_at_k(row["target"], current_ranked, 3):
+                stop_reason = "target_in_top3"
+                break
+            candidate = str(current_ranked[0]["text"]) if current_ranked else ""
+            wrong = first_wrong_alpha_run(row["target"], candidate, set(revealed))
+            if wrong is None:
+                stop_reason = "no_repairable_difference"
+                break
+            revealed[wrong.index] = wrong.word
+            repair_letters = letters_with_spelled_words(row["letters"], revealed)
+            repair_prompt = replace_prompt_letters(row["prompt"], repair_letters)
+            repaired = _request_and_rank(
+                row,
+                repair_prompt,
+                row["letters"],
+                client,
+                served_model,
+                seed + step,
+                int(sampler["draws"]),
+                float(sampler["temperature"]),
+                float(sampler["top_p"]),
+                sampler["top_k"],
+                decode,
+                prompt_variant,
+                examples,
+            )
+            current_ranked = repaired["ranked"]
+            current_draws = repaired["draws"]
+            rounds.append(
+                {
+                    "step": step,
+                    "word_index": wrong.index,
+                    "word": wrong.word,
+                    "extra_letter_actions": spelled_word_actions(wrong.word),
+                    "letters": repair_letters,
+                    "constraint_letters": row["letters"],
+                    "prompt_sha256": sha256_text(repair_prompt),
+                    "draws": repaired["draws"],
+                    "ranked": repaired["ranked"],
+                    "agreement": repaired["agreement"],
+                }
+            )
+        if exact_at_k(row["target"], current_ranked, 3):
+            stop_reason = "target_in_top3"
+        item["repair"] = {
+            "requested_words": repair_words,
+            "rounds": rounds,
+            "extra_letter_actions": sum(int(round_["extra_letter_actions"]) for round_ in rounds),
+            "initial_ranked": initial_ranked,
+            "stop_reason": stop_reason,
+        }
+        item["draws"] = current_draws
+        item["ranked"] = current_ranked
+        item["agreement"] = _agreement(current_draws, current_ranked)
+    return item
 
 
 def generate_items(
@@ -134,47 +385,26 @@ def generate_items(
     batch_size: int,
     workers: int,
     decode: str = "free",
+    draws_count: int = DRAW_COUNT,
+    temperature: float = TEMPERATURE,
+    top_p: float = TOP_P,
+    top_k: int | None = None,
+    prompt_variant: str = "plain",
+    repair_words: int = 0,
 ) -> list[dict[str, Any]]:
     output: list[dict[str, Any]] = []
-    sampler = _sampler(seed)
+    sampler = _sampler(seed, draws_count, temperature, top_p, top_k)
+    examples = load_instructed_examples() if prompt_variant == "instructed" else []
     for batch_start in range(0, len(rows), batch_size):
         batch = rows[batch_start : batch_start + batch_size]
-        patterns = [letters_regex(row["letters"]) if decode == "regex" else None for row in batch]
-        payloads = [
-            _payload(served_model, row["prompt"], seed, pattern) for row, pattern in zip(batch, patterns, strict=True)
-        ]
-        responses = client.chat_batch(payloads, workers)
-        for row, response, pattern in zip(batch, responses, patterns, strict=True):
-            draws = completion_texts(response)
-            if len(draws) != DRAW_COUNT:
-                raise RuntimeError(f"{row['id']}: server returned {len(draws)} draws, expected {DRAW_COUNT}")
-            ranked_draws, fallback = draws_for_ranking(draws, row["letters"], decode)
-            decode_info: dict[str, Any] = {
-                "mode": decode,
-                "letter_mismatches": sum(1 for draw in draws if not letters_match(draw, row["letters"])),
-                "filter_fallback": fallback,
-            }
-            if pattern is not None:
-                decode_info["regex_sha256"] = sha256_text(pattern)
-            output.append(
-                {
-                    "id": row["id"],
-                    "system": model_label,
-                    "seed": seed,
-                    "group": row["group"],
-                    "source": row["source"],
-                    "split": row["split"],
-                    "noise": row["noise"],
-                    "wording": row["wording"],
-                    "letters": row["letters"],
-                    "prompt_sha256": sha256_text(row["prompt"]),
-                    "target_sha256": sha256_text(row["target"]),
-                    "sampler": sampler,
-                    "decode": decode_info,
-                    "draws": draws,
-                    "ranked": rank_draws(ranked_draws, row["letters"]),
-                }
+
+        def generate(row: dict[str, Any]) -> dict[str, Any]:
+            return _generate_one(
+                row, client, served_model, model_label, seed, decode, sampler, prompt_variant, examples, repair_words
             )
+
+        with ThreadPoolExecutor(max_workers=max(1, min(workers, len(batch)))) as pool:
+            output.extend(pool.map(generate, batch))
     return output
 
 
@@ -187,7 +417,59 @@ def score_generated(items: list[dict[str, Any]], rows: list[dict[str, Any]]) -> 
     return scored
 
 
+def _ranked_at_stage(item: dict[str, Any], stage: int) -> list[dict[str, Any]]:
+    repair = item.get("repair") or {}
+    rounds = repair.get("rounds") or []
+    if stage == 0:
+        return repair.get("initial_ranked") or item.get("ranked", [])
+    if len(rounds) >= stage:
+        return rounds[stage - 1].get("ranked", [])
+    if rounds:
+        return rounds[-1].get("ranked", [])
+    return repair.get("initial_ranked") or item.get("ranked", [])
+
+
+def repair_summary(items: list[dict[str, Any]], rows: list[dict[str, Any]], repair_words: int) -> dict[str, Any]:
+    targets = {row["id"]: row["target"] for row in rows}
+    stages = []
+    for stage in range(repair_words + 1):
+        hits = sum(1 for item in items if exact_at_k(targets[item["id"]], _ranked_at_stage(item, stage), 3))
+        stages.append(
+            {
+                "spelled_words": stage,
+                "exact_words@3": {"hits": hits, "rate": hits / len(items) if items else 0.0},
+            }
+        )
+    return {
+        "requested_words": repair_words,
+        "stages": stages,
+        "items_with_rounds": sum(1 for item in items if (item.get("repair") or {}).get("rounds")),
+        "extra_letter_actions": sum(int((item.get("repair") or {}).get("extra_letter_actions", 0)) for item in items),
+    }
+
+
+def agreement_summary(items: list[dict[str, Any]]) -> dict[str, Any]:
+    result: dict[str, Any] = {
+        "definition": "all means every draw agrees; four_or_more means at least four but not all; fewer means fewer than four",
+        "bands": {},
+    }
+    for band in ("all", "four_or_more", "fewer"):
+        rows = [item for item in items if (item.get("agreement") or {}).get("band") == band]
+        hits = sum(1 for item in rows if item.get("scores", {}).get("exact_words@1", False))
+        result["bands"][band] = {
+            "items": len(rows),
+            "exact_words@1": {"hits": hits, "rate": hits / len(rows) if rows else 0.0},
+        }
+    return result
+
+
 def run(args: argparse.Namespace) -> dict[str, Any]:
+    draws_count = int(getattr(args, "draws", DRAW_COUNT))
+    temperature = float(getattr(args, "temperature", TEMPERATURE))
+    top_p = float(getattr(args, "top_p", TOP_P))
+    top_k = getattr(args, "top_k", None)
+    prompt_variant = str(getattr(args, "prompt_variant", "plain"))
+    repair_words = int(getattr(args, "repair_words", 0))
     if args.input_file:
         input_path = args.input_file
         input_sha256 = sha256_file(input_path)
@@ -227,6 +509,7 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
     scored_path = output_dir / "scored-items.jsonl"
     write_jsonl(scored_path, scored)
     scored_sha256 = sha256_file(scored_path)
+    sampler = _sampler(args.seed, draws_count, temperature, top_p, top_k)
     summary = {
         "schema": 1,
         "split": args.split,
@@ -234,8 +517,17 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
         "seed": args.seed,
         "input": {"path": str(input_path), "sha256": input_sha256, "rows": len(rows)},
         "selection": {"wording": args.wording or "all", "max_items": args.max_items},
-        "sampler": _sampler(args.seed),
+        "sampler": sampler,
+        "prompt": {
+            "variant": prompt_variant,
+            "example_source_ids": [example["source_id"] for example in load_instructed_examples()]
+            if prompt_variant == "instructed"
+            else [],
+        },
         "decode": decode_counts(items, args.decode),
+        "repair": repair_summary(scored, rows, repair_words),
+        "agreement": agreement_summary(scored),
+        "run": {"batch_size": args.batch_size, "workers": args.workers, "timeout": args.timeout},
         "artifacts": {"per_item_sha256": raw_sha256, "scored_items_sha256": scored_sha256},
         "scores": summarize_scores(scored),
     }
@@ -250,6 +542,14 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
     for metric in ("exact_words@1", "exact_words@3", "exact_words@5", "exact_punctuation@3"):
         data = summary["scores"]["all"][metric]
         print(f"{metric}={data['hits']}/{len(rows)} ({100.0 * data['rate']:.2f}%)")
+    if repair_words:
+        for stage in summary["repair"]["stages"]:
+            data = stage["exact_words@3"]
+            print(
+                f"repair_words={stage['spelled_words']} exact_words@3={data['hits']}/{len(rows)} "
+                f"({100.0 * data['rate']:.2f}%)"
+            )
+        print(f"repair_extra_letter_actions={summary['repair']['extra_letter_actions']}")
     print(f"per_item_sha256={raw_sha256}")
     print(f"wrote {output_dir}")
     return summary
@@ -258,7 +558,20 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
 def _generate_with_endpoint(args: argparse.Namespace, rows: list[dict[str, Any]], url: str, served_model: str):
     client = ChatClient(url, timeout=args.timeout)
     return generate_items(
-        rows, client, served_model, args.model, args.seed, args.batch_size, args.workers, args.decode
+        rows,
+        client,
+        served_model,
+        args.model,
+        args.seed,
+        args.batch_size,
+        args.workers,
+        args.decode,
+        int(getattr(args, "draws", DRAW_COUNT)),
+        float(getattr(args, "temperature", TEMPERATURE)),
+        float(getattr(args, "top_p", TOP_P)),
+        getattr(args, "top_k", None),
+        str(getattr(args, "prompt_variant", "plain")),
+        int(getattr(args, "repair_words", 0)),
     )
 
 
@@ -283,11 +596,25 @@ def main() -> None:
         "--wording", help="keep only rows whose meta wording has this value before applying --max-items"
     )
     parser.add_argument("--decode", choices=DECODE_MODES, default="free")
+    parser.add_argument("--draws", type=int, default=DRAW_COUNT)
+    parser.add_argument("--temperature", type=float, default=TEMPERATURE)
+    parser.add_argument("--top-k", type=int, default=None)
+    parser.add_argument("--top-p", type=float, default=TOP_P)
+    parser.add_argument("--prompt-variant", choices=PROMPT_VARIANTS, default="plain")
+    parser.add_argument("--repair-words", type=int, choices=(0, 1, 2), default=0)
     args = parser.parse_args()
     if args.batch_size < 1 or args.workers < 1:
         parser.error("--batch-size and --workers must be positive")
     if args.max_items is not None and args.max_items < 1:
         parser.error("--max-items must be positive")
+    if args.draws < 1:
+        parser.error("--draws must be positive")
+    if args.temperature < 0:
+        parser.error("--temperature must be non-negative")
+    if args.top_k is not None and args.top_k < 1:
+        parser.error("--top-k must be positive")
+    if not 0 < args.top_p <= 1:
+        parser.error("--top-p must be greater than 0 and at most 1")
     run(args)
 
 

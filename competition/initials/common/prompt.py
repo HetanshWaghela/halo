@@ -3,6 +3,7 @@
 from collections.abc import Sequence
 
 MAX_HISTORY_TURNS = 6
+TASK_INSTRUCTION = "Write the full sentence meant by the spaced first letters, using the conversation so far."
 TEMPLATE_MARKERS = (
     "<|",
     "<start_of_turn>",
@@ -37,3 +38,21 @@ def build_prompt(history: Sequence[tuple[str, str]], letters: str) -> str:
         lines.append("Conversation so far: (none)")
     lines.extend(["", f"Letters: {_clean_field(letters)}"])
     return "\n".join(lines)
+
+
+def build_instructed_messages(prompt: str, examples: Sequence[dict[str, str]]) -> list[dict[str, str]]:
+    """Build few-shot chat messages for the instructed evaluation variant."""
+    messages: list[dict[str, str]] = []
+    for example in examples:
+        messages.append({"role": "user", "content": str(example["prompt"])})
+        messages.append({"role": "assistant", "content": str(example["answer"])})
+    messages.append({"role": "user", "content": f"{TASK_INSTRUCTION}\n\n{prompt}"})
+    return messages
+
+
+def replace_prompt_letters(prompt: str, letters: str) -> str:
+    marker = "\nLetters: "
+    if marker not in prompt:
+        raise ValueError("prompt has no Letters line")
+    prefix, _ = prompt.rsplit(marker, 1)
+    return prefix + marker + _clean_field(letters)

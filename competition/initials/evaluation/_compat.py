@@ -2,9 +2,9 @@
 
 try:
     from ..common.letters import letters_for
-    from ..common.prompt import build_prompt
+    from ..common.prompt import TASK_INSTRUCTION, build_instructed_messages, build_prompt, replace_prompt_letters
 except (ImportError, ValueError):
     from common.letters import letters_for
-    from common.prompt import build_prompt
+    from common.prompt import TASK_INSTRUCTION, build_instructed_messages, build_prompt, replace_prompt_letters
 
-__all__ = ["build_prompt", "letters_for"]
+__all__ = ["TASK_INSTRUCTION", "build_instructed_messages", "build_prompt", "letters_for", "replace_prompt_letters"]

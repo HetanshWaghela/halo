@@ -1,0 +1,34 @@
+[
+  {
+    "source_id": "tm2-007711-t00-clean",
+    "source": "taskmaster2",
+    "license": "CC-BY-4.0",
+    "split": "train",
+    "prompt": "Conversation so far:\nA: Hi.\nA: How can I help you?\n\nLetters: h . i m l f a r f d",
+    "answer": "Hi. I'm looking for a restaurant for dinner."
+  },
+  {
+    "source_id": "tm2-001321-t01-clean",
+    "source": "taskmaster2",
+    "license": "CC-BY-4.0",
+    "split": "train",
+    "prompt": "Conversation so far:\nB: Hello Assistant.\nA: Hi. How can I help you?\n\nLetters: i m l f a f t o , n",
+    "answer": "I'm looking for a flight to Oslo, Norway."
+  },
+  {
+    "source_id": "pc-003724-t01-clean",
+    "source": "personachat",
+    "license": "CC-BY-4.0",
+    "split": "train",
+    "prompt": "Conversation so far:\nB: Hi how are you today\nA: I am good. Almost winter here in dublin. How are you?\n\nLetters: i a g i i c",
+    "answer": "I am good is it cold"
+  },
+  {
+    "source_id": "imtr-000402-t00-clean",
+    "source": "imagine",
+    "license": "CC-BY-4.0",
+    "split": "train",
+    "prompt": "Conversation so far: (none)\n\nLetters: h f",
+    "answer": "Have fun!"
+  }
+]

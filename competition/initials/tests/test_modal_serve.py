@@ -2,6 +2,7 @@ import json
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from competition.initials.scripts import modal_serve
 
@@ -49,7 +50,7 @@ class ModalServeTest(unittest.TestCase):
         adapter = modal_serve.resolve_model("checkpoints/abc123/initials-pilot-a/checkpoint-75")
         self.assertEqual(Path("/mnt/halo/checkpoints/abc123/initials-pilot-a/checkpoint-75"), adapter["adapter"])
         self.assertEqual("initials-pilot-a-checkpoint-75", adapter["tag"])
-        self.assertEqual("adapter", adapter["served_model"])
+        self.assertEqual("initials-pilot-a-checkpoint-75", adapter["served_model"])
         with self.assertRaises(ValueError):
             modal_serve.resolve_model("/tmp/not-on-the-volume")
 
@@ -226,6 +227,200 @@ class ModalServeTest(unittest.TestCase):
         self.assertIn("2/3 66.67%", text)
         self.assertIn("arithmetic", text)
         self.assertIn("10.00 points", text)
+
+    def test_evaluation_command_passes_sampler_prompt_and_repair_options(self):
+        panel = {"panel": "tm1", "path": Path("/workspace/data/tm1.jsonl"), "sha256": "abc123"}
+        command = modal_serve.evaluation_command(
+            panel,
+            "adapter-tag",
+            "http://127.0.0.1:8123",
+            Path("/out/tm1"),
+            decode="filter",
+            row_limit=1000,
+            wording="new",
+            draws=32,
+            temperature=1.0,
+            top_k=40,
+            top_p=0.8,
+            prompt_variant="instructed",
+            repair_words=2,
+            seed=17,
+        )
+        self.assertEqual("17", command[command.index("--seed") + 1])
+        self.assertEqual("32", command[command.index("--draws") + 1])
+        self.assertEqual("1", command[command.index("--temperature") + 1])
+        self.assertEqual("40", command[command.index("--top-k") + 1])
+        self.assertEqual("0.8", command[command.index("--top-p") + 1])
+        self.assertEqual("instructed", command[command.index("--prompt-variant") + 1])
+        self.assertEqual("2", command[command.index("--repair-words") + 1])
+        self.assertEqual("filter", command[command.index("--decode") + 1])
+
+    def test_evaluation_command_makes_default_sampler_options_explicit(self):
+        panel = {"panel": "tm1", "path": Path("/workspace/data/tm1.jsonl"), "sha256": "abc123"}
+        command = modal_serve.evaluation_command(panel, "adapter", "http://127.0.0.1:8123", Path("/out/tm1"))
+        self.assertEqual("8", command[command.index("--draws") + 1])
+        self.assertEqual("0.7", command[command.index("--temperature") + 1])
+        self.assertEqual("0.9", command[command.index("--top-p") + 1])
+        self.assertEqual("plain", command[command.index("--prompt-variant") + 1])
+        self.assertEqual("0", command[command.index("--repair-words") + 1])
+        self.assertNotIn("--top-k", command)
+
+    def test_result_tag_keeps_default_shape_and_separates_sweeps(self):
+        spec = {"tag": "checkpoint-final"}
+        default = modal_serve.EvaluationOptions()
+        self.assertEqual("checkpoint-final", modal_serve.result_tag(spec, default))
+        sweep = modal_serve.EvaluationOptions(draws=32, temperature=1.0, top_k=40, top_p=0.8)
+        tag = modal_serve.result_tag(spec, sweep)
+        self.assertIn("draws32", tag)
+        self.assertIn("temperature1", tag)
+        self.assertIn("topk40", tag)
+        self.assertIn("topp0.8", tag)
+        self.assertIn("seed17", modal_serve.result_tag(spec, default, seed=17))
+
+    def valid_grid_document(self):
+        return {
+            "schema": 1,
+            "runs": [
+                {
+                    "model": "base",
+                    "panels": ["dev", "tm1-paper", "turk"],
+                    "general": False,
+                    "repeats": 3,
+                    "draws": 32,
+                    "temperature": 1.0,
+                    "top-k": 40,
+                    "top-p": 0.8,
+                    "prompt-variant": "instructed",
+                    "repair-words": 1,
+                    "decode": "filter",
+                    "row-limit": 100,
+                    "wording": "new",
+                }
+            ],
+        }
+
+    def test_grid_parsing_normalizes_entries_and_expands_repeats(self):
+        entries = modal_serve.parse_grid_document(self.valid_grid_document())
+        self.assertEqual(1, len(entries))
+        entry = entries[0]
+        self.assertEqual("base", entry["model"])
+        self.assertEqual(["dev", "tm1-paper", "turk"], entry["panels"])
+        self.assertFalse(entry["general"])
+        self.assertEqual(3, entry["repeats"])
+        options = entry["options"]
+        self.assertEqual(32, options["draws"])
+        self.assertEqual(1.0, options["temperature"])
+        self.assertEqual(40, options["top_k"])
+        self.assertEqual(0.8, options["top_p"])
+        self.assertEqual("instructed", options["prompt_variant"])
+        self.assertEqual(1, options["repair_words"])
+        expanded = modal_serve.expand_grid_entries(entries)
+        self.assertEqual([42, 17, 73], [row["seed"] for row in expanded])
+        self.assertEqual(3, len({row["output_tag"] for row in expanded}))
+
+    def test_grid_rejects_unknown_option_and_bad_values(self):
+        document = self.valid_grid_document()
+        document["runs"][0]["surprise"] = True
+        with self.assertRaisesRegex(ValueError, "unknown options"):
+            modal_serve.parse_grid_document(document)
+        document = self.valid_grid_document()
+        document["runs"][0]["top-p"] = 1.5
+        with self.assertRaisesRegex(ValueError, "top_p"):
+            modal_serve.parse_grid_document(document)
+        document = self.valid_grid_document()
+        document["runs"][0]["general"] = "yes"
+        with self.assertRaisesRegex(ValueError, "general"):
+            modal_serve.parse_grid_document(document)
+
+    def test_grid_rejects_duplicate_result_tags(self):
+        document = self.valid_grid_document()
+        first = document["runs"][0]
+        first["repeats"] = 1
+        document["runs"].append(dict(first))
+        with self.assertRaisesRegex(ValueError, "duplicate result tag"):
+            modal_serve.parse_grid_document(document)
+
+    def test_grid_adapter_validation_reads_rank_and_rejects_missing_adapter(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            adapter = root / "checkpoints" / "run" / "checkpoint-10"
+            adapter.mkdir(parents=True)
+            (adapter / "adapter_config.json").write_text(json.dumps({"r": 128}))
+            entry = {
+                "model": "checkpoints/run/checkpoint-10",
+                "panels": ["dev"],
+                "general": False,
+                "repeats": 1,
+                "options": dict(vars(modal_serve.EvaluationOptions())),
+            }
+            with mock.patch.object(modal_serve, "VOLUME_ROOT", root):
+                expanded = modal_serve.expand_grid_entries([entry])
+                adapters, rank = modal_serve.grid_adapters(expanded)
+            self.assertEqual(128, rank)
+            self.assertEqual([("run-checkpoint-10", adapter)], adapters)
+            command = modal_serve.vllm_launch_command(8123, adapters, max_lora_rank=rank)
+            self.assertEqual("128", command[command.index("--max-lora-rank") + 1])
+            self.assertEqual(128, modal_serve.supported_lora_rank(100))
+            self.assertEqual("1", command[command.index("--max-loras") + 1])
+
+            missing = dict(entry)
+            missing["model"] = "checkpoints/run/checkpoint-20"
+            with mock.patch.object(modal_serve, "VOLUME_ROOT", root):
+                missing_expanded = modal_serve.expand_grid_entries([missing])
+                with self.assertRaises(FileNotFoundError):
+                    modal_serve.grid_adapters(missing_expanded)
+
+    def test_data_cache_key_uses_sources_manifest_and_commit(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            for relative in modal_serve.DATA_INPUT_FILES:
+                path = root / relative
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text("one", encoding="utf-8")
+            key_one, lock_one = modal_serve.data_cache_key("a" * 40, root)
+            key_repeat, lock_repeat = modal_serve.data_cache_key("a" * 40, root)
+            self.assertEqual(key_one, key_repeat)
+            self.assertEqual(lock_one, lock_repeat)
+            self.assertIn("a" * 40, key_one)
+            other_commit, _ = modal_serve.data_cache_key("b" * 40, root)
+            self.assertNotEqual(key_one, other_commit)
+            fingerprint_one = modal_serve.data_input_fingerprint(root)
+            (root / "competition/initials/data/build.py").write_text("two", encoding="utf-8")
+            self.assertNotEqual(fingerprint_one, modal_serve.data_input_fingerprint(root))
+
+    def test_processed_output_verification_accepts_and_rejects_hashes(self):
+        with tempfile.TemporaryDirectory() as directory:
+            processed = Path(directory)
+            payload = b'{"rows": 1}\n'
+            (processed / "dev.jsonl").write_bytes(payload)
+            digest = modal_serve.sha256_file(processed / "dev.jsonl")
+            manifest = {"splits": {"dev": {"path": "dev.jsonl", "sha256": digest, "bytes": len(payload), "rows": 1}}}
+            (processed / "manifest.json").write_text(json.dumps(manifest))
+            self.assertIsNone(modal_serve.processed_output_error(processed))
+            (processed / "dev.jsonl").write_bytes(b"{'rows': 2}\n")
+            self.assertIn("hash mismatch", modal_serve.processed_output_error(processed))
+
+    def test_copy_tree_atomic_copies_changed_files_only(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            source = root / "source"
+            target = root / "target"
+            (source / "nested").mkdir(parents=True)
+            (source / "nested" / "cache.bin").write_bytes(b"one")
+            first = modal_serve.copy_tree_atomic(source, target)
+            self.assertEqual({"files": 1, "bytes": 3}, first)
+            second = modal_serve.copy_tree_atomic(source, target)
+            self.assertEqual({"files": 0, "bytes": 0}, second)
+            (source / "nested" / "cache.bin").write_bytes(b"two")
+            third = modal_serve.copy_tree_atomic(source, target)
+            self.assertEqual({"files": 1, "bytes": 3}, third)
+            self.assertEqual(b"two", (target / "nested" / "cache.bin").read_bytes())
+
+    def test_compile_cache_env_sets_vllm_inductor_and_triton_roots(self):
+        env = modal_serve.compile_cache_env(Path("/mnt/halo/vllm-cache/sessions/one"))
+        self.assertEqual("/mnt/halo/vllm-cache/sessions/one/vllm", env["VLLM_CACHE_ROOT"])
+        self.assertEqual("/mnt/halo/vllm-cache/sessions/one/torchinductor", env["TORCHINDUCTOR_CACHE_DIR"])
+        self.assertEqual("/mnt/halo/vllm-cache/sessions/one/triton", env["TRITON_CACHE_DIR"])
 
 
 if __name__ == "__main__":

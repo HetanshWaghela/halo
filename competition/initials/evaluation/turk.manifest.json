@@ -1,0 +1,10 @@
+{
+  "splits": {
+    "turk": {
+      "format": "turk-dialogues",
+      "url": "https://aactext.org/turk/turk/turk-dialogues.txt",
+      "sha256": "7bd80a8a8fe1e3ee91158072b4adc198db691f96196b27acf28ea8335507dafb",
+      "license": "CC-BY-4.0 site statement; packaged readme says CC-BY-ND-3.0"
+    }
+  }
+}
