@@ -14,6 +14,7 @@ from competition.initials.data.distill_split import SPLIT_SIZES, stratified_spli
 from competition.initials.data.general import RenderedLength
 from competition.initials.evaluation.client import ChatClient
 from competition.initials.evaluation.constraints import constraint_results, validate_constraint_check
+from competition.initials.evaluation.general import score_answer
 from competition.initials.evaluation.jsonl import canonical_json, read_jsonl, sha256_file, write_json, write_jsonl
 
 BASE_MODEL = "nvidia/NVIDIA-Nemotron-3.5-Bolt-E2B-BF16"
@@ -30,10 +31,16 @@ THINKING_RE = re.compile(r"<\|think\|>|<\|channel>thought|<channel\|>|</?think>"
 
 
 def output_stem(verify: str) -> str:
-    return "general-cf" if verify == "constraint" else "general-sd"
+    if verify == "constraint":
+        return "general-cf"
+    if verify == "gsm8k":
+        return "general-math"
+    return "general-sd"
 
 
-def validate_prompt(row: dict[str, Any], path: Path, index: int, require_checks: bool = False) -> None:
+def validate_prompt(
+    row: dict[str, Any], path: Path, index: int, require_checks: bool = False, require_answer: bool = False
+) -> None:
     messages = row.get("messages")
     if not row.get("id") or not row.get("source") or not isinstance(messages, list) or not messages:
         raise ValueError(f"{path}:{index}: prompt rows need id, source and messages")
@@ -43,6 +50,11 @@ def validate_prompt(row: dict[str, Any], path: Path, index: int, require_checks:
         expected = "user" if position % 2 == 0 else "assistant"
         if message.get("role") != expected or not isinstance(message.get("content"), str):
             raise ValueError(f"{path}:{index}: messages must alternate user and assistant text turns")
+    if require_answer:
+        if not isinstance(row.get("answer"), str) or not str(row["answer"]).strip():
+            raise ValueError(f"{path}:{index}: gsm8k verification needs a gold answer")
+        if row.get("scoring") not in {"numeric", "last_numeric"}:
+            raise ValueError(f"{path}:{index}: gsm8k scoring must be numeric or last_numeric")
     if not require_checks:
         return
     checks = row.get("checks")
@@ -257,6 +269,9 @@ def evaluate_candidate(
 ) -> dict[str, Any]:
     basic_reason = response_drop_reason(answer, finish_reason)
     results = constraint_results(answer, prompt["checks"]) if verify == "constraint" and basic_reason is None else {}
+    correct = False
+    if verify == "gsm8k" and basic_reason is None:
+        correct = score_answer(answer, str(prompt["answer"]), str(prompt["scoring"]), prompt)
     reason = basic_reason
     rendered_tokens = 0
     if reason is None:
@@ -276,13 +291,18 @@ def evaluate_candidate(
         "rendered_tokens": rendered_tokens,
         "constraint_results": results,
         "constraints_passed": constraints_passed,
+        "correct": correct,
     }
 
 
 def selectable(candidate: dict[str, Any], verify: str) -> bool:
     if candidate["reason"] is not None:
         return False
-    return verify != "constraint" or bool(candidate["constraints_passed"])
+    if verify == "constraint":
+        return bool(candidate["constraints_passed"])
+    if verify == "gsm8k":
+        return bool(candidate["correct"])
+    return True
 
 
 def verification_detail(
@@ -304,11 +324,36 @@ def verification_detail(
     }
 
 
+def gsm8k_verification_detail(
+    prompt: dict[str, Any], candidates: list[dict[str, Any]], selected: dict[str, Any] | None
+) -> dict[str, Any]:
+    meta = prompt.get("meta") or {}
+    return {
+        "variant": str(meta.get("variant", "unknown")),
+        "scoring": str(prompt["scoring"]),
+        "candidates": [
+            {
+                "name": candidate["name"],
+                "drop_reason": candidate["reason"],
+                "scored": candidate["scored"],
+                "rendered_tokens": candidate["rendered_tokens"],
+                "correct": candidate["correct"],
+                "selected": selected is not None and candidate["name"] == selected["name"],
+            }
+            for candidate in candidates
+        ],
+    }
+
+
 def unselected_reason(candidates: list[dict[str, Any]], verify: str) -> str:
     reasons = [str(candidate["reason"]) for candidate in candidates if candidate["reason"] is not None]
     if len(reasons) == len(candidates) and reasons:
         return reasons[0]
-    return "constraint_failed" if verify == "constraint" else "empty_answer"
+    if verify == "constraint":
+        return "constraint_failed"
+    if verify == "gsm8k":
+        return "incorrect_answer"
+    return "empty_answer"
 
 
 def verification_summary(
@@ -374,6 +419,68 @@ def verification_summary(
     }
 
 
+def gsm8k_verification_summary(
+    rows: list[dict[str, Any]], drops: list[dict[str, Any]], samples: int, temperature: float
+) -> dict[str, Any]:
+    details = []
+    for row in rows:
+        detail = (row.get("meta") or {}).get("verification")
+        if not isinstance(detail, dict):
+            raise ValueError(f"row {row.get('id')!r} has no verification details")
+        details.append((detail, True))
+    for drop in drops:
+        detail = drop.get("verification")
+        if not isinstance(detail, dict):
+            raise ValueError(f"dropped row {drop.get('id')!r} has no verification details")
+        details.append((detail, False))
+
+    variant_counts: dict[str, Counter] = defaultdict(Counter)
+    candidate_drops: Counter = Counter()
+    selected_by: Counter = Counter()
+    for detail, kept in details:
+        variant = str(detail.get("variant") or "unknown")
+        counts = variant_counts[variant]
+        counts["prompts"] += 1
+        counts["rows"] += int(kept)
+        for candidate in detail["candidates"]:
+            counts["candidates"] += 1
+            if candidate["drop_reason"] is not None:
+                candidate_drops[str(candidate["drop_reason"])] += 1
+            if candidate["correct"]:
+                counts["correct_candidates"] += 1
+                if candidate["name"] == "greedy":
+                    counts["greedy_correct_prompts"] += 1
+            if candidate["selected"]:
+                selected_by["greedy" if candidate["name"] == "greedy" else "sample"] += 1
+
+    variants = {}
+    for variant in sorted(variant_counts):
+        counts = variant_counts[variant]
+        prompts = counts["prompts"]
+        candidates = counts["candidates"]
+        variants[variant] = {
+            "prompts": prompts,
+            "rows": counts["rows"],
+            "dropped": prompts - counts["rows"],
+            "row_rate": (counts["rows"] / prompts) if prompts else 0.0,
+            "candidates": candidates,
+            "correct_candidates": counts["correct_candidates"],
+            "candidate_correct_rate": (counts["correct_candidates"] / candidates) if candidates else 0.0,
+            "greedy_correct_prompts": counts["greedy_correct_prompts"],
+            "greedy_correct_rate": (counts["greedy_correct_prompts"] / prompts) if prompts else 0.0,
+        }
+    return {
+        "mode": "gsm8k",
+        "samples_per_prompt": samples,
+        "sample_temperature": temperature,
+        "candidates": sum(counts["candidates"] for counts in variant_counts.values()),
+        "correct_candidates": sum(counts["correct_candidates"] for counts in variant_counts.values()),
+        "candidate_drops": dict(sorted(candidate_drops.items())),
+        "selected_by": dict(sorted(selected_by.items())),
+        "variants": variants,
+    }
+
+
 def distill(
     input_path: Path,
     output_dir: Path,
@@ -395,17 +502,25 @@ def distill(
     renderer: Any = None,
     client: Any = None,
 ) -> dict[str, Any]:
-    if verify not in {"none", "constraint"}:
-        raise ValueError("verify must be none or constraint")
+    if verify not in {"none", "constraint", "gsm8k"}:
+        raise ValueError("verify must be none, constraint or gsm8k")
     if samples < 0:
         raise ValueError("samples must be non-negative")
-    if samples and verify != "constraint":
-        raise ValueError("samples require constraint verification")
+    if samples and verify not in {"constraint", "gsm8k"}:
+        raise ValueError("samples require constraint or gsm8k verification")
+    if verify == "gsm8k" and not samples:
+        raise ValueError("gsm8k verification requires at least one sample")
     prompts = read_jsonl(input_path)
     if max_items is not None:
         prompts = prompts[:max_items]
     for index, prompt in enumerate(prompts, 1):
-        validate_prompt(prompt, input_path, index, require_checks=verify == "constraint")
+        validate_prompt(
+            prompt,
+            input_path,
+            index,
+            require_checks=verify == "constraint",
+            require_answer=verify == "gsm8k",
+        )
     prompt_ids = [str(prompt["id"]) for prompt in prompts]
     if len(set(prompt_ids)) != len(prompt_ids):
         raise ValueError("prompt input contains duplicate ids")
@@ -473,6 +588,8 @@ def distill(
             verification = None
             if verify == "constraint":
                 verification = verification_detail(prompt["checks"], candidates, selected)
+            elif verify == "gsm8k":
+                verification = gsm8k_verification_detail(prompt, candidates, selected)
             if selected is not None:
                 row = training_row(
                     prompt, selected["answer"], model, revision, selected["rendered_tokens"], verification
@@ -501,7 +618,7 @@ def distill(
     sizes = split_sizes or SPLIT_SIZES
     split_infos = {}
     for name, target in sorted(sizes.items()):
-        if max_items is not None or verify == "constraint":
+        if max_items is not None or verify != "none":
             target = min(target, len(rows))
         split_rows = stratified_split(rows, seed, target)
         path = output_dir / f"{stem}-{name}.jsonl"
@@ -546,12 +663,15 @@ def distill(
             "splits": split_infos,
         },
     }
-    if verify == "constraint":
+    if verify in {"constraint", "gsm8k"}:
         manifest["output_stem"] = stem
         manifest["settings"]["samples"] = samples
         manifest["settings"]["sample_temperature"] = temperature
         manifest["settings"]["verify"] = verify
-        manifest["verification"] = verification_summary(rows, drops, samples, temperature)
+        if verify == "constraint":
+            manifest["verification"] = verification_summary(rows, drops, samples, temperature)
+        else:
+            manifest["verification"] = gsm8k_verification_summary(rows, drops, samples, temperature)
     write_json(output_dir / f"{stem}.manifest.json", manifest)
     return manifest
 
@@ -572,12 +692,14 @@ def main() -> None:
     parser.add_argument("--max-items", type=int)
     parser.add_argument("--samples", type=int, default=SAMPLES)
     parser.add_argument("--temperature", type=float, default=TEMPERATURE)
-    parser.add_argument("--verify", choices=("none", "constraint"), default=VERIFY)
+    parser.add_argument("--verify", choices=("none", "constraint", "gsm8k"), default=VERIFY)
     args = parser.parse_args()
     if not args.endpoint:
         parser.error("set VLLM_SERVER_URL or pass --endpoint")
-    if args.samples and args.verify != "constraint":
-        parser.error("--samples requires --verify constraint")
+    if args.samples and args.verify not in {"constraint", "gsm8k"}:
+        parser.error("--samples requires --verify constraint or --verify gsm8k")
+    if args.verify == "gsm8k" and not args.samples:
+        parser.error("--verify gsm8k requires --samples")
     manifest = distill(
         args.input,
         args.output_dir,

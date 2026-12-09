@@ -26,6 +26,8 @@ BANNED = tuple(
 QASC_REVISION = "a34ba204eb9a33b919c10cc08f4f1c8dae5ec070"
 GSM8K_REVISION = "740312add88f781978c0658806c59bc2815b9866"
 IFEVAL_REVISION = "966cd89545d6b6acfd7638bc708b98261ca58e84"
+INSTRUCTION_ROWS = 300
+LEGACY_INSTRUCTION_ROWS = 100
 
 
 def canonical(row: dict[str, Any]) -> str:
@@ -149,6 +151,7 @@ def ifeval_checks(instruction_ids: list[str], kwargs: list[dict[str, Any]]) -> l
         "startend:end_checker",
         "detectable_format:number_highlighted_sections",
         "detectable_format:multiple_sections",
+        "startend:quotation",
     }
     for instruction, values in zip(instruction_ids, kwargs, strict=True):
         if instruction not in supported:
@@ -174,27 +177,29 @@ def ifeval_checks(instruction_ids: list[str], kwargs: list[dict[str, Any]]) -> l
     return checks
 
 
-def read_ifeval(path: Path, seed: int) -> list[dict[str, Any]]:
+def read_ifeval(path: Path, seed: int, rows_wanted: int = INSTRUCTION_ROWS) -> list[dict[str, Any]]:
     with open(path, encoding="utf-8") as handle:
         rows = stable_shuffle(seed, [json.loads(line) for line in handle], "ifeval-general")
-    selected = []
+    legacy = []
+    additional = []
     for row in rows:
         prompt = clean_prompt(row["prompt"])
-        checks = ifeval_checks(list(row["instruction_id_list"]), list(row["kwargs"]))
+        instruction_ids = list(row["instruction_id_list"])
+        checks = ifeval_checks(instruction_ids, list(row["kwargs"]))
         if checks is None or not acceptable(prompt):
             continue
-        selected.append(
-            {
-                "prompt": prompt,
-                "answer": canonical({"checks": checks}),
-                "scoring": "ifeval",
-                "checks": checks,
-                "source_item": f"ifeval-{row['key']}",
-            }
-        )
-        if len(selected) == 100:
-            return selected
-    raise RuntimeError("not enough usable IFEval rows")
+        item = {
+            "prompt": prompt,
+            "answer": canonical({"checks": checks}),
+            "scoring": "ifeval",
+            "checks": checks,
+            "source_item": f"ifeval-{row['key']}",
+        }
+        if len(legacy) < LEGACY_INSTRUCTION_ROWS and "startend:quotation" not in instruction_ids:
+            legacy.append(item)
+        else:
+            additional.append(item)
+    return [*legacy, *additional][:rows_wanted]
 
 
 def choose(values: tuple[str, ...], index: int) -> str:

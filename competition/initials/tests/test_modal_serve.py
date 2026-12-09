@@ -73,6 +73,19 @@ class ModalServeTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             modal_serve.parse_pool("other")
 
+    def test_gsm8k_pool_commands_add_verified_sampling(self):
+        output = Path("/mnt/halo/distill/math-v1")
+        prompt_command = modal_serve.gsm8k_prompts_command(output)
+        self.assertEqual(["python", "-m", "competition.initials.data.gsm8k_prompts"], prompt_command[:3])
+        self.assertEqual(str(output), prompt_command[prompt_command.index("--output-dir") + 1])
+        command = modal_serve.self_distill_command(
+            output / "gsm8k-prompts.jsonl", output, "http://127.0.0.1:8123", "gsm8k"
+        )
+        self.assertEqual("4", command[command.index("--samples") + 1])
+        self.assertEqual("0.7", command[command.index("--temperature") + 1])
+        self.assertEqual("gsm8k", command[command.index("--verify") + 1])
+        self.assertEqual("gsm8k", modal_serve.parse_pool("gsm8k"))
+
     def test_evaluation_command_carries_seed_input_hash_and_endpoint(self):
         panel = {"panel": "tm1", "path": Path("/workspace/data/tm1.jsonl"), "sha256": "abc123"}
         command = modal_serve.evaluation_command(panel, "adapter", "http://127.0.0.1:8123", Path("/out/tm1"))

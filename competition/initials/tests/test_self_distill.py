@@ -8,7 +8,7 @@ from pathlib import Path
 from competition.initials.data.build import generated_split_files
 from competition.initials.evaluation.jsonl import read_jsonl, write_jsonl
 from competition.initials.evaluation.mock_server import Handler, MockState
-from competition.initials.scripts.self_distill import distill, stratified_split
+from competition.initials.scripts.self_distill import distill, evaluate_candidate, selectable, stratified_split
 
 
 class DistillHandler(Handler):
@@ -47,11 +47,27 @@ class DistillHandler(Handler):
             if "thinking-case" in content:
                 return "<|think|>scratch<|think|> answer", finish
             if not sampled:
+                if "math-greedy" in content:
+                    return "42", finish
+                if "math-sample" in content or "math-first-sample" in content or "math-none" in content:
+                    return "41", finish
+                if "math-free-greedy" in content:
+                    return "The total starts at 41 but ends at 42", finish
                 if "cf-pass-sample" in content or "cf-none-pass" in content:
                     return "a failing, answer", finish
                 if "cf-pass-greedy" in content:
                     return "a clean answer", finish
                 return f"Base answer to {content}", finish
+            if "math-greedy" in content:
+                return "41", finish
+            if "math-sample" in content:
+                return ["41 again", "42"][min(sampled - 1, 1)], finish
+            if "math-first-sample" in content:
+                return ["42 first and 43 later", "42"][min(sampled - 1, 1)], finish
+            if "math-free-greedy" in content:
+                return "41", finish
+            if "math-none" in content:
+                return ["42 then 41", "no number"][min(sampled - 1, 1)], finish
             if "cf-pass-sample" in content:
                 return ["another failing, answer", "a clean answer"][min(sampled - 1, 1)], finish
             if "cf-none-pass" in content:
@@ -95,6 +111,14 @@ def prompt_row(row_id, source, content):
             "group": f"group-{row_id}",
         },
     }
+
+
+def math_prompt_row(row_id, source, content, scoring, variant):
+    row = prompt_row(row_id, source, content)
+    row["answer"] = "42"
+    row["scoring"] = scoring
+    row["meta"]["variant"] = variant
+    return row
 
 
 def prompt_rows():
@@ -300,6 +324,104 @@ class SelfDistillTest(unittest.TestCase):
             requests = list(DistillHandler.state.requests)
             self.assertTrue(any(request["n"] == 2 and request["temperature"] == 0.7 for request in requests))
             self.assertTrue(any(request["n"] == 1 and request["temperature"] == 0.0 for request in requests))
+
+    def test_gsm8k_verification_prefers_correct_greedy_then_first_correct_sample(self):
+        specs = [
+            math_prompt_row("m01", "gsm8k-numeric", "math-greedy question", "numeric", "numeric-only"),
+            math_prompt_row("m02", "gsm8k-numeric", "math-sample question", "numeric", "numeric-only"),
+            math_prompt_row("m03", "gsm8k-numeric", "math-first-sample question", "numeric", "numeric-only"),
+            math_prompt_row("m04", "gsm8k-free", "math-free-greedy question", "last_numeric", "free-response"),
+            math_prompt_row("m05", "gsm8k-free", "math-none question", "last_numeric", "free-response"),
+        ]
+        with tempfile.TemporaryDirectory() as first, tempfile.TemporaryDirectory() as second:
+            manifests = []
+            outputs = []
+            for directory in (Path(first), Path(second)):
+                input_path = directory / "gsm8k-prompts.jsonl"
+                write_jsonl(input_path, specs)
+                output = directory / "out"
+                manifest = distill(
+                    input_path,
+                    output,
+                    self.endpoint,
+                    "test-model",
+                    "test-revision",
+                    None,
+                    workers=3,
+                    batch_size=4,
+                    samples=2,
+                    temperature=0.7,
+                    verify="gsm8k",
+                    renderer=LengthRenderer(),
+                )
+                manifests.append(manifest)
+                outputs.append(output)
+
+            manifest = manifests[0]
+            output = outputs[0]
+            rows = read_jsonl(output / "general-math.jsonl")
+            drops = read_jsonl(output / "general-math-dropped.jsonl")
+            self.assertEqual([row["id"] for row in rows], ["m01", "m02", "m03", "m04"])
+            self.assertEqual(rows[0]["messages"][-1]["content"], "42")
+            self.assertEqual(rows[1]["messages"][-1]["content"], "42")
+            self.assertEqual(rows[2]["messages"][-1]["content"], "42 first and 43 later")
+            self.assertEqual(rows[3]["messages"][-1]["content"], "The total starts at 41 but ends at 42")
+            self.assertNotIn("answer", rows[0])
+            self.assertNotIn("scoring", rows[0])
+
+            verification1 = rows[0]["meta"]["verification"]
+            verification2 = rows[1]["meta"]["verification"]
+            verification3 = rows[2]["meta"]["verification"]
+            self.assertTrue(verification1["candidates"][0]["selected"])
+            self.assertFalse(verification2["candidates"][0]["correct"])
+            self.assertTrue(verification2["candidates"][2]["selected"])
+            self.assertTrue(verification3["candidates"][1]["selected"])
+            self.assertEqual(verification1["variant"], "numeric-only")
+            self.assertEqual(rows[3]["meta"]["verification"]["variant"], "free-response")
+
+            self.assertEqual([drop["id"] for drop in drops], ["m05"])
+            self.assertEqual(drops[0]["reason"], "incorrect_answer")
+            self.assertEqual(manifest["output_stem"], "general-math")
+            variants = manifest["verification"]["variants"]
+            self.assertEqual(variants["numeric-only"]["prompts"], 3)
+            self.assertEqual(variants["numeric-only"]["rows"], 3)
+            self.assertEqual(variants["numeric-only"]["row_rate"], 1.0)
+            self.assertEqual(variants["numeric-only"]["correct_candidates"], 4)
+            self.assertEqual(variants["free-response"]["prompts"], 2)
+            self.assertEqual(variants["free-response"]["rows"], 1)
+            self.assertEqual(variants["free-response"]["row_rate"], 0.5)
+            self.assertEqual(manifest["verification"]["selected_by"], {"greedy": 2, "sample": 2})
+            self.assertEqual(
+                (outputs[0] / "general-math.jsonl").read_bytes(), (outputs[1] / "general-math.jsonl").read_bytes()
+            )
+            self.assertEqual(
+                (outputs[0] / "general-math-dropped.jsonl").read_bytes(),
+                (outputs[1] / "general-math-dropped.jsonl").read_bytes(),
+            )
+
+    def test_gsm8k_existing_drop_rules_take_precedence_over_correctness(self):
+        prompt = math_prompt_row("m01", "gsm8k-numeric", "math question", "numeric", "numeric-only")
+        cases = [
+            ("42", "length", 1600, "length", False),
+            ("<think>42</think>", "stop", 1600, "thinking_tags", False),
+            ("", "stop", 1600, "empty_answer", False),
+            ("42", "stop", 9, "over_max_rendered_tokens", True),
+        ]
+        for answer, finish_reason, max_rendered_tokens, reason, correct in cases:
+            with self.subTest(reason=reason):
+                candidate = evaluate_candidate(
+                    prompt,
+                    "greedy",
+                    answer,
+                    finish_reason,
+                    LengthRenderer(),
+                    max_rendered_tokens,
+                    {},
+                    "gsm8k",
+                )
+                self.assertEqual(candidate["reason"], reason)
+                self.assertEqual(candidate["correct"], correct)
+                self.assertFalse(selectable(candidate, "gsm8k"))
 
     def test_stratified_split_is_deterministic_and_keeps_source_order(self):
         rows = []
