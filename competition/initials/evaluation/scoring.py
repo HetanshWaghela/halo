@@ -62,7 +62,8 @@ def summarize_scores(items: list[dict[str, Any]]) -> dict[str, Any]:
             result[metric] = {"hits": hits, "rate": hits / len(rows) if rows else 0.0}
         return result
 
-    summary: dict[str, Any] = {"all": bundle(items), "by_wording": {}, "by_noise": {}}
+    strict_items = [item for item in items if item.get("wording") == "new" and not bool(item.get("near_duplicate"))]
+    summary: dict[str, Any] = {"all": bundle(items), "strict": bundle(strict_items), "by_wording": {}, "by_noise": {}}
     for key, rows in sorted(_group(items, "wording").items()):
         summary["by_wording"][key] = bundle(rows)
     for key, rows in sorted(_group(items, "noise").items()):

@@ -254,9 +254,9 @@ def _answer_batch(
     return [_response_output(response, max_tokens) for response in responses]
 
 
-def paired_bootstrap_interval(rows: list[dict[str, Any]], seed: int, category: str) -> list[float]:
+def paired_bootstrap_distribution(rows: list[dict[str, Any]], seed: int, category: str) -> list[float]:
     if not rows:
-        return [0.0, 0.0]
+        return []
     key = int.from_bytes(hashlib.sha256(f"{seed}:general-bootstrap:{category}".encode()).digest()[:8], "big")
     rng = random.Random(key)
     differences = []
@@ -270,6 +270,13 @@ def paired_bootstrap_interval(rows: list[dict[str, Any]], seed: int, category: s
             tuned_hits += int(row["tuned_correct"])
         differences.append(100.0 * (tuned_hits - base_hits) / count)
     differences.sort()
+    return differences
+
+
+def paired_bootstrap_interval(rows: list[dict[str, Any]], seed: int, category: str) -> list[float]:
+    differences = paired_bootstrap_distribution(rows, seed, category)
+    if not differences:
+        return [0.0, 0.0]
     return [differences[(BOOTSTRAP_REPLICATES * 25) // 1000], differences[(BOOTSTRAP_REPLICATES * 975) // 1000 - 1]]
 
 
@@ -306,7 +313,16 @@ def summarize_categories(
         base_rate = base_hits / len(subset)
         tuned_rate = tuned_hits / len(subset)
         drop = 100.0 * (base_rate - tuned_rate)
-        interval = paired_bootstrap_interval(subset, seed, category)
+        distribution = paired_bootstrap_distribution(subset, seed, category)
+        if distribution:
+            interval = [
+                distribution[(BOOTSTRAP_REPLICATES * 25) // 1000],
+                distribution[(BOOTSTRAP_REPLICATES * 975) // 1000 - 1],
+            ]
+            minimum_detectable = (interval[1] - interval[0]) / 2.0
+        else:
+            interval = [0.0, 0.0]
+            minimum_detectable = 0.0
         categories[category] = {
             "items": len(subset),
             "base_hits": base_hits,
@@ -319,6 +335,8 @@ def summarize_categories(
             "tuned_rate": tuned_rate,
             "drop_points": drop,
             "tuned_minus_base_points_ci95": interval,
+            "minimum_detectable_points_at_95": minimum_detectable,
+            "minimum_detectable_method": "half the width of the paired bootstrap 95% interval on this fixed panel",
             "bootstrap_replicates": BOOTSTRAP_REPLICATES,
         }
         if drop > fail_drop:
@@ -408,7 +426,8 @@ def main() -> None:
         print(
             f"{category}: base={data['base_hits']}/{data['items']} tuned={data['tuned_hits']}/{data['items']} "
             f"cap_hits base={data['base_cap_hits']} tuned={data['tuned_cap_hits']} "
-            f"drop={data['drop_points']:.2f} points ci95={data['tuned_minus_base_points_ci95']}"
+            f"drop={data['drop_points']:.2f} points ci95={data['tuned_minus_base_points_ci95']} "
+            f"minimum_detectable={data['minimum_detectable_points_at_95']:.2f} points"
         )
     print(f"max_drop_points={summary['max_drop_points']:.2f} fail_drop={args.fail_drop:.2f}")
     print("PASS" if summary["passes"] else "FAIL")

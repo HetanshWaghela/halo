@@ -11,6 +11,7 @@ from competition.initials.data.build import (
     fetch_generated_rows,
     filter_first_letter_rows,
     first_letter_drop_reason,
+    generated_row_drop_reason,
     length_percentiles,
     sha256_file,
     validate_generated_rows,
@@ -68,8 +69,11 @@ class DataBuildTest(unittest.TestCase):
         self.assertEqual(
             first_letter_drop_reason(seed_row("g-t00", "I am going to kill you.")), "abusive_or_threatening"
         )
-        self.assertEqual(first_letter_drop_reason(seed_row("g-t00", "one " * 26)), "over_25_words")
-        self.assertIsNone(first_letter_drop_reason(seed_row("g-t00", "This swearing stays, damn it.")))
+        self.assertEqual(
+            first_letter_drop_reason(seed_row("g-t00", " ".join(f"w{i}" for i in range(26)))), "over_25_words"
+        )
+        self.assertEqual(first_letter_drop_reason(seed_row("g-t00", "This swearing goes, damn it.")), "profanity")
+        self.assertIsNone(first_letter_drop_reason(seed_row("g-t00", "This ordinary sentence stays.")))
 
     def test_negated_or_figurative_violence_is_not_a_threat(self):
         self.assertFalse(abusive_or_threatening("A little cake won't kill you."))
@@ -77,7 +81,7 @@ class DataBuildTest(unittest.TestCase):
         self.assertTrue(abusive_or_threatening("I'm going to shoot you."))
 
     def test_filter_first_letter_rows_counts_examples(self):
-        rows = [seed_row("g-t00", "Okay."), seed_row("g-t01", "[laughs]"), seed_row("g-t02", "!!!")]
+        rows = [seed_row("g-t00", "Okay then."), seed_row("g-t01", "[laughs]"), seed_row("g-t02", "!!!")]
         kept, stats, examples = filter_first_letter_rows(rows)
         self.assertEqual(len(kept), 1)
         self.assertEqual(stats["bracketed_text_dropped"], 1)
@@ -107,19 +111,19 @@ class DataBuildTest(unittest.TestCase):
             source.write_bytes(payload)
             processed = root / "processed"
             processed.mkdir()
-            info, copied_counts, split_infos = fetch_generated_rows(
+            generated = fetch_generated_rows(
                 "https://example.invalid/general-sd.jsonl",
                 sha256_file(source),
                 root / "raw",
                 processed,
                 {"pilot5": 1, "pilot20": 2},
             )
-            self.assertEqual(counts, copied_counts)
-            self.assertEqual(2, info["rows"])
-            self.assertEqual(payload, (processed / "general-sd.jsonl").read_bytes())
-            self.assertEqual({"general-sd-pilot5", "general-sd-pilot20"}, set(split_infos))
-            self.assertEqual(1, split_infos["general-sd-pilot5"]["rows"])
-            self.assertEqual(2, split_infos["general-sd-pilot20"]["rows"])
+            self.assertEqual(counts, generated["counts"])
+            self.assertEqual(2, generated["info"]["rows"])
+            self.assertEqual(2, len(generated["rows"]))
+            self.assertEqual({"general-sd-pilot5", "general-sd-pilot20"}, set(generated["splits"]))
+            self.assertEqual(1, generated["splits"]["general-sd-pilot5"]["rows"])
+            self.assertEqual(2, generated["splits"]["general-sd-pilot20"]["rows"])
             with self.assertRaises(ValueError):
                 fetch_generated_rows("https://example.invalid/general-sd.jsonl", "0" * 64, root / "raw", processed)
         with self.assertRaises(ValueError):
@@ -128,6 +132,40 @@ class DataBuildTest(unittest.TestCase):
         bad["meta"] = {"source": "oasst2", "split": "test"}
         with self.assertRaises(ValueError):
             validate_generated_rows((json.dumps(bad) + "\n").encode())
+
+    def test_quality_rules_cover_context_and_surface_defects(self):
+        history = (("A", "I'm going to kill you."),)
+        self.assertEqual(
+            first_letter_drop_reason(seed_row("g-t00", "Please stop.", history)), "abusive_or_threatening_context"
+        )
+        self.assertEqual(first_letter_drop_reason(seed_row("g-t00", "Pardon?")), "one_word_target")
+        repeated = "Hi, can you help me find can you help me find a new artist?"
+        self.assertEqual(first_letter_drop_reason(seed_row("g-t00", repeated)), "adjacent_repeated_phrase")
+        messy = (("A", "I donothavereservationnumbers at the moment."),)
+        self.assertEqual(
+            first_letter_drop_reason(seed_row("g-t00", "I need the number.", messy)), "overlong_token_context"
+        )
+        self.assertEqual(first_letter_drop_reason(seed_row("g-t00", "Cashier: That'll be $7.50.")), "speaker_prefix")
+        broken = "Area does not matter, Ill go with anyone that you recommend."
+        self.assertEqual(first_letter_drop_reason(seed_row("g-t00", broken)), "malformed_contraction")
+        self.assertEqual(first_letter_drop_reason(seed_row("g-t00", "Oh ok, get on meds now...")), "medical_directive")
+        self.assertEqual(
+            first_letter_drop_reason(seed_row("g-t00", "Finally. Your soul is mine now.")), "graphic_or_coercive"
+        )
+
+    def test_generated_rows_drop_ungrounded_previous_context(self):
+        row = {
+            "messages": [
+                {"role": "user", "content": "Explain Python lists."},
+                {"role": "assistant", "content": "I apologize for the mistake in my previous answer."},
+            ]
+        }
+        self.assertEqual(generated_row_drop_reason(row), "missing_previous_context")
+        row["messages"][1]["content"] = "Python lists store ordered values."
+        self.assertIsNone(generated_row_drop_reason(row))
+        row["messages"].insert(1, {"role": "assistant", "content": "A first answer"})
+        row["messages"][-1]["content"] = "As I mentioned, Python lists store ordered values."
+        self.assertIsNone(generated_row_drop_reason(row))
 
 
 if __name__ == "__main__":

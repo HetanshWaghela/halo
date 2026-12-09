@@ -17,7 +17,8 @@ def _relation(count: int, relation: str, expected: int) -> bool:
 
 
 def _keyword_count(output: str, keyword: str) -> int:
-    return output.casefold().count(keyword.casefold())
+    pattern = r"\b" + re.escape(keyword.casefold()) + r"\b"
+    return len(re.findall(pattern, output.casefold()))
 
 
 def _paragraph_count(output: str) -> int:
@@ -26,7 +27,7 @@ def _paragraph_count(output: str) -> int:
 
 
 def _capital_words(output: str) -> int:
-    return sum(1 for word in _WORD.findall(output) if len(word) > 1 and word.isupper())
+    return sum(1 for word in _WORD.findall(output) if word.isupper())
 
 
 def check_constraint(output: str, check: dict[str, Any]) -> bool:

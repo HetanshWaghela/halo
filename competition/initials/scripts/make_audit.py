@@ -2,12 +2,13 @@
 
 import argparse
 import json
+import random
 import re
 import unicodedata
 from pathlib import Path
 from typing import Any
 
-from competition.initials.data.noise import stable_shuffle
+import yaml
 
 TERMINAL_RE = re.compile(r"[.!?…]")
 EMAIL_RE = re.compile(r"\b[\w.+-]+@[\w-]+\.[\w.]+\b")
@@ -108,12 +109,32 @@ def audit_row(index: int, row: dict[str, Any], note: str | None = None) -> str:
     return "\n".join(lines)
 
 
-def make_audit(train_path: Path, general_path: Path, output: Path, seed: int) -> dict[str, int]:
-    first_letter = read_jsonl(train_path)
-    general = read_jsonl(general_path)
-    combined = [("train", row) for row in first_letter] + [("general", row) for row in general]
-    indices = stable_shuffle(seed, list(range(len(combined))), "audit-140-sample")[:100]
-    sample = [combined[index][1] for index in sorted(indices)]
+def recipe_data_files(recipe_path: Path, data_dir: Path | None = None) -> list[Path]:
+    recipe = yaml.safe_load(recipe_path.read_text(encoding="utf-8"))
+    dataset = recipe.get("dataset") if isinstance(recipe, dict) else None
+    if not isinstance(dataset, list) or not dataset:
+        raise ValueError(f"{recipe_path} has no dataset list")
+    files = []
+    for entry in dataset:
+        if not isinstance(entry, str):
+            raise ValueError(f"{recipe_path} dataset entries must be file paths")
+        path = Path(entry)
+        if data_dir is not None:
+            path = data_dir / path.name
+        if not path.is_file():
+            raise FileNotFoundError(f"recipe data file does not exist: {path}")
+        files.append(path)
+    return files
+
+
+def make_audit(data_files: list[Path], output: Path, seed: int) -> dict[str, int]:
+    combined = []
+    for path in data_files:
+        combined.extend((path.name, row) for row in read_jsonl(path))
+    if len(combined) < 100:
+        raise ValueError(f"recipe mixture has {len(combined)} rows, expected at least 100")
+    indices = random.Random(seed).sample(range(len(combined)), 100)
+    sample = [combined[index][1] for index in indices]
 
     flagged = []
     seen = set()
@@ -129,11 +150,13 @@ def make_audit(train_path: Path, general_path: Path, output: Path, seed: int) ->
     parts = [
         "# Training-data audit, 140 rows",
         "",
-        "The first 100 rows are a uniform random sample with fixed seed 42. The final block holds up to 40 rows selected only because an automatic check flagged them; the reason is printed above each row.",
+        f"The first 100 rows are a uniform random sample with fixed seed {seed} from the exact files in the training recipe. The final block holds up to 40 rows selected only because an automatic check flagged them; the reason is printed above each row.",
         "",
-        "## Uniform random sample",
+        "## Recipe files",
         "",
     ]
+    parts.extend(f"- `{path.name}`" for path in data_files)
+    parts.extend(["", "## Uniform random sample", ""])
     parts.extend(audit_row(index, row) for index, row in enumerate(sample, 1))
     parts.extend(["## Flagged rows", ""])
     parts.extend(audit_row(100 + index, row, note) for index, (row, note) in enumerate(flagged, 1))
@@ -145,12 +168,18 @@ def make_audit(train_path: Path, general_path: Path, output: Path, seed: int) ->
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="Write the 140-row human data audit")
+    parser.add_argument("--recipe", type=Path, help="training recipe whose dataset files are sampled")
+    parser.add_argument("--data-dir", type=Path, help="directory holding the files named in the recipe")
     parser.add_argument("--train", type=Path, default=Path("/tmp/initials-data/processed/train.jsonl"))
     parser.add_argument("--general", type=Path, default=Path("/tmp/initials-data/processed/general.jsonl"))
     parser.add_argument("--output", type=Path, default=Path("/data/home/build/reports/audit-140.md"))
     parser.add_argument("--seed", type=int, default=42)
     args = parser.parse_args()
-    counts = make_audit(args.train, args.general, args.output, args.seed)
+    if args.recipe is not None:
+        data_files = recipe_data_files(args.recipe, args.data_dir)
+    else:
+        data_files = [args.train, args.general]
+    counts = make_audit(data_files, args.output, args.seed)
     print(f"sample_rows={counts['sample_rows']}")
     print(f"flagged_rows={counts['flagged_rows']}")
     print(f"wrote {args.output}")

@@ -221,9 +221,12 @@ class SelfDistillTest(unittest.TestCase):
             )
             rebuilt = Path(second) / "rebuilt"
             rebuilt.mkdir()
-            generated_split_files(
-                (fresh_output / "general-sd.jsonl").read_bytes(), rebuilt, {"pilot5": 2, "pilot20": 4}
-            )
+            generated_rows = [
+                json.loads(line)
+                for line in (fresh_output / "general-sd.jsonl").read_text(encoding="utf-8").splitlines()
+                if line.strip()
+            ]
+            generated_split_files(generated_rows, rebuilt, {"pilot5": 2, "pilot20": 4})
             self.assertEqual(
                 (fresh_output / "general-sd-pilot20.jsonl").read_bytes(),
                 (rebuilt / "general-sd-pilot20.jsonl").read_bytes(),

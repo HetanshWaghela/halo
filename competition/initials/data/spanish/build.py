@@ -16,6 +16,11 @@ import pyarrow.parquet as parquet
 
 from competition.initials.common.letters import letters_for
 from competition.initials.common.prompt import build_prompt
+from competition.initials.data.contamination import (
+    training_texts_from_files,
+    unique_token_sets,
+    wording_label,
+)
 
 SEED = 42
 TEST_ROWS = 320
@@ -307,7 +312,7 @@ def write_manifest(path: Path, manifest: dict[str, Any]) -> dict[str, Any]:
     return {"path": path.name, "bytes": len(text.encode("utf-8")), "sha256": sha256_text(text)}
 
 
-def build(cache: Path, rows_wanted: int, seed: int) -> dict[str, Any]:
+def build(cache: Path, rows_wanted: int, seed: int, training_files: list[Path]) -> dict[str, Any]:
     source_dir = cache / "sources" / "openassistant-oasst1" / LOCK_REVISION
     output_dir = cache / "spanish"
     paths = ensure_sources(LOCK, source_dir)
@@ -317,6 +322,12 @@ def build(cache: Path, rows_wanted: int, seed: int) -> dict[str, Any]:
     if len(selected) < rows_wanted:
         raise ValueError(f"only {len(selected)} eligible Spanish rows found, expected {rows_wanted}")
     rows = [test_row(index, item) for index, item in enumerate(selected, 1)]
+    training_texts = training_texts_from_files(training_files)
+    variants, token_index = unique_token_sets(training_texts)
+    for row in rows:
+        wording, near = wording_label(str(row["messages"][-1]["content"]), training_texts, variants, token_index)
+        row["meta"]["wording"] = wording
+        row["meta"]["near_duplicate"] = near
     test_trees = {str(item["row"]["message_tree_id"]) for item in selected}
     train_lines = baseline_sentences(messages, test_trees)
 
@@ -346,6 +357,9 @@ def build(cache: Path, rows_wanted: int, seed: int) -> dict[str, Any]:
             "target_words": {"min": MIN_WORDS, "max": MAX_WORDS},
             "bad_label_threshold": 0.5,
             "translated_rows": 0,
+            "wording_counts": dict(sorted(Counter(row["meta"]["wording"] for row in rows).items())),
+            "near_duplicate_rows": sum(bool(row["meta"]["near_duplicate"]) for row in rows),
+            "training_reference_files": [str(path) for path in training_files],
         },
         "baseline": {
             "sentences": len(train_lines),
@@ -365,10 +379,11 @@ def main() -> None:
     parser.add_argument("--cache", required=True, type=Path)
     parser.add_argument("--rows", type=int, default=TEST_ROWS)
     parser.add_argument("--seed", type=int, default=SEED)
+    parser.add_argument("--training-file", type=Path, action="append", required=True)
     args = parser.parse_args()
     if args.rows < 1:
         parser.error("--rows must be positive")
-    manifest = build(args.cache, args.rows, args.seed)
+    manifest = build(args.cache, args.rows, args.seed, args.training_file)
     selection = manifest["selection"]
     print(
         "rows={rows} with_context={with_context} without_context={without_context} baseline_sentences={sentences}".format(

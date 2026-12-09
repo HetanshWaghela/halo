@@ -44,10 +44,11 @@
   ],
   "generated_replay": {
     "file": "general-sd.jsonl",
-    "note": "Pending public release; set url and sha256 together before the clean rerun.",
-    "sha256": "",
-    "status": "pending-publication",
-    "url": ""
+    "license": "Prompts: Apache-2.0 (OpenAssistant 2) and MIT (GSM8K); answers: outputs of nvidia/NVIDIA-Nemotron-3.5-Bolt-E2B-BF16 under OpenMDW-1.1",
+    "note": "Self-distilled replay published on Hugging Face; the URL is pinned to an immutable commit.",
+    "sha256": "af40d15af19bb5617cd05d499eabdfa25990bdae9564b2520d4631c2eaab1232",
+    "status": "published",
+    "url": "https://huggingface.co/datasets/hetanshwaghela/initials-data/resolve/14ad8d3ead15a3655a5fbe29ddbdead893006747/replay/general-sd.jsonl"
   },
   "schema": 1,
   "sources": {

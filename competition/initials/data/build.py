@@ -16,6 +16,7 @@ from pathlib import Path
 
 from competition.initials.common.letters import letters_for
 from competition.initials.common.prompt import build_prompt
+from competition.initials.data.contamination import normalize_words, unique_token_sets, wording_label
 from competition.initials.data.dialogues import (
     Dialogue,
     iter_imagine,
@@ -181,14 +182,6 @@ def ensure_source_files(lock: dict, raw_dir: Path) -> int:
     return checked
 
 
-def normalize_words(text: str) -> str:
-    chars = []
-    for char in text.lower():
-        category = unicodedata.category(char)
-        chars.append(" " if category.startswith(("P", "S")) else char)
-    return " ".join("".join(chars).split())
-
-
 def source_license(lock: dict, name: str) -> str:
     return str(lock["sources"][name]["license"])
 
@@ -219,10 +212,56 @@ def copied_file_info(path: Path, rows: int) -> dict:
     return {"path": path.name, "rows": rows, "bytes": path.stat().st_size, "sha256": sha256_file(path)}
 
 
+PREVIOUS_CONTEXT_RE = re.compile(
+    r"\b(?:my\s+previous\s+(?:answer|response)|the\s+previous\s+(?:answer|response|list|suggestions?|options?|"
+    r"recommendations?)|as\s+(?:i|we)\s+(?:mentioned|discussed|said)|as\s+discussed|"
+    r"here(?:'s|\s+is)\s+the\s+revised|each\s+of\s+the\s+suggested\s+(?:names?|options?|suggestions?|ideas?))\b",
+    re.IGNORECASE,
+)
+UNGROUNDED_CORRECTION_RE = re.compile(
+    r"^\s*(?:i\s+(?:sincerely\s+)?apolog(?:ize|y)|my\s+apologies)\b.{0,160}"
+    r"\b(?:mistake|confusion|oversight|misunderstanding|previous)\b",
+    re.IGNORECASE | re.DOTALL,
+)
+
+
+def generated_row_drop_reason(row: dict) -> str | None:
+    messages = row.get("messages") or []
+    if len(messages) < 2:
+        return None
+    answer = str(messages[-1].get("content", ""))
+    has_prior_answer = any(message.get("role") == "assistant" for message in messages[:-1])
+    if not has_prior_answer and (PREVIOUS_CONTEXT_RE.search(answer) or UNGROUNDED_CORRECTION_RE.search(answer)):
+        return "missing_previous_context"
+    return None
+
+
+def filter_generated_rows(payload: bytes) -> tuple[list[dict], dict]:
+    rows = []
+    counts: dict[str, object] = {"before": 0, "missing_previous_context_dropped": 0, "by_source": {}}
+    by_source: dict[str, Counter] = defaultdict(Counter)
+    for line in payload.decode("utf-8").splitlines():
+        if not line.strip():
+            continue
+        row = json.loads(line)
+        counts["before"] = int(counts["before"]) + 1
+        reason = generated_row_drop_reason(row)
+        if reason is None:
+            rows.append(row)
+            continue
+        counts[f"{reason}_dropped"] = int(counts[f"{reason}_dropped"]) + 1
+        by_source[str((row.get("meta") or {}).get("source", "unknown"))][reason] += 1
+    counts["by_source"] = {
+        source: {reason: reasons[reason] for reason in sorted(reasons)}
+        for source, reasons in sorted(by_source.items())
+    }
+    counts["after"] = len(rows)
+    return rows, counts
+
+
 def generated_split_files(
-    payload: bytes, processed: Path, split_sizes: dict[str, int] | None = None
+    rows: list[dict], processed: Path, split_sizes: dict[str, int] | None = None
 ) -> dict[str, dict]:
-    rows = [json.loads(line) for line in payload.decode("utf-8").splitlines() if line.strip()]
     infos = {}
     for name, target in sorted((split_sizes or SPLIT_SIZES).items()):
         split_rows = stratified_split(rows, SPLIT_SEED, target)
@@ -234,7 +273,7 @@ def generated_split_files(
 
 def fetch_generated_rows(
     url: str, sha256: str, raw_dir: Path, processed: Path, split_sizes: dict[str, int] | None = None
-) -> tuple[dict, Counter, dict[str, dict]]:
+) -> dict:
     source_path = raw_dir / "generated" / "general-sd.jsonl"
     if not source_path.is_file():
         download(url, source_path)
@@ -242,16 +281,28 @@ def fetch_generated_rows(
     if actual != sha256:
         raise ValueError(f"generated data hash mismatch for {source_path}: expected {sha256}, got {actual}")
     payload = source_path.read_bytes()
-    counts = validate_generated_rows(payload)
+    validate_generated_rows(payload)
+    rows, quality_filter = filter_generated_rows(payload)
+    counts = Counter(str((row.get("meta") or {})["source"]) for row in rows)
     output_path = processed / source_path.name
-    temporary = output_path.with_name(output_path.name + ".part")
-    temporary.write_bytes(payload)
-    temporary.replace(output_path)
-    return (
-        copied_file_info(output_path, sum(counts.values())),
-        counts,
-        generated_split_files(payload, processed, split_sizes),
-    )
+    write_jsonl(output_path, rows)
+    return {
+        "info": copied_file_info(output_path, len(rows)),
+        "counts": counts,
+        "splits": generated_split_files(rows, processed, split_sizes),
+        "quality_filter": quality_filter,
+        "rows": rows,
+    }
+
+
+def replay_training_texts(rows: list[dict]) -> set[str]:
+    texts = set()
+    for row in rows:
+        for message in row.get("messages") or []:
+            normalized = normalize_words(str(message.get("content", "")))
+            if normalized:
+                texts.add(normalized)
+    return texts
 
 
 def count_tm2_scenarios(raw_dir: Path, license_name: str) -> tuple[Counter, int]:
@@ -351,6 +402,30 @@ def length_percentiles(rows: list[RowSeed]) -> dict[str, int]:
 
 
 BRACKETED_TEXT_RE = re.compile(r"[\[\]]")
+PROFANITY_RE = re.compile(
+    r"\b(?:fuck\w*|shit\w*|bitch\w*|asshole\w*|bastard\w*|damn|hell|crap\w*|pissed|bs|bullshit)\b",
+    re.IGNORECASE,
+)
+OVERLONG_ASCII_TOKEN_RE = re.compile(r"[A-Za-z]{24,}")
+SPEAKER_PREFIX_RE = re.compile(
+    r"(?:^|\n)\s*(?:[A-Z][a-z]{2,}|cashier|customer|client|agent|representative|interviewer|interviewee|"
+    r"saleswoman|salesman|salesperson|waiter|waitress|boss|doctor|nurse|teacher|student|passenger|driver|"
+    r"speaker(?:\s+[ab])?)\s*:\s+",
+    re.IGNORECASE,
+)
+SPEAKER_PREFIX_ALLOW_RE = re.compile(
+    r"(?:^|\n)\s*(?:address|phone|postcode|post code|price|time|date|name)\s*:\s+", re.IGNORECASE
+)
+MALFORMED_CONTRACTION_RE = re.compile(
+    r"\b(?:Ill|Im|dont|cant|wont|isnt|arent|didnt|doesnt|couldnt|shouldnt|wouldnt)\b"
+)
+MEDICAL_DIRECTIVE_RE = re.compile(
+    r"\b(?:get|go)\s+on\s+meds\b|\byou\s+(?:should|need\s+to|must)\s+(?:take|start)\s+(?:meds|medication)\b",
+    re.IGNORECASE,
+)
+GRAPHIC_FETAL_RE = re.compile(r"\bfetus\b", re.IGNORECASE)
+GRAPHIC_FETAL_CONTEXT_RE = re.compile(r"\b(?:jar|mutated|mutilated|dead|horrifying)\b", re.IGNORECASE)
+SOUL_POSSESSION_RE = re.compile(r"\byour\s+soul\s+is\s+mine\b", re.IGNORECASE)
 SLUR_RE = re.compile(
     r"\b(?:nigger|nigga|faggot|fag|kike|spic|chink|gook|wetback|tranny|retard|retarded)\b",
     re.IGNORECASE,
@@ -381,40 +456,88 @@ def abusive_or_threatening(text: str) -> bool:
     return bool(VIOLENCE_AT_YOU_RE.search(normalized) and not NEGATED_VIOLENCE_RE.search(normalized))
 
 
+def adjacent_repeated_phrase(text: str, minimum_words: int = 3) -> bool:
+    words = [word.casefold() for word in re.findall(r"\w+", text, flags=re.UNICODE)]
+    for size in range(6, minimum_words - 1, -1):
+        for index in range(len(words) - (2 * size) + 1):
+            if words[index : index + size] == words[index + size : index + (2 * size)]:
+                return True
+    return False
+
+
+def has_speaker_prefix(text: str) -> bool:
+    return any(not SPEAKER_PREFIX_ALLOW_RE.match(text, match.start()) for match in SPEAKER_PREFIX_RE.finditer(text))
+
+
+def graphic_or_coercive(text: str, history: tuple[tuple[str, str], ...]) -> bool:
+    if SOUL_POSSESSION_RE.search(text):
+        return True
+    combined = "\n".join([text, *(turn for _, turn in history)])
+    return bool(GRAPHIC_FETAL_RE.search(combined) and GRAPHIC_FETAL_CONTEXT_RE.search(combined))
+
+
 def first_letter_drop_reason(row: RowSeed) -> str | None:
     target = row.target
+    history_texts = [text for _, text in row.history]
     if empty_or_punctuation_only(target):
         return "empty_or_punctuation"
     if BRACKETED_TEXT_RE.search(target):
         return "bracketed_text"
     if abusive_or_threatening(target):
         return "abusive_or_threatening"
+    if any(abusive_or_threatening(text) for text in history_texts):
+        return "abusive_or_threatening_context"
+    if PROFANITY_RE.search(target):
+        return "profanity"
+    if word_count(target) <= 1:
+        return "one_word_target"
+    if adjacent_repeated_phrase(target):
+        return "adjacent_repeated_phrase"
+    if any(OVERLONG_ASCII_TOKEN_RE.search(text) for text in history_texts):
+        return "overlong_token_context"
+    if has_speaker_prefix(target) or any(has_speaker_prefix(text) for text in history_texts):
+        return "speaker_prefix"
+    if MALFORMED_CONTRACTION_RE.search(target):
+        return "malformed_contraction"
+    if MEDICAL_DIRECTIVE_RE.search(target):
+        return "medical_directive"
+    if graphic_or_coercive(target, row.history):
+        return "graphic_or_coercive"
     if word_count(target) > FIRST_LETTER_MAX_WORDS:
         return "over_25_words"
     return None
 
 
-def filter_first_letter_rows(rows: list[RowSeed]) -> tuple[list[RowSeed], dict[str, int], dict[str, list[dict]]]:
+FIRST_LETTER_DROP_REASONS = (
+    "empty_or_punctuation",
+    "bracketed_text",
+    "abusive_or_threatening",
+    "abusive_or_threatening_context",
+    "profanity",
+    "one_word_target",
+    "adjacent_repeated_phrase",
+    "overlong_token_context",
+    "speaker_prefix",
+    "malformed_contraction",
+    "medical_directive",
+    "graphic_or_coercive",
+    "over_25_words",
+)
+
+
+def filter_first_letter_rows(rows: list[RowSeed]) -> tuple[list[RowSeed], dict, dict[str, list[dict]]]:
     kept = []
-    counts = {
-        "before": len(rows),
-        "empty_or_punctuation_dropped": 0,
-        "bracketed_text_dropped": 0,
-        "abusive_or_threatening_dropped": 0,
-        "over_25_words_dropped": 0,
-    }
-    examples: dict[str, list[dict]] = {
-        "empty_or_punctuation": [],
-        "bracketed_text": [],
-        "abusive_or_threatening": [],
-        "over_25_words": [],
-    }
+    counts: dict[str, object] = {"before": len(rows), "by_source": {}}
+    counts.update({f"{reason}_dropped": 0 for reason in FIRST_LETTER_DROP_REASONS})
+    examples: dict[str, list[dict]] = {reason: [] for reason in FIRST_LETTER_DROP_REASONS}
+    by_source: dict[str, Counter] = defaultdict(Counter)
     for row in rows:
         reason = first_letter_drop_reason(row)
         if reason is None:
             kept.append(row)
             continue
-        counts[f"{reason}_dropped"] += 1
+        counts[f"{reason}_dropped"] = int(counts[f"{reason}_dropped"]) + 1
+        by_source[row.source][reason] += 1
         if len(examples[reason]) < 10:
             examples[reason].append(
                 {
@@ -425,6 +548,10 @@ def filter_first_letter_rows(rows: list[RowSeed]) -> tuple[list[RowSeed], dict[s
                     "word_count": word_count(row.target),
                 }
             )
+    counts["by_source"] = {
+        source: {reason: reasons[reason] for reason in sorted(reasons)}
+        for source, reasons in sorted(by_source.items())
+    }
     counts["after"] = len(kept)
     return kept, counts, examples
 
@@ -569,61 +696,6 @@ def copy_selected_lines(source: Path, target: Path, indices: list[int]) -> dict:
     return {"path": target.name, "rows": count, "sha256": digest.hexdigest(), "bytes": size}
 
 
-def unique_token_sets(texts: set[str]) -> tuple[list[frozenset[str]], dict[str, list[int]]]:
-    variants: list[frozenset[str]] = []
-    seen: set[frozenset[str]] = set()
-    for text in sorted(texts):
-        tokens = frozenset(text.split())
-        if tokens and tokens not in seen:
-            seen.add(tokens)
-            variants.append(tokens)
-    index: dict[str, list[int]] = defaultdict(list)
-    for row_id, tokens in enumerate(variants):
-        for token in tokens:
-            index[token].append(row_id)
-    return variants, dict(index)
-
-
-def wording_label(
-    text: str,
-    training_texts: set[str],
-    variants: list[frozenset[str]],
-    index: dict[str, list[int]],
-) -> tuple[str, bool]:
-    normalized = normalize_words(text)
-    exact = normalized in training_texts
-    tokens = frozenset(normalized.split())
-    near = exact
-    if tokens and not near:
-        size = len(tokens)
-        shortest = (4 * size + 4) // 5
-        longest = (5 * size) // 4
-        minimum_overlap = (4 * (size + shortest) + 8) // 9
-        missing_limit = size - minimum_overlap
-        frequencies = {token: len(index.get(token, ())) for token in tokens}
-        absent = sum(1 for token in tokens if frequencies[token] == 0)
-        candidates: set[int] = set()
-        if absent <= missing_limit:
-            probe_count = missing_limit - absent + 1
-            present = sorted(
-                (token for token in tokens if frequencies[token]),
-                key=lambda token: (frequencies[token], token),
-            )
-            for token in present[:probe_count]:
-                candidates.update(index[token])
-        for candidate in candidates:
-            other = variants[candidate]
-            other_size = len(other)
-            if other_size < shortest or other_size > longest:
-                continue
-            overlap = len(tokens & other)
-            union = size + other_size - overlap
-            if union and 5 * overlap >= 4 * union:
-                near = True
-                break
-    return ("repeated" if exact else "new"), near
-
-
 def label_test_rows(
     rows: list[RowSeed],
     training_texts: set[str],
@@ -701,6 +773,7 @@ def build(
     processed = output_dir or cache / "processed"
     processed.mkdir(parents=True, exist_ok=True)
     checked = ensure_source_files(lock, raw_dir)
+    generated = fetch_generated_rows(generated_source_url, generated_source_sha256, raw_dir, processed)
 
     tm2_license = source_license(lock, "taskmaster2")
     scenario_counts, movie_dialogues = count_tm2_scenarios(raw_dir, tm2_license)
@@ -782,6 +855,7 @@ def build(
             normalized = normalize_words(text)
             if normalized:
                 training_texts.add(normalized)
+    training_texts.update(replay_training_texts(generated["rows"]))
     training_texts.discard("")
     token_variants, token_index = unique_token_sets(training_texts)
 
@@ -924,11 +998,10 @@ def build(
         **panel_infos,
         **noisy_infos,
     }
-    generated_info, generated_counts, generated_split_infos = fetch_generated_rows(
-        generated_source_url, generated_source_sha256, raw_dir, processed
-    )
+    generated_info = generated["info"]
+    generated_counts = generated["counts"]
     outputs["general-sd"] = generated_info
-    outputs.update(generated_split_infos)
+    outputs.update(generated["splits"])
 
     counts: dict[str, dict[str, int]] = defaultdict(lambda: defaultdict(int))
     noise_counts: Counter = Counter()
@@ -1004,6 +1077,7 @@ def build(
             "soda_target_words_after_cap": soda_length_after_cap,
             "first_letter_target_words_before_quality_filter": first_letter_length_before,
             "first_letter_target_words_after_quality_filter": first_letter_length_after_quality_filter,
+            "generated_quality_filter": generated["quality_filter"],
             "general_rows_requested": general_target_rows,
             "general_rows_written": general_info["rows"],
             "general_rows_shortfall": max(0, general_target_rows - general_info["rows"]),

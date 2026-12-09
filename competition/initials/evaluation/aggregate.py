@@ -56,6 +56,7 @@ def average_by_item(rows: list[dict[str, Any]]) -> dict[str, dict[str, dict[str,
             "group": str(first.get("group", item_id)),
             "wording": str(first.get("wording", "unknown")),
             "noise": str(first.get("noise", "unknown")),
+            "near_duplicate": any(bool(row.get("near_duplicate")) for row in item_rows),
             "seeds": len(item_rows),
             "oracle_output": any(row.get("oracle_output") for row in item_rows),
             "exact_not_applicable": any(row.get("exact_not_applicable") for row in item_rows),
@@ -111,7 +112,11 @@ def _groups(items: dict[str, dict[str, Any]], metric: str, subset: str | None = 
 
 
 def _rate_stats(
-    items: dict[str, dict[str, Any]], metric: str, wording: str | None = None, noisy: bool = False
+    items: dict[str, dict[str, Any]],
+    metric: str,
+    wording: str | None = None,
+    noisy: bool = False,
+    strict: bool = False,
 ) -> dict[str, Any]:
     subset_items = {
         item_id: item
@@ -119,6 +124,7 @@ def _rate_stats(
         if metric in item
         and (wording is None or item.get("wording") == wording)
         and (not noisy or item.get("noise") not in {"clean", "unknown", ""})
+        and (not strict or (item.get("wording") == "new" and not item.get("near_duplicate")))
     }
     values = [float(item[metric]) for item in subset_items.values()]
     grouped: dict[str, list[float]] = {}
@@ -137,6 +143,7 @@ def system_stats(items: dict[str, dict[str, Any]]) -> dict[str, Any]:
     stats: dict[str, Any] = {}
     for metric in METRICS:
         stats[metric] = {
+            "strict": _rate_stats(items, metric, strict=True),
             "new": _rate_stats(items, metric, "new"),
             "repeated": _rate_stats(items, metric, "repeated"),
             "noisy": _rate_stats(items, metric, noisy=True),
@@ -158,14 +165,23 @@ def system_stats(items: dict[str, dict[str, Any]]) -> dict[str, Any]:
 
 
 def paired_difference(
-    tuned: dict[str, dict[str, Any]], reference: dict[str, dict[str, Any]], metric: str = "exact_words@3"
+    tuned: dict[str, dict[str, Any]],
+    reference: dict[str, dict[str, Any]],
+    metric: str = "exact_words@3",
+    wording: str | None = "new",
+    strict: bool = False,
 ) -> dict[str, Any]:
     common = sorted(set(tuned) & set(reference))
     rows = []
     for item_id in common:
         left, right = tuned[item_id], reference[item_id]
-        if metric in left and metric in right and left.get("group") == right.get("group"):
-            rows.append((str(left["group"]), float(left[metric]) - float(right[metric])))
+        if metric not in left or metric not in right or left.get("group") != right.get("group"):
+            continue
+        if wording is not None and (left.get("wording") != wording or right.get("wording") != wording):
+            continue
+        if strict and (left.get("wording") != "new" or left.get("near_duplicate") or right.get("near_duplicate")):
+            continue
+        rows.append((str(left["group"]), float(left[metric]) - float(right[metric])))
     grouped: dict[str, list[float]] = {}
     for group, difference in rows:
         grouped.setdefault(group, []).append(difference)
@@ -212,12 +228,13 @@ def _system_sort(name: str) -> tuple[int, str]:
 
 def markdown_table(systems: dict[str, dict[str, Any]], paired: dict[str, Any] | None) -> str:
     lines = [
-        "| System, same locked items | Exact in 3, new wording | Exact in 3, repeated phrases | With one typing error | Actions per sentence | Suggestions read |",
-        "|---|---|---|---|---|---|",
+        "| System, same locked items | Exact in 3, strict new wording | Exact in 3, new wording | Exact in 3, repeated phrases | With one typing error | Actions per sentence | Suggestions read |",
+        "|---|---|---|---|---|---|---|",
     ]
     for system in sorted(systems, key=_system_sort):
         stats = systems[system]
         not_applicable = stats.get("oracle_output") or stats.get("exact_not_applicable")
+        exact_strict = _cell(stats["exact_words@3"]["strict"], not_applicable)
         exact_new = _cell(stats["exact_words@3"]["new"], not_applicable)
         exact_repeated = _cell(stats["exact_words@3"]["repeated"], not_applicable)
         noisy = _cell(stats["exact_words@3"]["noisy"], not_applicable)
@@ -230,7 +247,7 @@ def markdown_table(systems: dict[str, dict[str, Any]], paired: dict[str, Any] | 
             label += (
                 f" (paired gain {_percent(paired['mean_difference'])}, 95% CI {_percent(low)} to {_percent(high)})"
             )
-        lines.append(f"| {label} | {exact_new} | {exact_repeated} | {noisy} | {actions} | {reads} |")
+        lines.append(f"| {label} | {exact_strict} | {exact_new} | {exact_repeated} | {noisy} | {actions} | {reads} |")
     return "\n".join(lines) + "\n"
 
 
