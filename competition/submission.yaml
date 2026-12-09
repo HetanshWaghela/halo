@@ -54,8 +54,8 @@ base_commit: "d18283633f241412d888c2d9a3c3858698be38bd"
 # With a reference row, this is its `compare.py measure` command at one point, or the trainer's launch line of
 # an rl or weight-sync row (README, "Measuring an optimization").
 run:
-  command: "bash competition/initials/scripts/train.sh competition/initials/recipes/initials.yaml"       # ONE command that reproduces your result
-  config: "competition/initials/recipes/initials.yaml"        # path of the configuration it uses, if any
+  command: "bash competition/initials/scripts/train.sh competition/initials/recipes/initials-lr1.yaml"       # ONE command that reproduces your result
+  config: "competition/initials/recipes/initials-lr1.yaml"        # path of the configuration it uses, if any
   gpus: 1           # GPUs it needs, 1 to 8, on one node
   hardware: "H100"      # GPU type you measured on: H100 | H200 | B200 | B300 | RTX 6000 PRO. You are ranked per type.
   minutes: null     # how long the command takes on that hardware
@@ -104,17 +104,18 @@ optimization:
 finetune:
   checkpoint: ""        # HuggingFace repo with your checkpoint or adapter. Private while you work;
                         # make it public for your final submission.
-  recipe: "competition/initials/recipes/initials.yaml"            # path of the Halo config you trained with
-  command: "bash competition/initials/scripts/train.sh competition/initials/recipes/initials.yaml"           # the training command you ran. Its seed goes in result.seed.
+  recipe: "competition/initials/recipes/initials-lr1.yaml"            # path of the Halo config you trained with
+  command: "bash competition/initials/scripts/train.sh competition/initials/recipes/initials-lr1.yaml"           # the training command you ran. Its seed goes in result.seed.
   dataset: ""           # where your FULL training dataset is, on HuggingFace
   dataset_code: "competition/initials/data/build.py"      # path of the code that generated it
   generated_with: ["vLLM: nvidia/NVIDIA-Nemotron-3.5-Bolt-E2B-BF16"]    # models that generated the data, each as "<service>: <model>"
-  # Substitute the base model or adapter path for MODEL_OR_ADAPTER, and the integer for SEED.
+  # Substitute the base model id, or a local directory holding the downloaded adapter, for MODEL_OR_ADAPTER,
+  # and the integer for SEED. Each model and seed writes to its own results folder.
   # The general-skills regression check is documented in competition/initials/evaluation/README.md:
   # python -m competition.initials.evaluation.general --input competition/initials/data/general_prompts.jsonl
   #   --base-model nvidia/NVIDIA-Nemotron-3.5-Bolt-E2B-BF16 --tuned-model MODEL_OR_ADAPTER --seed SEED
   #   --output-dir /tmp/initials-general-results
-  eval_command: "python -m competition.initials.data.build --cache /tmp/initials-data-cache --output /tmp/initials-data/processed && python -m competition.initials.evaluation.prepare --manifest /tmp/initials-data/processed/manifest.json --cache /tmp/initials-eval-cache --split public-v1 && python -m competition.initials.evaluation.run --model MODEL_OR_ADAPTER --seed SEED --split public-v1 --cache /tmp/initials-eval-cache --output-dir /tmp/initials-eval-results"      # ONE command that scores a model. We run it on the base model and on yours, 3 seeds.
+  eval_command: "python -m competition.initials.data.build --cache /tmp/initials-data-cache --output /tmp/initials-data/processed && python -m competition.initials.evaluation.prepare --manifest /tmp/initials-data/processed/manifest.json --cache /tmp/initials-eval-cache --split public-v1 && python -m competition.initials.evaluation.run --model MODEL_OR_ADAPTER --seed SEED --split public-v1 --wording new --cache /tmp/initials-eval-cache --output-dir /tmp/initials-eval-results/$(basename MODEL_OR_ADAPTER)-seed-SEED"      # ONE command that scores a model. We run it on the base model and on yours, 3 seeds.
   eval_data: ""         # where your eval data is. Scores for the base model and yours go in result.baseline/.value
   post: ""              # FOR YOUR FINAL SUBMISSION: address of your post on X (https://x.com/<you>/status/<number>)
                         # about what you fine-tuned with Halo, with a link to your writeup

@@ -121,11 +121,12 @@ class CleanRerunTest(unittest.TestCase):
         submission = yaml.safe_load((ROOT / "competition" / "submission.yaml").read_text(encoding="utf-8"))
         self.assertEqual("ft-nemotron", submission["track"])
         self.assertEqual("nvidia/NVIDIA-Nemotron-3.5-Bolt-E2B-BF16", submission["extra"]["model"])
-        self.assertEqual("competition/initials/recipes/initials.yaml", submission["finetune"]["recipe"])
-        self.assertEqual(
-            "bash competition/initials/scripts/train.sh competition/initials/recipes/initials.yaml",
-            submission["finetune"]["command"],
-        )
+        recipe = "competition/initials/recipes/initials-lr1.yaml"
+        self.assertEqual(recipe, submission["finetune"]["recipe"])
+        self.assertEqual(recipe, submission["run"]["config"])
+        command = f"bash competition/initials/scripts/train.sh {recipe}"
+        self.assertEqual(command, submission["finetune"]["command"])
+        self.assertEqual(command, submission["run"]["command"])
         self.assertTrue(submission["builds_on"])
         self.assertEqual("", submission["writeup"])
         self.assertEqual([], submission["agents"])
@@ -135,6 +136,8 @@ class CleanRerunTest(unittest.TestCase):
         self.assertIn("--output /tmp/initials-data/processed", command)
         self.assertIn("--manifest /tmp/initials-data/processed/manifest.json", command)
         self.assertNotIn("competition/initials/data/processed", command)
+        self.assertIn("--wording new", command)
+        self.assertIn("-seed-SEED", command)
 
 
 if __name__ == "__main__":
