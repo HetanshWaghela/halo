@@ -50,6 +50,29 @@ printf 'data_builder=%s\n' "$BUILD_MODULE"
 python -m "$BUILD_MODULE" \
   --cache "$DATA_CACHE" \
   --output "$PROCESSED_DIR"
+# A recipe may pin the SHA-256 of the files it trains on, next to it as <recipe>.data-sha256.json.
+# A rebuilt file that differs stops the run here, before any training step.
+EXPECTED_HASHES="${1%.yaml}.data-sha256.json"
+if [ -f "$EXPECTED_HASHES" ]; then
+  python - "$EXPECTED_HASHES" "$PROCESSED_DIR" <<'PY'
+import hashlib
+import json
+import sys
+from pathlib import Path
+
+expected = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
+processed = Path(sys.argv[2])
+failed = False
+for name, want in sorted(expected.items()):
+    path = processed / name
+    got = hashlib.sha256(path.read_bytes()).hexdigest() if path.is_file() else "missing"
+    print(f"data_sha256 {name} expected={want} actual={got}", flush=True)
+    failed = failed or got != want
+if failed:
+    raise SystemExit("rebuilt training data differs from the hashes pinned for this recipe")
+print("data_sha256=verified", flush=True)
+PY
+fi
 python - <<'PY'
 import halo
 import torch

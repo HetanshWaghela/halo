@@ -1,3 +1,4 @@
+import json
 import os
 import subprocess
 import tempfile
@@ -9,7 +10,7 @@ TRAIN_SCRIPT = ROOT / "competition" / "initials" / "scripts" / "train.sh"
 
 
 class TrainScriptTest(unittest.TestCase):
-    def run_with_fake_python(self, dataset_dir: str):
+    def run_with_fake_python(self, dataset_dir: str, expected_hashes: dict | None = None, returncode: int = 0):
         with tempfile.TemporaryDirectory() as directory:
             directory = Path(directory)
             recipe = directory / "recipe.yaml"
@@ -21,6 +22,8 @@ class TrainScriptTest(unittest.TestCase):
                 "conversation_field: messages\n",
                 encoding="utf-8",
             )
+            if expected_hashes is not None:
+                (directory / "recipe.data-sha256.json").write_text(json.dumps(expected_hashes), encoding="utf-8")
             bin_dir = directory / "bin"
             bin_dir.mkdir()
             log = directory / "python.log"
@@ -46,7 +49,7 @@ class TrainScriptTest(unittest.TestCase):
                 capture_output=True,
                 check=False,
             )
-            self.assertEqual(completed.returncode, 0, completed.stderr + completed.stdout)
+            self.assertEqual(completed.returncode, returncode, completed.stderr + completed.stdout)
             return completed.stdout, log.read_text(encoding="utf-8")
 
     def test_v1_recipe_uses_original_builder_and_output(self):
@@ -62,6 +65,17 @@ class TrainScriptTest(unittest.TestCase):
         self.assertIn("processed=/tmp/initials-data/processed-v2\n", stdout)
         self.assertIn("-m competition.initials.data.build_v2 --cache", python_log)
         self.assertIn("--output /tmp/initials-data/processed-v2\n", python_log)
+
+    def test_pinned_hash_mismatch_stops_before_training(self):
+        stdout, python_log = self.run_with_fake_python("processed-v2", {"train.jsonl": "0" * 64}, returncode=1)
+        self.assertIn("data_sha256 train.jsonl expected=" + "0" * 64 + " actual=", stdout)
+        self.assertNotIn("data_sha256=verified", stdout)
+        self.assertNotIn("scripts/training/sft.py", python_log)
+
+    def test_recipe_without_pinned_hashes_skips_the_check(self):
+        stdout, python_log = self.run_with_fake_python("processed-v2")
+        self.assertNotIn("data_sha256", stdout)
+        self.assertIn("scripts/training/sft.py", python_log)
 
 
 if __name__ == "__main__":

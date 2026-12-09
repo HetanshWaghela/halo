@@ -37,6 +37,8 @@ save_strategy: steps
 save_steps: 1500
 save_total_limit: 10
 save_only_model: false
+# Continue from the newest complete checkpoint after a crash; with none, training starts fresh.
+resume_from_checkpoint: true
 output_dir: /tmp/initials-checkpoints/initials-v2
 eval_strategy: "no"
 
