@@ -12,13 +12,17 @@ python -m competition.initials.data.build \
 
 The cache outside the checkout holds the pinned source downloads. The command writes `/tmp/initials-data/processed/`, including `train.jsonl`, `general.jsonl`, `pilot-5k.jsonl`, `general-pilot.jsonl`, `taskmaster1-test.jsonl` and a manifest of counts and SHA-256 hashes. That processed directory is outside the repository and rebuilt before training.
 
-The full rebuild-and-train command is:
+The full rebuild-and-train command for the two-stage lr1 run is:
 
 ```bash
-bash competition/initials/scripts/train.sh competition/initials/recipes/initials.yaml
+bash competition/initials/scripts/train.sh \
+  competition/initials/recipes/initials-lr1.yaml \
+  competition/initials/recipes/initials-cooldown.yaml
 ```
 
-Run the same training job on Modal with:
+With one recipe `train.sh` keeps the single-stage behavior. With the cooldown recipe as its second argument it also builds `/tmp/initials-data/processed/cooldown-mix.jsonl`, a deterministic interleaved mix of 2,400 replay rows and 2,400 clean typing rows. After the main run it verifies that the newest checkpoint is a complete adapter checkpoint and runs 300 cooldown steps with a fresh optimizer and learning-rate schedule. The cooldown writes `/tmp/initials-checkpoints/initials-cooldown`.
+
+Run a single-stage training job on Modal with:
 
 ```bash
 modal run competition/initials/scripts/modal_app.py --mode train --recipe competition/initials/recipes/initials.yaml

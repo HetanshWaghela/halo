@@ -55,6 +55,31 @@ class RecipesTest(unittest.TestCase):
         v3_normalized["output_dir"] = v3["output_dir"].replace("initials-v3", "initials-v2")
         self.assertEqual(v2_normalized, v3_normalized)
 
+    def test_cooldown_recipe_is_short_sequential_and_matches_main_lora(self):
+        main = yaml.safe_load((RECIPES / "initials-lr1.yaml").read_text())
+        cooldown = yaml.safe_load((RECIPES / "initials-cooldown.yaml").read_text())
+        self.assertEqual(["/tmp/initials-data/processed/cooldown-mix.jsonl"], cooldown["dataset"])
+        self.assertEqual(300, cooldown["max_steps"])
+        self.assertEqual(1.5e-5, cooldown["learning_rate"])
+        self.assertEqual("cosine", cooldown["lr_scheduler_type"])
+        self.assertEqual(20, cooldown["warmup_steps"])
+        self.assertEqual("sequential", cooldown["train_sampling_strategy"])
+        self.assertEqual(42, cooldown["seed"])
+        self.assertEqual(42, cooldown["data_seed"])
+        self.assertEqual("/tmp/initials-checkpoints/initials-cooldown", cooldown["output_dir"])
+        for key in (
+            "model_name_or_path",
+            "model_revision",
+            "lora_r",
+            "lora_alpha",
+            "lora_dropout",
+            "lora_target_modules",
+            "per_device_train_batch_size",
+            "gradient_accumulation_steps",
+            "max_length",
+        ):
+            self.assertEqual(main[key], cooldown[key], key)
+
 
 if __name__ == "__main__":
     unittest.main()

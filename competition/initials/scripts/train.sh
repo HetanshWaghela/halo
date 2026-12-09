@@ -1,10 +1,13 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-if [ "$#" -ne 1 ]; then
-  echo "usage: bash competition/initials/scripts/train.sh <recipe.yaml>" >&2
+if [ "$#" -lt 1 ] || [ "$#" -gt 2 ]; then
+  echo "usage: bash competition/initials/scripts/train.sh <recipe.yaml> [cooldown-recipe.yaml]" >&2
   exit 2
 fi
+
+MAIN_RECIPE=$1
+COOLDOWN_RECIPE=${2:-}
 
 ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)
 cd "$ROOT"
@@ -106,4 +109,57 @@ then
   exit 1
 fi
 
-exec python scripts/training/sft.py "$1"
+if [ -z "$COOLDOWN_RECIPE" ]; then
+  exec python scripts/training/sft.py "$MAIN_RECIPE"
+fi
+
+if ! grep -qF -- "- $PROCESSED_DIR/cooldown-mix.jsonl" "$COOLDOWN_RECIPE"; then
+  echo "cooldown recipe does not use $PROCESSED_DIR/cooldown-mix.jsonl" >&2
+  exit 2
+fi
+MAIN_OUTPUT_DIR=$(python - "$MAIN_RECIPE" <<'PY'
+import re
+import sys
+
+for line in open(sys.argv[1], encoding="utf-8"):
+    match = re.match(r"^output_dir:\s*([^\s#]+)", line)
+    if match:
+        print(match.group(1))
+        break
+else:
+    raise SystemExit(f"no output_dir found in {sys.argv[1]}")
+PY
+)
+python -m competition.initials.data.cooldown \
+  --train "$PROCESSED_DIR/train.jsonl" \
+  --replay "$PROCESSED_DIR/general-sd.jsonl" \
+  --output "$PROCESSED_DIR/cooldown-mix.jsonl" \
+  --rows-per-class 2400 \
+  --seed 42
+
+python scripts/training/sft.py "$MAIN_RECIPE"
+
+INITIAL_ADAPTER=$(python - "$MAIN_OUTPUT_DIR" <<'PY'
+import re
+import sys
+from pathlib import Path
+
+root = Path(sys.argv[1])
+checkpoints = []
+for path in root.iterdir() if root.is_dir() else []:
+    match = re.fullmatch(r"checkpoint-(\d+)", path.name)
+    if not match or not path.is_dir():
+        continue
+    checkpoints.append((int(match.group(1)), path))
+if not checkpoints:
+    raise SystemExit(f"no checkpoint-N directories found in {root}")
+step, path = sorted(checkpoints)[-1]
+complete = (path / "trainer_state.json").is_file()
+has_weights = (path / "adapter_model.safetensors").is_file() or (path / "adapter_model.bin").is_file()
+if not (complete and has_weights):
+    raise SystemExit(f"newest checkpoint is incomplete: {path}")
+print(path)
+PY
+)
+printf 'initial_adapter=%s\n' "$INITIAL_ADAPTER"
+python competition/initials/scripts/train_stage2.py "$COOLDOWN_RECIPE" --initial-adapter "$INITIAL_ADAPTER"
