@@ -30,7 +30,7 @@ from competition.initials.evaluation.jsonl import read_jsonl, sha256_file, write
 from competition.initials.evaluation.panels import (  # noqa: E402
     build_turk_corrected_panel,
     tm1_cai_rows_from_files,
-    training_texts_from_jsonl,
+    training_texts_from_files,
 )
 from competition.initials.evaluation.paper_noise import apply_paper_noise  # noqa: E402
 from competition.initials.evaluation.rerank import DEFAULT_MIX_WEIGHT, parse_rank_mode  # noqa: E402
@@ -118,6 +118,7 @@ GRID_PASS_THROUGH = {
     "rank": "rank",
     "mix-weight": "mix_weight",
     "score-base": "score_base",
+    "score-candidates": "score_candidates",
     "repair-sim": "repair_sim",
     "repair-max-steps": "repair_max_steps",
 }
@@ -138,6 +139,7 @@ class EvaluationOptions:
     rank: str = "freq"
     mix_weight: float = DEFAULT_MIX_WEIGHT
     score_base: bool = False
+    score_candidates: bool = False
     repair_sim: str = "none"
     repair_max_steps: int = 0
 
@@ -179,6 +181,8 @@ def validate_evaluation_options(options: EvaluationOptions) -> EvaluationOptions
         raise ValueError("mix_weight must be a finite non-negative number")
     if not isinstance(options.score_base, bool):
         raise ValueError("score_base must be true or false")
+    if not isinstance(options.score_candidates, bool):
+        raise ValueError("score_candidates must be true or false")
     if options.repair_sim not in {"none", "strategy1"}:
         raise ValueError("repair_sim must be none or strategy1")
     if (
@@ -218,6 +222,8 @@ def result_tag(spec: dict[str, Any], options: EvaluationOptions, seed: int = SEE
         parts.append(f"rank-{options.rank}")
     if float(options.mix_weight) != DEFAULT_MIX_WEIGHT:
         parts.append(f"mixw{number_tag(float(options.mix_weight))}")
+    if options.score_candidates and not options.score_base:
+        parts.append("scorecandidates")
     if options.score_base:
         parts.append("scorebase")
     if options.repair_sim != "none":
@@ -848,8 +854,10 @@ def prepare_processed_data(commit: str, log_dir: Path, spanish: bool = False) ->
     return cache_dir / "processed"
 
 
-def prepare_panel_command(manifest_path: Path, cache_dir: Path, split: str) -> list[str]:
-    return [
+def prepare_panel_command(
+    manifest_path: Path, cache_dir: Path, split: str, training_files: list[Path] | None = None
+) -> list[str]:
+    command = [
         "python",
         "-m",
         "competition.initials.evaluation.prepare",
@@ -860,6 +868,9 @@ def prepare_panel_command(manifest_path: Path, cache_dir: Path, split: str) -> l
         "--split",
         split,
     ]
+    for training_file in training_files or []:
+        command += ["--training-file", str(training_file)]
+    return command
 
 
 def _write_runtime_rows(path: Path, rows: list[dict[str, Any]]) -> dict[str, Any]:
@@ -868,15 +879,20 @@ def _write_runtime_rows(path: Path, rows: list[dict[str, Any]]) -> dict[str, Any
     return {"path": str(path), "sha256": sha256_file(path), "rows": len(rows)}
 
 
+def default_training_files(processed_dir: Path) -> list[Path]:
+    return [path for path in (processed_dir / "train.jsonl", processed_dir / "general-sd.jsonl") if path.is_file()]
+
+
 def prepare_runtime_panels(panels: list[str], processed_dir: Path) -> None:
     inputs = PREPARED_EVAL_CACHE / "inputs"
     needed = set(panels)
+    training_files = default_training_files(processed_dir)
+    training_texts = training_texts_from_files(training_files) if training_files else set()
     if "tm1-cai-noise" in needed:
         needed.add("tm1-cai")
     if "turk-noise" in needed:
         needed.add("turk")
     if "tm1-cai" in needed:
-        training_texts = training_texts_from_jsonl(processed_dir / "train.jsonl")
         rows = tm1_cai_rows_from_files(
             DATA_CACHE / "raw" / "taskmaster1" / "self-dialogs.json",
             DATA_CACHE / "raw" / "taskmaster1" / "test.csv",
@@ -884,7 +900,7 @@ def prepare_runtime_panels(panels: list[str], processed_dir: Path) -> None:
         )
         _write_runtime_rows(inputs / "tm1-cai.jsonl", rows)
     if "turk-corrected" in needed:
-        build_turk_corrected_panel(PREPARED_EVAL_CACHE, inputs / "turk-corrected.jsonl")
+        build_turk_corrected_panel(PREPARED_EVAL_CACHE, inputs / "turk-corrected.jsonl", training_texts)
     if "tm1-cai-noise" in needed:
         rows = read_jsonl(inputs / "tm1-cai.jsonl")
         noisy, stats = apply_paper_noise(rows, seed=42)
@@ -908,7 +924,12 @@ def prepare_evaluation_panels(panels: list[str], processed_dir: Path, log_dir: P
         )
     if "turk" in panels or "turk-noise" in panels:
         require_success(
-            run_logged(prepare_panel_command(TURK_MANIFEST, PREPARED_EVAL_CACHE, "turk"), log_dir / "prepare-turk"),
+            run_logged(
+                prepare_panel_command(
+                    TURK_MANIFEST, PREPARED_EVAL_CACHE, "turk", default_training_files(processed_dir)
+                ),
+                log_dir / "prepare-turk",
+            ),
             "turk preparation",
         )
     prepare_runtime_panels(panels, processed_dir)
@@ -961,6 +982,9 @@ def evaluation_command(
     rank: str = "freq",
     mix_weight: float = DEFAULT_MIX_WEIGHT,
     score_base: bool = False,
+    score_candidates: bool = False,
+    training_files: list[Path] | None = None,
+    training_recipe: str | None = None,
 ) -> list[str]:
     command = [
         "python",
@@ -1001,6 +1025,7 @@ def evaluation_command(
             rank=rank,
             mix_weight=mix_weight,
             score_base=score_base,
+            score_candidates=score_candidates,
             repair_sim=repair_sim,
             repair_max_steps=repair_max_steps,
         )
@@ -1029,6 +1054,12 @@ def evaluation_command(
         "--repair-max-steps",
         str(options.repair_max_steps),
     ]
+    for training_file in training_files or []:
+        command += ["--training-file", str(training_file)]
+    if training_recipe:
+        command += ["--training-recipe", training_recipe]
+    if options.score_candidates or options.score_base:
+        command += ["--score-candidates"]
     if options.score_base:
         command += ["--score-base"]
     if options.top_k:
@@ -1048,8 +1079,11 @@ def summarize_panel(panel: dict[str, Any], summary_path: Path) -> dict[str, Any]
     summary = json.loads(summary_path.read_text(encoding="utf-8"))
     scores = summary["scores"]
     wording = scores.get("by_wording", {})
-    display = "new" if wording.get("new", {}).get("items") else "all"
+    display = (
+        "strict" if scores.get("strict", {}).get("items") else "new" if wording.get("new", {}).get("items") else "all"
+    )
     input_rows = int(summary.get("input", {}).get("rows", panel["rows"]))
+    strict = scores.get("strict", {"items": 0})
     return {
         "panel": panel["panel"],
         "input": {"path": str(panel["path"]), "sha256": panel["sha256"], "rows": input_rows},
@@ -1057,8 +1091,15 @@ def summarize_panel(panel: dict[str, Any], summary_path: Path) -> dict[str, Any]
         "display_wording": display,
         "decode": summary.get("decode", {}),
         "selection": summary.get("selection", {}),
-        "metrics": {"all": metric_bundle(scores["all"]), "new": metric_bundle(wording.get("new", {}))},
+        "metrics": {
+            "all": metric_bundle(scores["all"]),
+            "new": metric_bundle(wording.get("new", {})),
+            "strict": metric_bundle(strict),
+        },
         "by_wording_items": {key: value.get("items", 0) for key, value in sorted(wording.items())},
+        "strict_items": int(strict.get("items", 0)),
+        "training_labels": summary.get("training_labels", {}),
+        "panel_manifest_sha256": (summary.get("artifacts") or {}).get("panel_manifest_sha256"),
     }
 
 
@@ -1162,6 +1203,58 @@ def run_general(endpoint: str, tuned_model: str, output_dir: Path) -> dict[str, 
     return summary
 
 
+def recipe_fields(path: Path) -> dict[str, Any]:
+    dataset = []
+    output_dir = ""
+    in_dataset = False
+    for raw_line in path.read_text(encoding="utf-8").splitlines():
+        line = raw_line.rstrip()
+        stripped = line.strip()
+        if line == "dataset:":
+            in_dataset = True
+            continue
+        if in_dataset:
+            if line.startswith("- "):
+                dataset.append(stripped[2:].strip())
+                continue
+            if stripped and not stripped.startswith("#"):
+                in_dataset = False
+        if line.startswith("output_dir:"):
+            output_dir = stripped.split(":", 1)[1].strip()
+    return {"dataset": dataset, "output_dir": output_dir}
+
+
+def recipe_file_path(dataset_path: str, processed_dir: Path) -> Path:
+    path = Path(dataset_path)
+    processed_root = Path("/tmp/initials-data/processed")
+    try:
+        return processed_dir / path.relative_to(processed_root)
+    except ValueError:
+        return path
+
+
+def training_file_selection(spec: dict[str, Any], processed_dir: Path) -> dict[str, Any]:
+    recipe_path = None
+    if spec.get("adapter") is not None:
+        run_name = Path(spec["adapter"]).parent.name
+        recipes_dir = workspace_root() / "competition/initials/recipes"
+        matches = []
+        if recipes_dir.is_dir():
+            for candidate in sorted(recipes_dir.glob("*.yaml")):
+                fields = recipe_fields(candidate)
+                if Path(str(fields["output_dir"])).name == run_name:
+                    matches.append((candidate, fields))
+        if len(matches) == 1:
+            recipe_path, fields = matches[0]
+            files = [recipe_file_path(dataset, processed_dir) for dataset in fields["dataset"]]
+            missing = [str(path) for path in files if not path.is_file()]
+            if missing:
+                raise FileNotFoundError(f"recipe training files are missing: {', '.join(missing)}")
+            return {"files": files, "recipe": str(recipe_path), "recipe_known": True}
+    files = [processed_dir / "train.jsonl", processed_dir / "general-sd.jsonl"]
+    return {"files": [path for path in files if path.is_file()], "recipe": None, "recipe_known": False}
+
+
 def run_evaluation_panels(
     spec: dict[str, Any],
     panels: list[str],
@@ -1172,6 +1265,7 @@ def run_evaluation_panels(
     processed_dir: Path,
 ) -> dict[str, Any]:
     panel_results: dict[str, Any] = {}
+    training_selection = training_file_selection(spec, processed_dir)
     for panel_name in panels:
         panel = panel_input(panel_name, processed_dir=processed_dir)
         panel_dir = output_dir / panel_name
@@ -1196,6 +1290,9 @@ def run_evaluation_panels(
                 rank=options.rank,
                 mix_weight=float(options.mix_weight),
                 score_base=options.score_base,
+                score_candidates=options.score_candidates,
+                training_files=training_selection["files"],
+                training_recipe=training_selection["recipe"],
             ),
             panel_dir / "run",
         )
@@ -1220,7 +1317,16 @@ def run_evaluation_entry(
         if general
         else {"enabled": False, "categories": {}}
     )
-    return {"panels": panels_result, "general": general_result}
+    training_selection = training_file_selection(spec, processed_dir)
+    return {
+        "panels": panels_result,
+        "general": general_result,
+        "training_labels": {
+            "recipe_known": training_selection["recipe_known"],
+            "recipe": training_selection["recipe"],
+            "files": [str(path) for path in training_selection["files"]],
+        },
+    }
 
 
 def evaluation_document(
@@ -1251,6 +1357,7 @@ def evaluation_document(
         "rank": options.rank,
         "mix_weight": float(options.mix_weight),
         "score_base": options.score_base,
+        "score_candidates": options.score_candidates,
         "repair_sim": options.repair_sim,
         "repair_max_steps": options.repair_max_steps,
         "model": {
@@ -1263,6 +1370,7 @@ def evaluation_document(
         },
         "panels": results["panels"],
         "general": results["general"],
+        "training_labels": results.get("training_labels", {}),
     }
 
 
@@ -1278,14 +1386,19 @@ def percent(rate: float) -> str:
 def panel_table(document: dict[str, Any]) -> str:
     lines = ["panel            wording  items  exact@1   exact@3   exact@5"]
     for panel, data in sorted(document.get("panels", {}).items()):
-        wording = data["display_wording"]
-        metrics = data["metrics"].get(wording) or data["metrics"]["all"]
-        items = data["by_wording_items"].get(wording, data["input"]["rows"])
-        values = []
-        for metric in EXACT_METRICS:
-            value = metrics.get(metric, {"hits": 0, "rate": 0.0})
-            values.append(f"{value['hits']}/{items} {percent(value['rate'])}")
-        lines.append(f"{panel:<15}  {wording:<7}  {items:>5}  {values[0]:>15}  {values[1]:>15}  {values[2]:>15}")
+        for wording in ("all", "new", "strict"):
+            metrics = data["metrics"].get(wording, {})
+            if wording == "all":
+                items = data["input"]["rows"]
+            elif wording == "strict":
+                items = int(data.get("strict_items", 0))
+            else:
+                items = data["by_wording_items"].get("new", 0)
+            values = []
+            for metric in EXACT_METRICS:
+                value = metrics.get(metric, {"hits": 0, "rate": 0.0})
+                values.append(f"{value['hits']}/{items} {percent(value['rate'])}")
+            lines.append(f"{panel:<15}  {wording:<7}  {items:>5}  {values[0]:>15}  {values[1]:>15}  {values[2]:>15}")
     return "\n".join(lines)
 
 

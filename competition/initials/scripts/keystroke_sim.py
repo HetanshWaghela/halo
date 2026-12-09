@@ -9,9 +9,11 @@ from typing import Any
 
 try:
     from competition.initials.evaluation.jsonl import read_jsonl, sha256_file, write_json, write_jsonl
+    from competition.initials.evaluation.repair import FALLBACK_RULE
     from competition.initials.evaluation.text_units import scan_keyboard_units
 except ModuleNotFoundError:
     from evaluation.jsonl import read_jsonl, sha256_file, write_json, write_jsonl
+    from evaluation.repair import FALLBACK_RULE
     from evaluation.text_units import scan_keyboard_units
 
 _CONNECTORS = {"-", "/", "@", "_"}
@@ -129,8 +131,14 @@ def bootstrap_mean(values: list[float], seed: int = 42, repetitions: int = 10000
 def summarize_strategy_run(items: list[dict[str, Any]], key: str) -> dict[str, Any]:
     runs = [((item.get("repair_sim") or {}).get("runs") or {}).get(key, {}) for item in items]
     successful = [run for run in runs if run.get("success")]
-    savings = [float(run["keystroke_saving"]) for run in successful]
-    censored = [float(run["keystroke_saving"]) for run in runs if "keystroke_saving" in run]
+    success_savings = [float(run["keystroke_saving"]) for run in successful]
+    all_savings = [float(run["keystroke_saving"]) for run in runs if "keystroke_saving" in run]
+    dead_ended = [run for run in runs if run.get("stop_reason") == "no-repairable-difference"]
+    feature_counts = {"digits": 0, "contractions": 0, "punctuation": 0, "other": 0}
+    for run in dead_ended:
+        for feature in run.get("dead_end_features") or ["other"]:
+            if feature in feature_counts:
+                feature_counts[feature] += 1
     return {
         "items": len(runs),
         "successful": len(successful),
@@ -147,9 +155,14 @@ def summarize_strategy_run(items: list[dict[str, Any]], key: str) -> dict[str, A
             if runs
             else 0.0,
         },
-        "mean_keystroke_saving_successful": bootstrap_mean(savings),
-        "mean_keystroke_saving_all_censored": bootstrap_mean(censored),
+        "mean_keystroke_saving_all_with_manual_fallback": bootstrap_mean(all_savings),
+        "mean_keystroke_saving_conditional_on_success": bootstrap_mean(success_savings),
+        "no_repairable_difference": {
+            "rows": len(dead_ended),
+            "feature_counts_overlapping": feature_counts,
+        },
         "key_presses": sum(int(run.get("key_presses", 0)) for run in runs),
+        "fallback_completion_presses": sum(int(run.get("fallback_completion_presses", 0)) for run in runs),
         "actions": sum(int(run.get("actions", 0)) for run in runs),
     }
 
@@ -181,6 +194,7 @@ def evaluate(args: argparse.Namespace) -> dict[str, Any]:
         "counting": {
             "target_characters": "Unicode code points in the target sentence, including spaces and punctuation",
             "strategy1": "typed abbreviation characters plus one key press per appended letter; one selection action on a hit",
+            "strategy1_fallback": FALLBACK_RULE,
             "word_keyboard": "typed letters plus one tap for an accepted completion; a tap inserts the word and following space",
         },
         "strategy1": {key: summarize_strategy_run(items, key) for key in ("top3", "top5")},
@@ -198,10 +212,12 @@ def evaluate(args: argparse.Namespace) -> dict[str, Any]:
     print(f"items={len(items)} vocabulary={len(vocabulary)}")
     for key in ("top3", "top5"):
         data = summary["strategy1"][key]
-        mean = data["mean_keystroke_saving_successful"]
+        mean = data["mean_keystroke_saving_conditional_on_success"]
+        all_mean = data["mean_keystroke_saving_all_with_manual_fallback"]
         print(
             f"{key} success={data['successful']}/{data['items']} "
-            f"ksr={mean['mean']:.4f} ci95=[{mean['ci95_low']:.4f},{mean['ci95_high']:.4f}]"
+            f"ksr_success={mean['mean']:.4f} ci95=[{mean['ci95_low']:.4f},{mean['ci95_high']:.4f}] "
+            f"ksr_all_fallback={all_mean['mean']:.4f}"
         )
     keyboard = summary["unigram_word_keyboard"]["mean_keystroke_saving"]
     print(f"unigram_keyboard ksr={keyboard['mean']:.4f} ci95=[{keyboard['ci95_low']:.4f},{keyboard['ci95_high']:.4f}]")

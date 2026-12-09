@@ -10,13 +10,33 @@ import shutil
 import urllib.request
 import warnings
 import zipfile
-from collections import defaultdict
 from pathlib import Path
 from typing import Any
 
 from ._compat import build_prompt, letters_for, replace_prompt_letters
-from .jsonl import read_jsonl, sha256_file, write_jsonl
+from .jsonl import sha256_file, write_jsonl
 from .text_units import normalize_words
+
+try:
+    from ..data.contamination import (
+        training_texts_from_files,
+    )
+    from ..data.contamination import (
+        unique_token_sets as shared_token_sets,
+    )
+    from ..data.contamination import (
+        wording_label as shared_wording_label,
+    )
+except (ImportError, ValueError):
+    from data.contamination import (
+        training_texts_from_files,
+    )
+    from data.contamination import (
+        unique_token_sets as shared_token_sets,
+    )
+    from data.contamination import (
+        wording_label as shared_wording_label,
+    )
 
 _FIRST_SENTENCE_END = re.compile(r"[.!?](?:[\"'”’)\]]+)?\s+")
 TM1_USER2_RULE = "writer-turn-1-first-sentence-abbreviation-lte-10-characters"
@@ -105,43 +125,12 @@ def tm1_paper_rows(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
 
 
 def training_texts_from_jsonl(path: Path) -> set[str]:
-    """Collect normalized target and history text from a training JSONL file."""
-    texts: set[str] = set()
-    for row in read_jsonl(path):
-        messages = row.get("messages") or []
-        if len(messages) < 2:
-            continue
-        target = normalize_words(str(messages[-1].get("content", "")))
-        if target:
-            texts.add(target)
-        prompt = str(messages[0].get("content", ""))
-        lines = prompt.splitlines()
-        if not lines or lines[0] != "Conversation so far:":
-            continue
-        for line in lines[1:]:
-            if not line:
-                break
-            if len(line) > 3 and line[0] in {"A", "B"} and line[1:3] == ": ":
-                text = normalize_words(line[3:])
-                if text:
-                    texts.add(text)
-    texts.discard("")
-    return texts
+    """Collect normalized target, history and ordinary message text from a training JSONL file."""
+    return training_texts_from_files([path])
 
 
 def unique_token_sets(texts: set[str]) -> tuple[list[frozenset[str]], dict[str, list[int]]]:
-    variants: list[frozenset[str]] = []
-    seen: set[frozenset[str]] = set()
-    for text in sorted(texts):
-        tokens = frozenset(text.split())
-        if tokens and tokens not in seen:
-            seen.add(tokens)
-            variants.append(tokens)
-    index: dict[str, list[int]] = defaultdict(list)
-    for row_id, tokens in enumerate(variants):
-        for token in tokens:
-            index[token].append(row_id)
-    return variants, dict(index)
+    return shared_token_sets(texts)
 
 
 def wording_label(
@@ -150,42 +139,32 @@ def wording_label(
     variants: list[frozenset[str]],
     index: dict[str, list[int]],
 ) -> tuple[str, bool]:
-    normalized = normalize_words(text)
-    exact = normalized in training_texts
-    tokens = frozenset(normalized.split())
-    near = exact
-    if tokens and not near:
-        size = len(tokens)
-        shortest = (4 * size + 4) // 5
-        longest = (5 * size) // 4
-        minimum_overlap = (4 * (size + shortest) + 8) // 9
-        missing_limit = size - minimum_overlap
-        frequencies = {token: len(index.get(token, ())) for token in tokens}
-        absent = sum(1 for token in tokens if frequencies[token] == 0)
-        candidates: set[int] = set()
-        if absent <= missing_limit:
-            probe_count = missing_limit - absent + 1
-            present = sorted(
-                (token for token in tokens if frequencies[token]),
-                key=lambda token: (frequencies[token], token),
-            )
-            for token in present[:probe_count]:
-                candidates.update(index[token])
-        for candidate in candidates:
-            other = variants[candidate]
-            other_size = len(other)
-            if other_size < shortest or other_size > longest:
-                continue
-            overlap = len(tokens & other)
-            union = size + other_size - overlap
-            if union and 5 * overlap >= 4 * union:
-                near = True
-                break
-    return ("repeated" if exact else "new"), near
+    return shared_wording_label(text, training_texts, variants, index)
 
 
 def wording_index(training_texts: set[str]) -> tuple[list[frozenset[str]], dict[str, list[int]]]:
     return unique_token_sets(training_texts)
+
+
+def relabel_rows(rows: list[dict[str, Any]], training_texts: set[str]) -> list[dict[str, Any]]:
+    """Recompute wording and near-duplicate labels row by row against the supplied training text."""
+    variants, index = wording_index(training_texts)
+    output = []
+    for row in rows:
+        messages = row.get("messages") or []
+        target = str(row.get("target") or (messages[-1].get("content", "") if messages else ""))
+        wording, near_duplicate = wording_label(target, training_texts, variants, index)
+        labelled = dict(row)
+        if isinstance(labelled.get("meta"), dict):
+            meta = dict(labelled["meta"])
+            meta["wording"] = wording
+            meta["near_duplicate"] = near_duplicate
+            labelled["meta"] = meta
+        if "target" in labelled or "wording" in labelled:
+            labelled["wording"] = wording
+            labelled["near_duplicate"] = near_duplicate
+        output.append(labelled)
+    return output
 
 
 def tm1_cai_rows(
@@ -254,8 +233,12 @@ def tm1_cai_rows_from_files(
     return tm1_cai_rows(dialogues, test_ids, training_texts)
 
 
-def turk_dialogue_rows(tsv_text: str, license_name: str) -> list[dict[str, Any]]:
+def turk_dialogue_rows(
+    tsv_text: str, license_name: str, training_texts: set[str] | None = None
+) -> list[dict[str, Any]]:
     """Convert the original Turk Dialogues test rows to the paper's turn-two evaluation form."""
+    training_texts = training_texts or set()
+    variants, index = wording_index(training_texts)
     reader = csv.DictReader(io.StringIO(tsv_text), delimiter="\t")
     required = {"set", "id", *(f"turn{index}" for index in range(1, 7))}
     if not reader.fieldnames or not required.issubset(set(reader.fieldnames)):
@@ -271,8 +254,19 @@ def turk_dialogue_rows(tsv_text: str, license_name: str) -> list[dict[str, Any]]
         if not first_turn or not target or abbreviation_length(letters) > 10:
             continue
         test_index += 1
+        wording, near_duplicate = wording_label(target, training_texts, variants, index)
         output.append(
-            _turk_row(test_index, first_turn, target, letters, str(source_row.get("id", "")), license_name, "turk")
+            _turk_row(
+                test_index,
+                first_turn,
+                target,
+                letters,
+                str(source_row.get("id", "")),
+                license_name,
+                "turk",
+                wording,
+                near_duplicate,
+            )
         )
     return output
 
@@ -285,6 +279,8 @@ def _turk_row(
     dialogue_id: str,
     license_name: str,
     panel: str,
+    wording: str,
+    near_duplicate: bool,
 ) -> dict[str, Any]:
     group = f"turk-{test_index:06d}"
     return {
@@ -300,20 +296,24 @@ def _turk_row(
             "split": "test",
             "letters": letters,
             "noise": "clean",
-            "wording": "new",
+            "wording": wording,
             "panel": panel,
             "clean_letters": letters,
             "dialogue_id": dialogue_id,
             "turn_index": 1,
             "scenario_group": "turk-dialogues",
-            "near_duplicate": False,
+            "near_duplicate": near_duplicate,
             "paper_rule": TURK_RULE,
         },
     }
 
 
-def turk_corrected_rows(json_text: str, license_name: str = TURK_CORRECTED_LICENSE) -> list[dict[str, Any]]:
+def turk_corrected_rows(
+    json_text: str, license_name: str = TURK_CORRECTED_LICENSE, training_texts: set[str] | None = None
+) -> list[dict[str, Any]]:
     """Convert the corrected 2025 Turk test release to the paper's turn-two form."""
+    training_texts = training_texts or set()
+    variants, index = wording_index(training_texts)
     document = json.loads(json_text)
     if not isinstance(document, list):
         raise ValueError("corrected Turk test input must be a JSON list")
@@ -329,6 +329,7 @@ def turk_corrected_rows(json_text: str, license_name: str = TURK_CORRECTED_LICEN
         letters = letters_for(target)
         if not first_turn or not target or abbreviation_length(letters) > 10:
             continue
+        wording, near_duplicate = wording_label(target, training_texts, variants, index)
         row = _turk_row(
             test_index,
             first_turn,
@@ -337,6 +338,8 @@ def turk_corrected_rows(json_text: str, license_name: str = TURK_CORRECTED_LICEN
             str(dialogue.get("dialog", "")),
             license_name,
             "turk-corrected",
+            wording,
+            near_duplicate,
         )
         row["meta"]["source"] = "turk-dialogues-corrected-2025"
         output.append(row)
@@ -364,10 +367,12 @@ def download_file(url: str, target: Path, expected_sha256: str) -> str:
     return "downloaded"
 
 
-def build_turk_corrected_panel(cache: Path, output_path: Path) -> dict[str, Any]:
+def build_turk_corrected_panel(
+    cache: Path, output_path: Path, training_texts: set[str] | None = None
+) -> dict[str, Any]:
     zip_path = cache / "sources" / "turk-2025.zip"
     action = download_file(TURK_CORRECTED_URL, zip_path, TURK_CORRECTED_SHA256)
-    rows = turk_corrected_rows(corrected_turk_test_text(zip_path))
+    rows = turk_corrected_rows(corrected_turk_test_text(zip_path), training_texts=training_texts)
     write_jsonl(output_path, rows)
     return {
         "path": str(output_path),

@@ -50,7 +50,7 @@ class RerankTest(unittest.TestCase):
     def test_candidate_features_target_index_and_pool_stats(self) -> None:
         port = self.start_server()
         with tempfile.TemporaryDirectory() as directory:
-            summary, item = self.run_one(Path(directory), port)
+            summary, item = self.run_one(Path(directory), port, score_candidates=True)
             self.assertEqual(0, item["target_index"])
             self.assertEqual(3, len(item["candidates"]))
             by_text = {candidate["text"]: candidate for candidate in item["candidates"]}

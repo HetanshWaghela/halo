@@ -1,9 +1,21 @@
 """Spelled-word repair input for missed first-letter expansions."""
 
 import re
+import unicodedata
 from dataclasses import dataclass
+from typing import Any
+
+from .text_units import scan_keyboard_units
 
 _ALPHA_RUN_RE = re.compile(r"[^\W\d_]+")
+_APOSTROPHES = {"'", "‘", "’", "ʼ"}
+
+FALLBACK_RULE = (
+    "when repair stops without the target in the examined top-k, the writer selects the best remaining "
+    "option once, then completes each target unit that differs at the same position; the completion "
+    "charge is the number of characters in that unit not already represented by its initial abbreviation "
+    "or appended spelling, counting digits, apostrophes and unrepresented punctuation as characters"
+)
 
 
 @dataclass(frozen=True)
@@ -57,6 +69,79 @@ def initial_key_presses(letters: str) -> int:
 def target_characters(target: str) -> int:
     """Count the entered phrase's characters, including spaces and punctuation."""
     return len(target)
+
+
+def _wordlike(unit: str) -> bool:
+    return any(char.isalpha() or char.isdigit() for char in unit)
+
+
+def _alpha_unit_map(units: list[str]) -> list[int]:
+    mapping = []
+    for unit_index, unit in enumerate(units):
+        mapping.extend([unit_index] * len(alpha_runs(unit)))
+    return mapping
+
+
+def _initial_typed_counts(units: list[str]) -> list[int]:
+    last_wordlike = max((index for index, unit in enumerate(units) if _wordlike(unit)), default=-1)
+    counts = []
+    for index, unit in enumerate(units):
+        if any(char.isalpha() for char in unit):
+            count = len(alpha_runs(unit))
+        elif any(char.isdigit() for char in unit) or index < last_wordlike:
+            count = len(unit)
+        else:
+            count = 0
+        counts.append(count)
+    return counts
+
+
+def typed_character_counts(target: str, revealed: dict[int, str] | None = None) -> list[int]:
+    """Count target characters represented by the initial abbreviation and appended spelling."""
+    units = scan_keyboard_units(target)
+    counts = _initial_typed_counts(units)
+    mapping = _alpha_unit_map(units)
+    for run_index, spelled in (revealed or {}).items():
+        if 0 <= run_index < len(mapping):
+            counts[mapping[run_index]] += max(len(spelled) - 1, 0)
+    return counts
+
+
+def manual_completion(target: str, candidate: str, revealed: dict[int, str] | None = None) -> dict[str, Any]:
+    """Charge the fallback completion rule unit by unit."""
+    target_units = scan_keyboard_units(target)
+    candidate_units = scan_keyboard_units(candidate)
+    typed = typed_character_counts(target, revealed)
+    details = []
+    presses = 0
+    for index, unit in enumerate(target_units):
+        correct = index < len(candidate_units) and candidate_units[index].casefold() == unit.casefold()
+        remaining = 0 if correct else max(len(unit) - typed[index], 0)
+        presses += remaining
+        details.append({"unit": unit, "correct_in_best": correct, "remaining_presses": remaining})
+    return {
+        "presses": presses,
+        "selection_presses": 1,
+        "units": details,
+        "incorrect_units": sum(1 for row in details if not row["correct_in_best"]),
+    }
+
+
+def dead_end_features(target: str) -> list[str]:
+    features = []
+    if any(char.isdigit() for char in target):
+        features.append("digits")
+    units = scan_keyboard_units(target)
+    if any(any(char in _APOSTROPHES for char in unit) for unit in units if _wordlike(unit)):
+        features.append("contractions")
+    last_wordlike = max((index for index, unit in enumerate(units) if _wordlike(unit)), default=-1)
+    if any(
+        not _wordlike(unit) and any(unicodedata.category(char).startswith("P") for char in unit)
+        for index, unit in enumerate(units)
+        if index < last_wordlike
+    ):
+        features.append("punctuation")
+    return features or ["other"]
 
 
 def simulate_strategy1(
@@ -149,14 +234,26 @@ def simulate_strategy1(
             completed.add(active_index)
             active_index = None
 
-    actions = presses
-    return {
+    best = ranked[0] if ranked else ""
+    completion = manual_completion(target, best, revealed)
+    completion_presses = int(completion["presses"])
+    actions = presses + completion_presses + 1
+    result = {
         "success": False,
         "success_step": None,
         "stop_reason": stop_reason,
-        "key_presses": presses,
+        "key_presses": presses + completion_presses,
+        "repair_key_presses": presses,
+        "fallback_completion_presses": completion_presses,
+        "selection_presses": 1,
         "actions": actions,
         "target_characters": target_characters(target),
         "keystroke_saving": 1.0 - actions / target_characters(target),
+        "fallback": completion,
+        "fallback_rule": FALLBACK_RULE,
+        "best": best,
         "steps": steps,
     }
+    if stop_reason == "no-repairable-difference":
+        result["dead_end_features"] = dead_end_features(target)
+    return result

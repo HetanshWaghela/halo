@@ -40,7 +40,13 @@ vllm serve BASE_MODEL --revision a72c56a64fbff24246ca8ffb44e7e445c1d08631 \
   --enable-lora --max-lora-rank 64 --lora-modules initials=/path/to/adapter
 ```
 
-Every request uses 8 draws, temperature 0.7, top-p 0.9, 40 new tokens, and `chat_template_kwargs={"enable_thinking": False}`. The runner writes `per-item.jsonl` before scoring, then `scored-items.jsonl` and `summary.json` under `results/<split>/<model>/seed-<seed>/` unless `--output-dir` is given.
+Every request uses 8 draws, temperature 0.7, top-p 0.9, and `chat_template_kwargs={"enable_thinking": False}`. The token cap is row-dependent: `max(40, letter symbols + extra digit characters + 16)`, and each row's value is stored in `per-item.jsonl` while `summary.json` records the rule with the minimum, median and maximum used.
+
+Candidate scoring under the adapter is opt-in: it runs when `--rank` is not `freq` or when `--score-candidates` is passed (`--score-base` implies it). A candidate log-probability is the log-probability of the canonical candidate string exactly as it appears in `per-item.jsonl`, tokenized after the rendered prompt; it is not a sum over the draws that produced the candidate.
+
+Wording and near-duplicate labels are recomputed row by row against the training files passed with `--training-file` (repeatable), and `panel-manifest.json` in the output directory records those files with their SHA-256 hashes, plus the recipe passed with `--training-recipe` or an explicit unknown-recipe note.
+
+The runner writes `per-item.jsonl` before scoring, then `scored-items.jsonl` and `summary.json` under `results/<split>/<model>/seed-<seed>/` unless `--output-dir` is given.
 
 ## Fresh items
 

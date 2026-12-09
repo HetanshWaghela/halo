@@ -8,6 +8,7 @@ import re
 import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from statistics import median
 from typing import Any
 
 if os.environ.get("INITIALS_OFFLINE") == "1":
@@ -27,6 +28,7 @@ from .decoding import (
     max_tokens_for_letters,
 )
 from .jsonl import read_jsonl, sha256_file, sha256_text, write_json, write_jsonl
+from .panels import relabel_rows, training_texts_from_files
 from .repair import first_wrong_alpha_run, letters_with_spelled_words, simulate_strategy1, spelled_word_actions
 from .rerank import (
     DEFAULT_MIX_WEIGHT,
@@ -37,7 +39,9 @@ from .rerank import (
     pool_summary,
     rank_candidates,
     score_base_candidates,
-    score_candidates,
+)
+from .rerank import (
+    score_candidates as score_candidate_pool,
 )
 from .scoring import exact_at_k, rank_draws, score_item, summarize_scores
 from .server import managed_server
@@ -102,6 +106,7 @@ def load_rows(input_path: Path, answers_path: Path | None = None) -> list[dict[s
                 "split": str(meta.get("split", "unknown")),
                 "noise": str(meta.get("noise", "unknown")),
                 "wording": str(meta.get("wording", "unknown")),
+                "near_duplicate": bool(meta.get("near_duplicate", False)),
             }
         )
     return rows
@@ -136,13 +141,65 @@ def load_instructed_examples(path: Path = INSTRUCTED_EXAMPLES_PATH) -> list[dict
     return examples
 
 
+def _label_counts(rows: list[dict[str, Any]]) -> dict[str, int]:
+    return {
+        "rows": len(rows),
+        "new": sum(1 for row in rows if row.get("wording") == "new"),
+        "repeated": sum(1 for row in rows if row.get("wording") == "repeated"),
+        "near_duplicate": sum(1 for row in rows if row.get("near_duplicate")),
+        "strict": sum(1 for row in rows if row.get("wording") == "new" and not row.get("near_duplicate")),
+    }
+
+
+def _training_file_info(paths: list[Path]) -> list[dict[str, Any]]:
+    info = []
+    for path in paths:
+        if not path.is_file():
+            raise FileNotFoundError(f"training file not found: {path}")
+        info.append({"path": str(path), "sha256": sha256_file(path), "bytes": path.stat().st_size})
+    return info
+
+
+def write_panel_manifest(
+    output_dir: Path,
+    split: str,
+    input_path: Path,
+    input_sha256: str,
+    all_rows: list[dict[str, Any]],
+    selected_rows: list[dict[str, Any]],
+    training_files: list[Path],
+    training_recipe: str | None,
+) -> dict[str, Any]:
+    recipe: dict[str, Any] = (
+        {"status": "known", "value": training_recipe}
+        if training_recipe
+        else {
+            "status": "unknown",
+            "note": "the evaluated model's recipe is unknown; labels use the training files listed here",
+        }
+    )
+    if training_recipe and Path(training_recipe).is_file():
+        recipe["sha256"] = sha256_file(Path(training_recipe))
+    manifest = {
+        "schema": 1,
+        "panel": split,
+        "input": {"path": str(input_path), "sha256": input_sha256, "rows": len(all_rows)},
+        "selected_rows": len(selected_rows),
+        "recipe": recipe,
+        "training_files": _training_file_info(training_files),
+        "label_source": "training_files" if training_files else "input_rows",
+        "label_counts": {"input": _label_counts(all_rows), "selected": _label_counts(selected_rows)},
+    }
+    write_json(output_dir / "panel-manifest.json", manifest)
+    return manifest
+
+
 def _sampler(seed: int, draws: int, temperature: float, top_p: float, top_k: int | None) -> dict[str, Any]:
     return {
         "draws": draws,
         "temperature": temperature,
         "top_p": top_p,
         "top_k": top_k,
-        "max_tokens": MAX_TOKENS,
         "max_tokens_rule": "letter symbols plus extra digit characters plus 16, at least 40",
         "seed": seed,
         "extra_body": {"chat_template_kwargs": {"enable_thinking": False}},
@@ -276,6 +333,7 @@ def _request_and_rank(
     mix_weight: float = DEFAULT_MIX_WEIGHT,
     score_base: bool = False,
     base_model: str | None = None,
+    score_candidates_requested: bool = False,
 ) -> dict[str, Any]:
     pattern = letters_regex(constraint_letters) if decode == "regex" else None
     max_tokens = max_tokens_for_letters(constraint_letters)
@@ -308,13 +366,14 @@ def _request_and_rank(
     candidates = candidates_from_draws(draws, constraint_letters)
     scoring: dict[str, Any] = {"requests": 0, "candidates": 0, "wall_seconds": 0.0}
     base_scoring: dict[str, Any] = {"requests": 0, "candidates": 0, "wall_seconds": 0.0}
-    if candidates:
+    scoring_enabled = bool(score_candidates_requested or score_base or rank != "freq")
+    if candidates and scoring_enabled:
         prompt_text = request_info.get("prompt_text")
         prompt_token_ids = request_info.get("prompt_token_ids")
         if not isinstance(prompt_text, str) or not isinstance(prompt_token_ids, list):
             raise RuntimeError(f"{row['id']}: server did not return the rendered prompt needed for scoring")
         try:
-            scoring = score_candidates(
+            scoring = score_candidate_pool(
                 client.base_url, served_model, prompt_text, prompt_token_ids, candidates, client.timeout
             )
             scoring.pop("wall_seconds", None)
@@ -357,7 +416,12 @@ def _request_and_rank(
         "pool": pool,
         "scoring": scoring,
         "base_scoring": base_scoring,
-        "rank": {"mode": rank, "mix_weight": mix_weight, "fallback_to_freq": rank_fallback},
+        "rank": {
+            "mode": rank,
+            "mix_weight": mix_weight,
+            "fallback_to_freq": rank_fallback,
+            "score_candidates": scoring_enabled,
+        },
         "decode": decode_info,
         "request": public_request,
         "agreement": _agreement(draws, ranked),
@@ -382,11 +446,17 @@ def _add_strategy1_repair_sim(
 ) -> None:
     initial_texts = [str(entry["text"]) for entry in initial_ranked]
     runs = {}
+    response_cache: dict[str, list[str]] = {}
+    cache_stats = {"hits": 0, "misses": 0}
     for k in (3, 5):
         calls = [0]
 
         def query(spelled_letters: str, k: int = k, calls: list[int] = calls) -> list[str]:
+            if spelled_letters in response_cache:
+                cache_stats["hits"] += 1
+                return list(response_cache[spelled_letters])
             calls[0] += 1
+            cache_stats["misses"] += 1
             repair_prompt = replace_prompt_letters(row["prompt"], spelled_letters)
             response = _request_and_rank(
                 row,
@@ -394,7 +464,7 @@ def _add_strategy1_repair_sim(
                 row["letters"],
                 client,
                 served_model,
-                seed + 1000 * k + calls[0],
+                seed + calls[0],
                 int(sampler["draws"]),
                 float(sampler["temperature"]),
                 float(sampler["top_p"]),
@@ -403,7 +473,9 @@ def _add_strategy1_repair_sim(
                 prompt_variant,
                 examples,
             )
-            return [str(entry["text"]) for entry in response["ranked"]]
+            ranked_texts = [str(entry["text"]) for entry in response["ranked"]]
+            response_cache[spelled_letters] = ranked_texts
+            return list(ranked_texts)
 
         runs[f"top{k}"] = simulate_strategy1(
             row["target"],
@@ -414,7 +486,12 @@ def _add_strategy1_repair_sim(
             k,
             max_steps,
         )
-    item["repair_sim"] = {"strategy": "strategy1", "max_steps": max_steps, "runs": runs}
+    item["repair_sim"] = {
+        "strategy": "strategy1",
+        "max_steps": max_steps,
+        "runs": runs,
+        "shared_prompt_cache": cache_stats,
+    }
 
 
 def _generate_one(
@@ -432,6 +509,7 @@ def _generate_one(
     mix_weight: float = DEFAULT_MIX_WEIGHT,
     score_base: bool = False,
     base_model: str | None = None,
+    score_candidates_requested: bool = False,
     repair_sim: str = "none",
     repair_max_steps: int = 0,
 ) -> dict[str, Any]:
@@ -453,6 +531,7 @@ def _generate_one(
         mix_weight,
         score_base,
         base_model,
+        score_candidates_requested,
     )
     item: dict[str, Any] = {
         "id": row["id"],
@@ -463,10 +542,12 @@ def _generate_one(
         "split": row["split"],
         "noise": row["noise"],
         "wording": row["wording"],
+        "near_duplicate": bool(row.get("near_duplicate", False)),
         "letters": row["letters"],
         "prompt_sha256": sha256_text(row["prompt"]),
         "target_sha256": sha256_text(row["target"]),
-        "sampler": sampler,
+        "sampler": dict(sampler),
+        "max_tokens": result["max_tokens"],
         "decode": result["decode"],
         "draws": result["draws"],
         "ranked": result["ranked"],
@@ -530,6 +611,7 @@ def _generate_one(
                 mix_weight,
                 score_base,
                 base_model,
+                score_candidates_requested,
             )
             current_ranked = repaired["ranked"]
             current_draws = repaired["draws"]
@@ -587,6 +669,7 @@ def generate_items(
     mix_weight: float = DEFAULT_MIX_WEIGHT,
     score_base: bool = False,
     base_model: str | None = None,
+    score_candidates_requested: bool = False,
     repair_sim: str = "none",
     repair_max_steps: int = 0,
 ) -> list[dict[str, Any]]:
@@ -612,6 +695,7 @@ def generate_items(
                 mix_weight,
                 score_base,
                 base_model,
+                score_candidates_requested,
                 repair_sim,
                 repair_max_steps,
             )
@@ -696,6 +780,10 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
             raise ValueError("either --input-file or --cache is required")
         input_path, input_sha256 = load_prepared_input(args.cache, args.split)
     rows = load_rows(input_path, args.answers)
+    training_files = [Path(path) for path in (getattr(args, "training_file", None) or [])]
+    if training_files:
+        rows = relabel_rows(rows, training_texts_from_files(training_files))
+    all_rows = list(rows)
     if args.wording:
         rows = [row for row in rows if row["wording"] == args.wording]
     if args.max_items is not None:
@@ -707,6 +795,16 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
     if output_dir is None:
         output_dir = Path("results") / args.split / _model_slug(args.model) / f"seed-{args.seed}"
     output_dir.mkdir(parents=True, exist_ok=True)
+    panel_manifest = write_panel_manifest(
+        output_dir,
+        args.split,
+        input_path,
+        input_sha256,
+        all_rows,
+        rows,
+        training_files,
+        getattr(args, "training_recipe", None),
+    )
 
     endpoint = args.endpoint or os.environ.get("VLLM_SERVER_URL")
     start = time.monotonic()
@@ -726,6 +824,12 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
     write_jsonl(scored_path, scored)
     scored_sha256 = sha256_file(scored_path)
     sampler = _sampler(args.seed, draws_count, temperature, top_p, top_k)
+    token_limits = [int(item["max_tokens"]) for item in items]
+    sampler["max_tokens"] = {
+        "min": min(token_limits),
+        "median": median(token_limits),
+        "max": max(token_limits),
+    }
     summary = {
         "schema": 1,
         "split": args.split,
@@ -733,6 +837,11 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
         "seed": args.seed,
         "input": {"path": str(input_path), "sha256": input_sha256, "rows": len(rows)},
         "selection": {"wording": args.wording or "all", "max_items": args.max_items},
+        "training_labels": {
+            "recipe": panel_manifest["recipe"],
+            "files": panel_manifest["training_files"],
+            "label_source": panel_manifest["label_source"],
+        },
         "sampler": sampler,
         "prompt": {
             "variant": prompt_variant,
@@ -741,12 +850,21 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
             else [],
         },
         "decode": decode_counts(items, args.decode),
-        "rank": {"mode": rank, "mix_weight": mix_weight, "score_base": score_base},
+        "rank": {
+            "mode": rank,
+            "mix_weight": mix_weight,
+            "score_candidates": bool(getattr(args, "score_candidates", False) or score_base or rank != "freq"),
+            "score_base": score_base,
+        },
         "pool": pool_summary(scored),
         "repair": repair_summary(scored, rows, repair_words),
         "agreement": agreement_summary(scored),
         "run": {"batch_size": args.batch_size, "workers": args.workers, "timeout": args.timeout},
-        "artifacts": {"per_item_sha256": raw_sha256, "scored_items_sha256": scored_sha256},
+        "artifacts": {
+            "per_item_sha256": raw_sha256,
+            "scored_items_sha256": scored_sha256,
+            "panel_manifest_sha256": sha256_file(output_dir / "panel-manifest.json"),
+        },
         "scores": summarize_scores(scored),
     }
     write_json(output_dir / "summary.json", summary)
@@ -806,6 +924,7 @@ def _generate_with_endpoint(args: argparse.Namespace, rows: list[dict[str, Any]]
         float(getattr(args, "mix_weight", DEFAULT_MIX_WEIGHT)),
         bool(getattr(args, "score_base", False)),
         getattr(args, "base_model", None),
+        bool(getattr(args, "score_candidates", False)),
         str(getattr(args, "repair_sim", "none")),
         int(getattr(args, "repair_max_steps", 0)),
     )
@@ -834,7 +953,10 @@ def main() -> None:
     parser.add_argument("--decode", choices=DECODE_MODES, default="free")
     parser.add_argument("--rank", choices=RANK_MODES, default="freq")
     parser.add_argument("--mix-weight", type=float, default=DEFAULT_MIX_WEIGHT)
+    parser.add_argument("--score-candidates", action="store_true")
     parser.add_argument("--score-base", action="store_true")
+    parser.add_argument("--training-file", type=Path, action="append", default=[])
+    parser.add_argument("--training-recipe", help="recipe path or name known to have produced the evaluated model")
     parser.add_argument("--draws", type=int, default=DRAW_COUNT)
     parser.add_argument("--temperature", type=float, default=TEMPERATURE)
     parser.add_argument("--top-k", type=int, default=None)

@@ -182,15 +182,28 @@ class ModalServeTest(unittest.TestCase):
             new_scores = {"items": 3}
             for metric in modal_serve.EXACT_METRICS:
                 new_scores[metric] = {"hits": 1, "rate": 1 / 3}
+            strict_scores = {"items": 2}
+            for metric in modal_serve.EXACT_METRICS:
+                strict_scores[metric] = {"hits": 1, "rate": 0.5}
             summary_path.write_text(
-                json.dumps({"scores": {"all": scores, "by_wording": {"new": new_scores, "repeated": {"items": 1}}}})
+                json.dumps(
+                    {
+                        "scores": {
+                            "all": scores,
+                            "strict": strict_scores,
+                            "by_wording": {"new": new_scores, "repeated": {"items": 1}},
+                        }
+                    }
+                )
             )
             panel = {"panel": "tm1", "path": Path("/workspace/tm1.jsonl"), "sha256": "abc", "rows": 4}
             parsed = modal_serve.summarize_panel(panel, summary_path)
-            self.assertEqual("new", parsed["display_wording"])
+            self.assertEqual("strict", parsed["display_wording"])
             self.assertEqual(3, parsed["by_wording_items"]["new"])
             self.assertAlmostEqual(1 / 3, parsed["metrics"]["new"]["exact_words@3"]["rate"])
             self.assertEqual(0.5, parsed["metrics"]["all"]["exact_words@3"]["rate"])
+            self.assertEqual(2, parsed["strict_items"])
+            self.assertEqual(0.5, parsed["metrics"]["strict"]["exact_words@3"]["rate"])
 
     def test_summary_text_includes_panels_and_general_categories(self):
         document = {
@@ -206,6 +219,7 @@ class ModalServeTest(unittest.TestCase):
                             "exact_words@5": {"hits": 3, "rate": 1.0},
                         },
                         "all": {},
+                        "strict": {},
                     },
                 }
             },
@@ -225,6 +239,7 @@ class ModalServeTest(unittest.TestCase):
         text = modal_serve.summary_text(document)
         self.assertIn("tm1", text)
         self.assertIn("2/3 66.67%", text)
+        self.assertIn("strict", text)
         self.assertIn("arithmetic", text)
         self.assertIn("10.00 points", text)
 
@@ -303,6 +318,7 @@ class ModalServeTest(unittest.TestCase):
                     "rank": "logprob-norm",
                     "mix-weight": 1.5,
                     "score-base": True,
+                    "score-candidates": True,
                     "decode": "filter",
                     "row-limit": 100,
                     "wording": "new",
@@ -328,6 +344,7 @@ class ModalServeTest(unittest.TestCase):
         self.assertEqual("logprob-norm", options["rank"])
         self.assertEqual(1.5, options["mix_weight"])
         self.assertTrue(options["score_base"])
+        self.assertTrue(options["score_candidates"])
         self.assertEqual("none", options["repair_sim"])
         self.assertEqual(0, options["repair_max_steps"])
         expanded = modal_serve.expand_grid_entries(entries)
@@ -431,6 +448,33 @@ class ModalServeTest(unittest.TestCase):
             third = modal_serve.copy_tree_atomic(source, target)
             self.assertEqual({"files": 1, "bytes": 3}, third)
             self.assertEqual(b"two", (target / "nested" / "cache.bin").read_bytes())
+
+    def test_recipe_training_files_are_inferred_and_commands_carry_them(self):
+        with tempfile.TemporaryDirectory() as directory:
+            processed = Path(directory)
+            for name in ("train.jsonl", "general-sd.jsonl"):
+                (processed / name).write_text("{}\n", encoding="utf-8")
+            spec = modal_serve.resolve_model("checkpoints/initials-main-lr1/checkpoint-13241")
+            selection = modal_serve.training_file_selection(spec, processed)
+            self.assertTrue(selection["recipe_known"])
+            self.assertIn("initials-lr1.yaml", selection["recipe"])
+            self.assertEqual([processed / "train.jsonl", processed / "general-sd.jsonl"], selection["files"])
+            panel = {"panel": "tm1", "path": Path("/workspace/data/tm1.jsonl"), "sha256": "abc123"}
+            command = modal_serve.evaluation_command(
+                panel,
+                "adapter",
+                "http://127.0.0.1:8123",
+                Path("/out/tm1"),
+                score_candidates=True,
+                training_files=selection["files"],
+                training_recipe=selection["recipe"],
+            )
+            self.assertIn("--score-candidates", command)
+            self.assertEqual(2, command.count("--training-file"))
+            self.assertIn("--training-recipe", command)
+            base = modal_serve.training_file_selection(modal_serve.resolve_model("base"), processed)
+            self.assertFalse(base["recipe_known"])
+            self.assertEqual(selection["files"], base["files"])
 
     def test_compile_cache_env_sets_vllm_inductor_and_triton_roots(self):
         env = modal_serve.compile_cache_env(Path("/mnt/halo/vllm-cache/sessions/one"))

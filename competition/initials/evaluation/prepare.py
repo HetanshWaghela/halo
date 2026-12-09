@@ -10,7 +10,7 @@ from pathlib import Path
 from typing import Any
 
 from .jsonl import read_jsonl, sha256_file, write_json, write_jsonl
-from .panels import tm1_user2_rows, turk_dialogue_rows
+from .panels import tm1_user2_rows, training_texts_from_files, turk_dialogue_rows
 
 
 def _entries(document: dict[str, Any], source: Path) -> list[dict[str, Any]]:
@@ -81,7 +81,9 @@ def _validate_rows(path: Path) -> int:
     return len(rows)
 
 
-def prepare(manifest_path: Path, cache: Path, only_splits: set[str] | None = None) -> dict[str, Any]:
+def prepare(
+    manifest_path: Path, cache: Path, only_splits: set[str] | None = None, training_files: list[Path] | None = None
+) -> dict[str, Any]:
     document = json.loads(manifest_path.read_text(encoding="utf-8"))
     if not isinstance(document, dict):
         raise ValueError("manifest must be a JSON object")
@@ -91,6 +93,7 @@ def prepare(manifest_path: Path, cache: Path, only_splits: set[str] | None = Non
     aliases = {"taskmaster1-test": "public-v1"}
     tm1_source: Path | None = None
     requested = set(only_splits or ())
+    training_texts = training_texts_from_files(training_files) if training_files else set()
     for entry in _entries(document, manifest_path):
         split = str(entry["split"])
         if only_splits:
@@ -105,7 +108,9 @@ def prepare(manifest_path: Path, cache: Path, only_splits: set[str] | None = Non
         if entry.get("format") == "turk-dialogues":
             raw_target = cache / "sources" / "turk-dialogues.txt"
             action = _copy_or_download(entry, raw_target, manifest_path.parent)
-            rows_out = turk_dialogue_rows(raw_target.read_text(encoding="utf-8"), str(entry.get("license", "")))
+            rows_out = turk_dialogue_rows(
+                raw_target.read_text(encoding="utf-8"), str(entry.get("license", "")), training_texts
+            )
             write_jsonl(target, rows_out)
         else:
             action = _copy_or_download(entry, target, manifest_path.parent)
@@ -173,8 +178,9 @@ def main() -> None:
     )
     parser.add_argument("--cache", required=True, type=Path, help="cache directory outside the repository")
     parser.add_argument("--split", action="append", dest="splits", help="prepare one split; repeatable")
+    parser.add_argument("--training-file", type=Path, action="append", default=[])
     args = parser.parse_args()
-    result = prepare(args.manifest, args.cache, set(args.splits) if args.splits else None)
+    result = prepare(args.manifest, args.cache, set(args.splits) if args.splits else None, args.training_file)
     for split, data in sorted(result["prepared"]["splits"].items()):
         print(
             f"{split}: {data['rows']} rows sha256={data['sha256']} ({result['actions'].get(split, 'previously prepared')})"
