@@ -18,9 +18,27 @@ if os.environ.get("INITIALS_OFFLINE") == "1":
 
 from ._compat import build_instructed_messages, replace_prompt_letters
 from .client import ChatClient, completion_texts
-from .decoding import DECODE_MODES, decode_counts, draws_for_ranking, letters_match, letters_regex
+from .decoding import (
+    DECODE_MODES,
+    decode_counts,
+    draws_for_ranking,
+    letters_match,
+    letters_regex,
+    max_tokens_for_letters,
+)
 from .jsonl import read_jsonl, sha256_file, sha256_text, write_json, write_jsonl
 from .repair import first_wrong_alpha_run, letters_with_spelled_words, spelled_word_actions
+from .rerank import (
+    DEFAULT_MIX_WEIGHT,
+    RANK_MODES,
+    candidates_from_draws,
+    parse_rank_mode,
+    pool_for_item,
+    pool_summary,
+    rank_candidates,
+    score_base_candidates,
+    score_candidates,
+)
 from .scoring import exact_at_k, rank_draws, score_item, summarize_scores
 from .server import managed_server
 
@@ -29,6 +47,7 @@ TEMPERATURE = 0.7
 TOP_P = 0.9
 MAX_TOKENS = 40
 PROMPT_VARIANTS = ("plain", "instructed")
+BASE_MODEL_NAME = "nvidia/NVIDIA-Nemotron-3.5-Bolt-E2B-BF16"
 INSTRUCTED_EXAMPLES_PATH = Path(__file__).with_name("instructed_examples.json")
 
 
@@ -123,6 +142,7 @@ def _sampler(seed: int, draws: int, temperature: float, top_p: float, top_k: int
         "top_p": top_p,
         "top_k": top_k,
         "max_tokens": MAX_TOKENS,
+        "max_tokens_rule": "letter symbols plus extra digit characters plus 16, at least 40",
         "seed": seed,
         "extra_body": {"chat_template_kwargs": {"enable_thinking": False}},
     }
@@ -145,6 +165,7 @@ def _payload(
     top_p: float,
     top_k: int | None,
     regex_pattern: str | None = None,
+    max_tokens: int = MAX_TOKENS,
 ) -> dict[str, Any]:
     payload = {
         "model": model,
@@ -152,9 +173,11 @@ def _payload(
         "n": draws,
         "temperature": temperature,
         "top_p": top_p,
-        "max_tokens": MAX_TOKENS,
+        "max_tokens": max_tokens,
         "seed": seed,
         "chat_template_kwargs": {"enable_thinking": False},
+        "return_prompt_text": True,
+        "return_token_ids": True,
     }
     if top_k is not None:
         payload["top_k"] = top_k
@@ -170,8 +193,23 @@ def _draw_limit_error(error: RuntimeError) -> bool:
 
 def completion_draws(client: ChatClient, payload: dict[str, Any], expected: int) -> tuple[list[str], dict[str, Any]]:
     """Ask for all draws in one response, filling a short or refused response in smaller batches."""
+    prompt_text = None
+    prompt_token_ids = None
+    usage = {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}
+
+    def remember(response: dict[str, Any]) -> None:
+        nonlocal prompt_text, prompt_token_ids
+        if prompt_text is None and isinstance(response.get("prompt_text"), str):
+            prompt_text = response["prompt_text"]
+        if prompt_token_ids is None and isinstance(response.get("prompt_token_ids"), list):
+            prompt_token_ids = response["prompt_token_ids"]
+        response_usage = response.get("usage", {})
+        for key in usage:
+            usage[key] += int(response_usage.get(key, 0) or 0)
+
     try:
         response = client.chat_completion(payload)
+        remember(response)
         texts = completion_texts(response)
         requests = 1
     except RuntimeError as error:
@@ -190,7 +228,9 @@ def completion_draws(client: ChatClient, payload: dict[str, Any], expected: int)
         retry = dict(payload)
         retry["n"] = min(batch_size, missing)
         retry["seed"] = int(payload.get("seed", 0) or 0) + requests
-        part = completion_texts(client.chat_completion(retry))
+        response = client.chat_completion(retry)
+        remember(response)
+        part = completion_texts(response)
         if not part:
             raise RuntimeError("server returned an empty draw batch")
         if len(part) > retry["n"]:
@@ -200,6 +240,9 @@ def completion_draws(client: ChatClient, payload: dict[str, Any], expected: int)
         "requests": requests,
         "batched": requests > 1,
         "batch_size": batch_size if requests > 1 else expected,
+        "prompt_text": prompt_text,
+        "prompt_token_ids": prompt_token_ids,
+        "usage": usage,
     }
 
 
@@ -228,8 +271,13 @@ def _request_and_rank(
     decode: str,
     prompt_variant: str,
     examples: list[dict[str, str]],
+    rank: str = "freq",
+    mix_weight: float = DEFAULT_MIX_WEIGHT,
+    score_base: bool = False,
+    base_model: str | None = None,
 ) -> dict[str, Any]:
     pattern = letters_regex(constraint_letters) if decode == "regex" else None
+    max_tokens = max_tokens_for_letters(constraint_letters)
     payload = _payload(
         served_model,
         _messages(prompt, prompt_variant, examples),
@@ -239,6 +287,7 @@ def _request_and_rank(
         top_p,
         top_k,
         pattern,
+        max_tokens,
     )
     try:
         draws, request_info = completion_draws(client, payload, draws_count)
@@ -246,22 +295,73 @@ def _request_and_rank(
         raise RuntimeError(f"{row['id']}: {error}") from error
     if len(draws) != draws_count:
         raise RuntimeError(f"{row['id']}: server returned {len(draws)} draws, expected {draws_count}")
-    ranked_draws, fallback = draws_for_ranking(draws, constraint_letters, decode)
+    ranked_draws, filter_fallback = draws_for_ranking(draws, constraint_letters, decode)
     decode_info: dict[str, Any] = {
         "mode": decode,
         "letter_mismatches": sum(1 for draw in draws if not letters_match(draw, constraint_letters)),
-        "filter_fallback": fallback,
+        "filter_fallback": filter_fallback,
     }
     if pattern is not None:
         decode_info["regex_sha256"] = sha256_text(pattern)
-    ranked = rank_draws(ranked_draws, constraint_letters)
+    legacy_ranked = rank_draws(ranked_draws, constraint_letters)
+    candidates = candidates_from_draws(draws, constraint_letters)
+    scoring: dict[str, Any] = {"requests": 0, "candidates": 0, "wall_seconds": 0.0}
+    base_scoring: dict[str, Any] = {"requests": 0, "candidates": 0, "wall_seconds": 0.0}
+    if candidates:
+        prompt_text = request_info.get("prompt_text")
+        prompt_token_ids = request_info.get("prompt_token_ids")
+        if not isinstance(prompt_text, str) or not isinstance(prompt_token_ids, list):
+            raise RuntimeError(f"{row['id']}: server did not return the rendered prompt needed for scoring")
+        try:
+            scoring = score_candidates(
+                client.base_url, served_model, prompt_text, prompt_token_ids, candidates, client.timeout
+            )
+            scoring.pop("wall_seconds", None)
+            if score_base:
+                base_name = base_model or BASE_MODEL_NAME
+                if base_name == served_model:
+                    for candidate in candidates:
+                        candidate["base_logprob"] = candidate["logprob"]
+                    base_scoring = dict(scoring)
+                    base_scoring["model"] = base_name
+                    base_scoring["copied_from_tuned"] = True
+                else:
+                    base_scoring = score_base_candidates(
+                        client.base_url, base_name, prompt_text, prompt_token_ids, candidates, client.timeout
+                    )
+                    base_scoring.pop("wall_seconds", None)
+        except RuntimeError as error:
+            raise RuntimeError(f"{row['id']}: candidate scoring failed: {error}") from error
+    rank_fallback = False
+    if rank == "freq":
+        ranked = legacy_ranked
+    elif candidates:
+        ranked = rank_candidates(candidates, rank, mix_weight)
+    else:
+        ranked = legacy_ranked
+        rank_fallback = True
+    pool = pool_for_item(candidates, row["target"], draws, ranked)
+    public_request = dict(request_info)
+    prompt_text = public_request.pop("prompt_text", None)
+    prompt_token_ids = public_request.pop("prompt_token_ids", None)
+    if isinstance(prompt_text, str):
+        public_request["rendered_prompt_sha256"] = sha256_text(prompt_text)
+    if isinstance(prompt_token_ids, list):
+        public_request["prompt_tokens_rendered"] = len(prompt_token_ids)
     return {
         "draws": draws,
         "ranked": ranked,
+        "candidates": candidates,
+        "target_index": int(pool["target_index"]),
+        "pool": pool,
+        "scoring": scoring,
+        "base_scoring": base_scoring,
+        "rank": {"mode": rank, "mix_weight": mix_weight, "fallback_to_freq": rank_fallback},
         "decode": decode_info,
-        "request": request_info,
+        "request": public_request,
         "agreement": _agreement(draws, ranked),
         "payload_seed": seed,
+        "max_tokens": max_tokens,
     }
 
 
@@ -276,6 +376,10 @@ def _generate_one(
     prompt_variant: str,
     examples: list[dict[str, str]],
     repair_words: int,
+    rank: str = "freq",
+    mix_weight: float = DEFAULT_MIX_WEIGHT,
+    score_base: bool = False,
+    base_model: str | None = None,
 ) -> dict[str, Any]:
     result = _request_and_rank(
         row,
@@ -291,6 +395,10 @@ def _generate_one(
         decode,
         prompt_variant,
         examples,
+        rank,
+        mix_weight,
+        score_base,
+        base_model,
     )
     item: dict[str, Any] = {
         "id": row["id"],
@@ -308,6 +416,12 @@ def _generate_one(
         "decode": result["decode"],
         "draws": result["draws"],
         "ranked": result["ranked"],
+        "candidates": result["candidates"],
+        "target_index": result["target_index"],
+        "pool": result["pool"],
+        "scoring": result["scoring"],
+        "base_scoring": result["base_scoring"],
+        "rank": result["rank"],
         "agreement": result["agreement"],
         "draw_request": result["request"],
     }
@@ -344,6 +458,10 @@ def _generate_one(
                 decode,
                 prompt_variant,
                 examples,
+                rank,
+                mix_weight,
+                score_base,
+                base_model,
             )
             current_ranked = repaired["ranked"]
             current_draws = repaired["draws"]
@@ -358,6 +476,9 @@ def _generate_one(
                     "prompt_sha256": sha256_text(repair_prompt),
                     "draws": repaired["draws"],
                     "ranked": repaired["ranked"],
+                    "candidates": repaired["candidates"],
+                    "target_index": repaired["target_index"],
+                    "pool": repaired["pool"],
                     "agreement": repaired["agreement"],
                 }
             )
@@ -372,6 +493,9 @@ def _generate_one(
         }
         item["draws"] = current_draws
         item["ranked"] = current_ranked
+        item["candidates"] = repaired["candidates"] if rounds else result["candidates"]
+        item["target_index"] = repaired["target_index"] if rounds else result["target_index"]
+        item["pool"] = repaired["pool"] if rounds else result["pool"]
         item["agreement"] = _agreement(current_draws, current_ranked)
     return item
 
@@ -391,6 +515,10 @@ def generate_items(
     top_k: int | None = None,
     prompt_variant: str = "plain",
     repair_words: int = 0,
+    rank: str = "freq",
+    mix_weight: float = DEFAULT_MIX_WEIGHT,
+    score_base: bool = False,
+    base_model: str | None = None,
 ) -> list[dict[str, Any]]:
     output: list[dict[str, Any]] = []
     sampler = _sampler(seed, draws_count, temperature, top_p, top_k)
@@ -400,7 +528,20 @@ def generate_items(
 
         def generate(row: dict[str, Any]) -> dict[str, Any]:
             return _generate_one(
-                row, client, served_model, model_label, seed, decode, sampler, prompt_variant, examples, repair_words
+                row,
+                client,
+                served_model,
+                model_label,
+                seed,
+                decode,
+                sampler,
+                prompt_variant,
+                examples,
+                repair_words,
+                rank,
+                mix_weight,
+                score_base,
+                base_model,
             )
 
         with ThreadPoolExecutor(max_workers=max(1, min(workers, len(batch)))) as pool:
@@ -470,6 +611,9 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
     top_k = getattr(args, "top_k", None)
     prompt_variant = str(getattr(args, "prompt_variant", "plain"))
     repair_words = int(getattr(args, "repair_words", 0))
+    rank = parse_rank_mode(str(getattr(args, "rank", "freq")))
+    mix_weight = float(getattr(args, "mix_weight", DEFAULT_MIX_WEIGHT))
+    score_base = bool(getattr(args, "score_base", False))
     if args.input_file:
         input_path = args.input_file
         input_sha256 = sha256_file(input_path)
@@ -525,6 +669,8 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
             else [],
         },
         "decode": decode_counts(items, args.decode),
+        "rank": {"mode": rank, "mix_weight": mix_weight, "score_base": score_base},
+        "pool": pool_summary(scored),
         "repair": repair_summary(scored, rows, repair_words),
         "agreement": agreement_summary(scored),
         "run": {"batch_size": args.batch_size, "workers": args.workers, "timeout": args.timeout},
@@ -538,6 +684,18 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
     print(
         f"decode={args.decode} letter_mismatches={decode_data['letter_mismatches']}/{decode_data['draws']} "
         f"filter_fallbacks={decode_data['filter_fallbacks']}"
+    )
+    pool_data = summary["pool"]
+    print(
+        f"pool_pass_at_n={pool_data['pass_at_n']['hits']}/{len(rows)} "
+        f"({100.0 * pool_data['pass_at_n']['rate']:.2f}%) "
+        f"unique_candidates_mean={pool_data['unique_candidates_per_row']['mean']:.2f} "
+        f"target_in_pool_not_top3={pool_data['target_in_pool_not_top3']['hits']}"
+    )
+    print(
+        f"score_requests={pool_data['scoring_cost']['requests']} "
+        f"score_total_tokens={pool_data['scoring_cost']['total_tokens']} "
+        f"sample_total_tokens={pool_data['sampling_cost']['total_tokens']}"
     )
     for metric in ("exact_words@1", "exact_words@3", "exact_words@5", "exact_punctuation@3"):
         data = summary["scores"]["all"][metric]
@@ -572,6 +730,10 @@ def _generate_with_endpoint(args: argparse.Namespace, rows: list[dict[str, Any]]
         getattr(args, "top_k", None),
         str(getattr(args, "prompt_variant", "plain")),
         int(getattr(args, "repair_words", 0)),
+        parse_rank_mode(str(getattr(args, "rank", "freq"))),
+        float(getattr(args, "mix_weight", DEFAULT_MIX_WEIGHT)),
+        bool(getattr(args, "score_base", False)),
+        getattr(args, "base_model", None),
     )
 
 
@@ -596,6 +758,9 @@ def main() -> None:
         "--wording", help="keep only rows whose meta wording has this value before applying --max-items"
     )
     parser.add_argument("--decode", choices=DECODE_MODES, default="free")
+    parser.add_argument("--rank", choices=RANK_MODES, default="freq")
+    parser.add_argument("--mix-weight", type=float, default=DEFAULT_MIX_WEIGHT)
+    parser.add_argument("--score-base", action="store_true")
     parser.add_argument("--draws", type=int, default=DRAW_COUNT)
     parser.add_argument("--temperature", type=float, default=TEMPERATURE)
     parser.add_argument("--top-k", type=int, default=None)
@@ -615,6 +780,8 @@ def main() -> None:
         parser.error("--top-k must be positive")
     if not 0 < args.top_p <= 1:
         parser.error("--top-p must be greater than 0 and at most 1")
+    if not args.mix_weight >= 0 or args.mix_weight in (float("inf"), float("-inf")):
+        parser.error("--mix-weight must be a finite non-negative number")
     run(args)
 
 

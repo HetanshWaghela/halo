@@ -70,6 +70,59 @@ _FIXTURES = {
     ],
 }
 
+_FIXED_TOTAL_LOGPROBS = {
+    "I have to go to the bathroom.": -2.0,
+    "I have to get to the bathroom.": -1.4,
+    "I have to go to the bank.": -1.9,
+    "Can I have some water?": -1.1,
+    "Can I have some soup?": -1.8,
+    "I can have some water.": -2.3,
+}
+
+
+def _tokenize(text: str) -> list[int]:
+    return [ord(char) for char in text]
+
+
+def _render_prompt(messages: list[dict[str, Any]]) -> str:
+    rendered = "".join(f"<{message.get('role', 'user')}>\n{message.get('content', '')}\n" for message in messages)
+    return rendered + "<assistant>\n"
+
+
+def _candidate_suffix(prompt: str) -> str:
+    matches = [text for text in _FIXED_TOTAL_LOGPROBS if prompt.endswith(text)]
+    if matches:
+        return max(matches, key=len)
+    return prompt
+
+
+def _position_logprob(token_id: int, value: float) -> dict[str, dict[str, float]]:
+    return {str(token_id): {"logprob": value, "rank": 1, "decoded_token": chr(token_id)}}
+
+
+def _completion_choice(prompt: str, index: int) -> dict[str, Any]:
+    ids = _tokenize(prompt)
+    suffix = _candidate_suffix(prompt)
+    suffix_ids = _tokenize(suffix)
+    desired = _FIXED_TOTAL_LOGPROBS.get(suffix, -0.1 * len(suffix_ids))
+    positions: list[Any] = [None]
+    first_suffix = len(ids) - len(suffix_ids)
+    for position, token_id in enumerate(ids[1:], 1):
+        value = -0.1
+        if position == first_suffix:
+            value = desired + 0.1 * (len(suffix_ids) - 1)
+        elif position > first_suffix:
+            value = -0.1
+        positions.append(_position_logprob(token_id, value))
+    return {
+        "index": index,
+        "text": ".",
+        "finish_reason": "length",
+        "prompt_token_ids": ids,
+        "prompt_logprobs": positions,
+        "token_ids": [46],
+    }
+
 
 def _letters_from_payload(payload: dict[str, Any]) -> str:
     try:
@@ -113,6 +166,7 @@ class MockState:
     def __init__(self) -> None:
         self.lock = threading.Lock()
         self.requests: list[dict[str, Any]] = []
+        self.completion_requests: list[dict[str, Any]] = []
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -142,12 +196,42 @@ class Handler(BaseHTTPRequestHandler):
         else:
             self._send(404, {"error": "not found"})
 
-    def do_POST(self) -> None:
+    def _payload(self) -> dict[str, Any] | None:
         length = int(self.headers.get("Content-Length", "0"))
         try:
-            payload = json.loads(self.rfile.read(length).decode("utf-8"))
+            return json.loads(self.rfile.read(length).decode("utf-8"))
         except json.JSONDecodeError:
             self._send(400, {"error": "invalid JSON"})
+            return None
+
+    def _completion_response(self, payload: dict[str, Any]) -> None:
+        prompts = payload.get("prompt", [])
+        if isinstance(prompts, str):
+            prompts = [prompts]
+        choices = [_completion_choice(str(prompt), index) for index, prompt in enumerate(prompts)]
+        prompt_tokens = sum(len(choice["prompt_token_ids"]) for choice in choices)
+        response = {
+            "id": "cmpl-mock",
+            "object": "text_completion",
+            "created": 0,
+            "model": str(payload.get("model", "mock")),
+            "choices": choices,
+            "usage": {
+                "prompt_tokens": prompt_tokens,
+                "completion_tokens": len(choices),
+                "total_tokens": prompt_tokens + len(choices),
+            },
+        }
+        self._send(200, response)
+
+    def do_POST(self) -> None:
+        payload = self._payload()
+        if payload is None:
+            return
+        if self.path.endswith("/completions") and not self.path.endswith("/chat/completions"):
+            with self.state.lock:
+                self.state.completion_requests.append(payload)
+            self._completion_response(payload)
             return
         if not self.path.endswith("/chat/completions"):
             self._send(404, {"error": "not found"})
@@ -184,6 +268,9 @@ class Handler(BaseHTTPRequestHandler):
             self._send(200, response)
             return
         texts = draw_texts(payload)
+        prompt_text = _render_prompt(payload.get("messages", []))
+        prompt_count = len(_tokenize(prompt_text))
+        completion_count = sum(len(_tokenize(text)) for text in texts)
         response = {
             "id": "chatcmpl-mock",
             "object": "chat.completion",
@@ -197,7 +284,13 @@ class Handler(BaseHTTPRequestHandler):
                 }
                 for index, text in enumerate(texts)
             ],
-            "usage": {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0},
+            "usage": {
+                "prompt_tokens": prompt_count,
+                "completion_tokens": completion_count,
+                "total_tokens": prompt_count + completion_count,
+            },
+            "prompt_text": prompt_text,
+            "prompt_token_ids": _tokenize(prompt_text),
         }
         self._send(200, response)
 

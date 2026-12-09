@@ -7,6 +7,8 @@ from ._compat import letters_for
 
 DECODE_MODES = ("free", "filter", "regex")
 MAX_WORD_CHARS = 32
+MIN_SAMPLE_TOKENS = 40
+TOKEN_LENGTH_MARGIN = 16
 
 _SEPARATOR_CHARS = "\\s'‘’ʼ"
 # XGrammar 0.2.8 has no Unicode property escapes, so the word body is a conservative list of
@@ -32,6 +34,19 @@ _FINAL_PUNCTUATION = (
 )
 _REGEX_SPECIAL = set("^$.*+?()[]{}|/\\")
 _CLASS_SPECIAL = set("\\]-^")
+
+
+def max_tokens_for_letters(letters: str, minimum: int = MIN_SAMPLE_TOKENS, margin: int = TOKEN_LENGTH_MARGIN) -> int:
+    """Return the generation budget for a letter string.
+
+    Long digit strings are one letter-rule symbol but often several tokenizer tokens, so their
+    extra characters are counted separately. The margin covers subword splits in long words.
+    """
+    symbols = letters.split()
+    digit_extra = sum(
+        max(0, len(symbol) - 1) for symbol in symbols if symbol and all(_is_digit(char) for char in symbol)
+    )
+    return max(minimum, len(symbols) + digit_extra + margin)
 
 
 def parse_decode_mode(value: str) -> str:

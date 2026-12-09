@@ -105,7 +105,11 @@ class ProtocolTest(unittest.TestCase):
             self.assertEqual(1, len(requests))
             self.assertEqual(128, requests[0]["n"])
             item = read_jsonl(root / "out" / "per-item.jsonl")[0]
-            self.assertEqual({"requests": 1, "batched": False, "batch_size": 128}, item["draw_request"])
+            self.assertEqual(1, item["draw_request"]["requests"])
+            self.assertFalse(item["draw_request"]["batched"])
+            self.assertEqual(128, item["draw_request"]["batch_size"])
+            self.assertIn("rendered_prompt_sha256", item["draw_request"])
+            self.assertIn("usage", item["draw_request"])
 
     def test_defaults_keep_plain_single_message_and_are_byte_deterministic(self) -> None:
         port = self.start_server()

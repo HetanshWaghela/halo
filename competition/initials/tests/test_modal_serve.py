@@ -245,6 +245,9 @@ class ModalServeTest(unittest.TestCase):
             prompt_variant="instructed",
             repair_words=2,
             seed=17,
+            rank="mix",
+            mix_weight=1.5,
+            score_base=True,
         )
         self.assertEqual("17", command[command.index("--seed") + 1])
         self.assertEqual("32", command[command.index("--draws") + 1])
@@ -254,6 +257,9 @@ class ModalServeTest(unittest.TestCase):
         self.assertEqual("instructed", command[command.index("--prompt-variant") + 1])
         self.assertEqual("2", command[command.index("--repair-words") + 1])
         self.assertEqual("filter", command[command.index("--decode") + 1])
+        self.assertEqual("mix", command[command.index("--rank") + 1])
+        self.assertEqual("1.5", command[command.index("--mix-weight") + 1])
+        self.assertIn("--score-base", command)
 
     def test_evaluation_command_makes_default_sampler_options_explicit(self):
         panel = {"panel": "tm1", "path": Path("/workspace/data/tm1.jsonl"), "sha256": "abc123"}
@@ -292,6 +298,9 @@ class ModalServeTest(unittest.TestCase):
                     "top-p": 0.8,
                     "prompt-variant": "instructed",
                     "repair-words": 1,
+                    "rank": "logprob-norm",
+                    "mix-weight": 1.5,
+                    "score-base": True,
                     "decode": "filter",
                     "row-limit": 100,
                     "wording": "new",
@@ -314,6 +323,9 @@ class ModalServeTest(unittest.TestCase):
         self.assertEqual(0.8, options["top_p"])
         self.assertEqual("instructed", options["prompt_variant"])
         self.assertEqual(1, options["repair_words"])
+        self.assertEqual("logprob-norm", options["rank"])
+        self.assertEqual(1.5, options["mix_weight"])
+        self.assertTrue(options["score_base"])
         expanded = modal_serve.expand_grid_entries(entries)
         self.assertEqual([42, 17, 73], [row["seed"] for row in expanded])
         self.assertEqual(3, len({row["output_tag"] for row in expanded}))

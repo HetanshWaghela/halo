@@ -27,6 +27,7 @@ if str(REPO_ROOT) not in sys.path:
 
 from competition.initials.evaluation.decoding import parse_decode_mode  # noqa: E402
 from competition.initials.evaluation.jsonl import sha256_file, write_json  # noqa: E402
+from competition.initials.evaluation.rerank import DEFAULT_MIX_WEIGHT, parse_rank_mode  # noqa: E402
 from competition.initials.evaluation.server import free_port  # noqa: E402
 from competition.initials.scripts import pick_checkpoint  # noqa: E402
 
@@ -103,6 +104,9 @@ GRID_PASS_THROUGH = {
     "top-p": "top_p",
     "prompt-variant": "prompt_variant",
     "repair-words": "repair_words",
+    "rank": "rank",
+    "mix-weight": "mix_weight",
+    "score-base": "score_base",
 }
 GRID_ENTRY_KEYS = {"model", "panels", "general", "repeats", *GRID_PASS_THROUGH}
 
@@ -118,6 +122,9 @@ class EvaluationOptions:
     top_p: float = 0.9
     prompt_variant: str = "plain"
     repair_words: int = 0
+    rank: str = "freq"
+    mix_weight: float = DEFAULT_MIX_WEIGHT
+    score_base: bool = False
 
 
 def print_timing(stage: str, start: float) -> float:
@@ -150,6 +157,13 @@ def validate_evaluation_options(options: EvaluationOptions) -> EvaluationOptions
         raise ValueError("prompt_variant must be plain or instructed")
     if options.repair_words not in {0, 1, 2}:
         raise ValueError("repair_words must be 0, 1 or 2")
+    parse_rank_mode(options.rank)
+    if not isinstance(options.mix_weight, int | float) or isinstance(options.mix_weight, bool):
+        raise ValueError("mix_weight must be a number")
+    if not math.isfinite(float(options.mix_weight)) or float(options.mix_weight) < 0:
+        raise ValueError("mix_weight must be a finite non-negative number")
+    if not isinstance(options.score_base, bool):
+        raise ValueError("score_base must be true or false")
     return options
 
 
@@ -177,6 +191,12 @@ def result_tag(spec: dict[str, Any], options: EvaluationOptions, seed: int = SEE
         parts.append(f"prompt-{options.prompt_variant}")
     if options.repair_words:
         parts.append(f"repair{options.repair_words}")
+    if options.rank != "freq":
+        parts.append(f"rank-{options.rank}")
+    if float(options.mix_weight) != DEFAULT_MIX_WEIGHT:
+        parts.append(f"mixw{number_tag(float(options.mix_weight))}")
+    if options.score_base:
+        parts.append("scorebase")
     if seed != SEED:
         parts.append(f"seed{seed}")
     return clean_name("-".join(parts), "result tag")
@@ -867,6 +887,9 @@ def evaluation_command(
     prompt_variant: str = "plain",
     repair_words: int = 0,
     seed: int = SEED,
+    rank: str = "freq",
+    mix_weight: float = DEFAULT_MIX_WEIGHT,
+    score_base: bool = False,
 ) -> list[str]:
     command = [
         "python",
@@ -904,6 +927,9 @@ def evaluation_command(
             top_p=top_p,
             prompt_variant=prompt_variant,
             repair_words=repair_words,
+            rank=rank,
+            mix_weight=mix_weight,
+            score_base=score_base,
         )
     )
     if row_limit is not None:
@@ -921,7 +947,13 @@ def evaluation_command(
         options.prompt_variant,
         "--repair-words",
         str(options.repair_words),
+        "--rank",
+        options.rank,
+        "--mix-weight",
+        number_tag(float(options.mix_weight)),
     ]
+    if options.score_base:
+        command += ["--score-base"]
     if options.top_k:
         command += ["--top-k", str(options.top_k)]
     return command
@@ -1082,6 +1114,9 @@ def run_evaluation_panels(
                 prompt_variant=options.prompt_variant,
                 repair_words=options.repair_words,
                 seed=seed,
+                rank=options.rank,
+                mix_weight=float(options.mix_weight),
+                score_base=options.score_base,
             ),
             panel_dir / "run",
         )
@@ -1134,6 +1169,9 @@ def evaluation_document(
         "top_p": float(options.top_p),
         "prompt_variant": options.prompt_variant,
         "repair_words": options.repair_words,
+        "rank": options.rank,
+        "mix_weight": float(options.mix_weight),
+        "score_base": options.score_base,
         "model": {
             "spec": spec["spec"],
             "kind": spec["kind"],
