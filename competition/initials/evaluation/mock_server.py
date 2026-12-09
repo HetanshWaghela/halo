@@ -70,13 +70,17 @@ def _letters_from_payload(payload: dict[str, Any]) -> str:
     return str(content).rsplit(marker, 1)[1].strip() if marker in str(content) else ""
 
 
-def _synthetic_sentence(letters: str, draw: int, seed: int) -> str:
+def _synthetic_sentence(letters: str, draw: int, seed: int, constrained: bool = False) -> str:
     words = []
     for position, symbol in enumerate(letters.split()):
         choices = _WORDS.get(symbol.lower())
+        if constrained:
+            choices = [
+                choice for choice in choices or [] if "'" not in choice and choice[:1].lower() == symbol.lower()
+            ]
         if choices:
             digest = hashlib.sha256(f"{seed}:{position}:{draw}:{symbol}".encode()).digest()
-            words.append(choices[digest[0] % len(choices)])
+            words.append(choices[0] if constrained else choices[digest[0] % len(choices)])
         else:
             words.append(symbol)
     text = " ".join(words)
@@ -87,6 +91,8 @@ def draw_texts(payload: dict[str, Any]) -> list[str]:
     count = int(payload.get("n", 1) or 1)
     seed = int(payload.get("seed", 0) or 0)
     letters = _letters_from_payload(payload)
+    if payload.get("structured_outputs", {}).get("regex"):
+        return [_synthetic_sentence(letters, index, seed, constrained=True) for index in range(count)]
     fixture = _FIXTURES.get(letters)
     if fixture:
         return [fixture[index % len(fixture)] for index in range(count)]

@@ -16,6 +16,7 @@ if os.environ.get("INITIALS_OFFLINE") == "1":
     os.environ.setdefault("HF_DATASETS_OFFLINE", "1")
 
 from .client import ChatClient, completion_texts
+from .decoding import DECODE_MODES, decode_counts, draws_for_ranking, letters_match, letters_regex
 from .jsonl import read_jsonl, sha256_file, sha256_text, write_json, write_jsonl
 from .scoring import rank_draws, score_item, summarize_scores
 from .server import managed_server
@@ -108,8 +109,8 @@ def _sampler(seed: int) -> dict[str, Any]:
     }
 
 
-def _payload(model: str, prompt: str, seed: int) -> dict[str, Any]:
-    return {
+def _payload(model: str, prompt: str, seed: int, regex_pattern: str | None = None) -> dict[str, Any]:
+    payload = {
         "model": model,
         "messages": [{"role": "user", "content": prompt}],
         "n": DRAW_COUNT,
@@ -119,6 +120,9 @@ def _payload(model: str, prompt: str, seed: int) -> dict[str, Any]:
         "seed": seed,
         "chat_template_kwargs": {"enable_thinking": False},
     }
+    if regex_pattern is not None:
+        payload["structured_outputs"] = {"regex": regex_pattern}
+    return payload
 
 
 def generate_items(
@@ -129,17 +133,29 @@ def generate_items(
     seed: int,
     batch_size: int,
     workers: int,
+    decode: str = "free",
 ) -> list[dict[str, Any]]:
     output: list[dict[str, Any]] = []
     sampler = _sampler(seed)
     for batch_start in range(0, len(rows), batch_size):
         batch = rows[batch_start : batch_start + batch_size]
-        payloads = [_payload(served_model, row["prompt"], seed) for row in batch]
+        patterns = [letters_regex(row["letters"]) if decode == "regex" else None for row in batch]
+        payloads = [
+            _payload(served_model, row["prompt"], seed, pattern) for row, pattern in zip(batch, patterns, strict=True)
+        ]
         responses = client.chat_batch(payloads, workers)
-        for row, response in zip(batch, responses, strict=True):
+        for row, response, pattern in zip(batch, responses, patterns, strict=True):
             draws = completion_texts(response)
             if len(draws) != DRAW_COUNT:
                 raise RuntimeError(f"{row['id']}: server returned {len(draws)} draws, expected {DRAW_COUNT}")
+            ranked_draws, fallback = draws_for_ranking(draws, row["letters"], decode)
+            decode_info: dict[str, Any] = {
+                "mode": decode,
+                "letter_mismatches": sum(1 for draw in draws if not letters_match(draw, row["letters"])),
+                "filter_fallback": fallback,
+            }
+            if pattern is not None:
+                decode_info["regex_sha256"] = sha256_text(pattern)
             output.append(
                 {
                     "id": row["id"],
@@ -154,8 +170,9 @@ def generate_items(
                     "prompt_sha256": sha256_text(row["prompt"]),
                     "target_sha256": sha256_text(row["target"]),
                     "sampler": sampler,
+                    "decode": decode_info,
                     "draws": draws,
-                    "ranked": rank_draws(draws, row["letters"]),
+                    "ranked": rank_draws(ranked_draws, row["letters"]),
                 }
             )
     return output
@@ -181,6 +198,8 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
             raise ValueError("either --input-file or --cache is required")
         input_path, input_sha256 = load_prepared_input(args.cache, args.split)
     rows = load_rows(input_path, args.answers)
+    if args.wording:
+        rows = [row for row in rows if row["wording"] == args.wording]
     if args.max_items is not None:
         rows = rows[: args.max_items]
     if not rows:
@@ -214,13 +233,20 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
         "model": args.model,
         "seed": args.seed,
         "input": {"path": str(input_path), "sha256": input_sha256, "rows": len(rows)},
+        "selection": {"wording": args.wording or "all", "max_items": args.max_items},
         "sampler": _sampler(args.seed),
+        "decode": decode_counts(items, args.decode),
         "artifacts": {"per_item_sha256": raw_sha256, "scored_items_sha256": scored_sha256},
         "scores": summarize_scores(scored),
     }
     write_json(output_dir / "summary.json", summary)
     elapsed = time.monotonic() - start
     print(f"items={len(rows)} wall_seconds={elapsed:.3f} seconds_per_item={elapsed / len(rows):.3f}")
+    decode_data = summary["decode"]
+    print(
+        f"decode={args.decode} letter_mismatches={decode_data['letter_mismatches']}/{decode_data['draws']} "
+        f"filter_fallbacks={decode_data['filter_fallbacks']}"
+    )
     for metric in ("exact_words@1", "exact_words@3", "exact_words@5", "exact_punctuation@3"):
         data = summary["scores"]["all"][metric]
         print(f"{metric}={data['hits']}/{len(rows)} ({100.0 * data['rate']:.2f}%)")
@@ -231,7 +257,9 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
 
 def _generate_with_endpoint(args: argparse.Namespace, rows: list[dict[str, Any]], url: str, served_model: str):
     client = ChatClient(url, timeout=args.timeout)
-    return generate_items(rows, client, served_model, args.model, args.seed, args.batch_size, args.workers)
+    return generate_items(
+        rows, client, served_model, args.model, args.seed, args.batch_size, args.workers, args.decode
+    )
 
 
 def main() -> None:
@@ -251,9 +279,15 @@ def main() -> None:
     parser.add_argument("--workers", type=int, default=8)
     parser.add_argument("--timeout", type=float, default=300.0)
     parser.add_argument("--max-items", type=int)
+    parser.add_argument(
+        "--wording", help="keep only rows whose meta wording has this value before applying --max-items"
+    )
+    parser.add_argument("--decode", choices=DECODE_MODES, default="free")
     args = parser.parse_args()
     if args.batch_size < 1 or args.workers < 1:
         parser.error("--batch-size and --workers must be positive")
+    if args.max_items is not None and args.max_items < 1:
+        parser.error("--max-items must be positive")
     run(args)
 
 

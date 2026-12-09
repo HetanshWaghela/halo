@@ -148,10 +148,76 @@ class EvaluationTest(unittest.TestCase):
                     batch_size=1,
                     workers=1,
                     timeout=10.0,
+                    wording=None,
+                    decode="free",
                 )
                 summary = run(args)
                 self.assertEqual(1.0, summary["scores"]["all"]["exact_words@1"]["rate"])
                 self.assertTrue((root / "out" / "per-item.jsonl").is_file())
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=5)
+            with Handler.state.lock:
+                Handler.state.requests.clear()
+
+    def test_decode_modes_with_mock_server(self) -> None:
+        server = serve("127.0.0.1", 0)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            port = server.server_address[1]
+            for decode in ("free", "filter", "regex"):
+                with self.subTest(decode=decode), tempfile.TemporaryDirectory() as directory:
+                    root = Path(directory)
+                    prompt = "Conversation so far: (none)\n\nLetters: i h t g t t b"
+                    row = {
+                        "id": "x",
+                        "messages": [
+                            {"role": "user", "content": prompt},
+                            {"role": "assistant", "content": "I have to go to the bathroom."},
+                        ],
+                        "meta": {"letters": "i h t g t t b", "group": "g", "wording": "new", "noise": "clean"},
+                    }
+                    items = root / "items.jsonl"
+                    items.write_text(json.dumps(row) + "\n", encoding="utf-8")
+                    args = argparse.Namespace(
+                        input_file=items,
+                        input_sha256=None,
+                        answers=None,
+                        cache=None,
+                        split="test",
+                        max_items=None,
+                        wording=None,
+                        decode=decode,
+                        output_dir=root / "out",
+                        endpoint=f"http://127.0.0.1:{port}",
+                        model="mock",
+                        base_model=None,
+                        server_command=None,
+                        seed=42,
+                        batch_size=1,
+                        workers=1,
+                        timeout=10.0,
+                    )
+                    with Handler.state.lock:
+                        Handler.state.requests.clear()
+                    summary = run(args)
+                    self.assertEqual(decode, summary["decode"]["mode"])
+                    self.assertEqual(8, summary["decode"]["draws"])
+                    self.assertEqual(0, summary["decode"]["filter_fallbacks"])
+                    if decode != "regex":
+                        self.assertEqual(1.0, summary["scores"]["all"]["exact_words@1"]["rate"])
+                    with Handler.state.lock:
+                        payload = dict(Handler.state.requests[0])
+                    if decode == "regex":
+                        self.assertIn("regex", payload.get("structured_outputs", {}))
+                        self.assertEqual(0, summary["decode"]["letter_mismatches"])
+                        item = read_jsonl(root / "out" / "per-item.jsonl")[0]
+                        self.assertIn("regex_sha256", item["decode"])
+                    else:
+                        self.assertNotIn("structured_outputs", payload)
+                        self.assertEqual(2, summary["decode"]["letter_mismatches"])
         finally:
             server.shutdown()
             server.server_close()

@@ -24,6 +24,7 @@ REPO_ROOT = _HERE.parents[3] if len(_HERE.parents) > 3 else Path("/workspace")
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
+from competition.initials.evaluation.decoding import parse_decode_mode  # noqa: E402
 from competition.initials.evaluation.jsonl import write_json  # noqa: E402
 from competition.initials.evaluation.server import free_port  # noqa: E402
 from competition.initials.scripts import pick_checkpoint  # noqa: E402
@@ -55,7 +56,7 @@ BASE_REVISION = "a72c56a64fbff24246ca8ffb44e7e445c1d08631"
 SEED = 42
 VOLUME_ROOT = Path("/mnt/halo")
 DATA_CACHE = VOLUME_ROOT / "data-cache"
-PROCESSED_DIR = Path("/workspace/competition/initials/data/processed")
+PROCESSED_DIR = Path("/tmp/initials-data/processed")
 GENERAL_PROMPTS = Path("/workspace/competition/initials/data/general_prompts.jsonl")
 DATA_PYTHON_DEPS = DATA_CACHE / "python-deps"
 DATA_PYTHON_REQUIREMENTS = ("pyarrow==24.0.0", "jinja2==3.1.6", "markupsafe==3.0.3")
@@ -336,9 +337,16 @@ def panel_input(panel: str, processed_dir: Path = PROCESSED_DIR, cache_dir: Path
 
 
 def evaluation_command(
-    panel: dict[str, Any], served_model: str, endpoint: str, output_dir: Path, workers: int = 8
+    panel: dict[str, Any],
+    served_model: str,
+    endpoint: str,
+    output_dir: Path,
+    workers: int = 8,
+    decode: str = "free",
+    row_limit: int | None = None,
+    wording: str = "",
 ) -> list[str]:
-    return [
+    command = [
         "python",
         "-m",
         "competition.initials.evaluation.run",
@@ -360,7 +368,14 @@ def evaluation_command(
         "32",
         "--workers",
         str(workers),
+        "--decode",
+        parse_decode_mode(decode),
     ]
+    if row_limit is not None:
+        command += ["--max-items", str(row_limit)]
+    if wording:
+        command += ["--wording", wording]
+    return command
 
 
 def metric_bundle(bundle: dict[str, Any]) -> dict[str, Any]:
@@ -376,11 +391,14 @@ def summarize_panel(panel: dict[str, Any], summary_path: Path) -> dict[str, Any]
     scores = summary["scores"]
     wording = scores.get("by_wording", {})
     display = "new" if wording.get("new", {}).get("items") else "all"
+    input_rows = int(summary.get("input", {}).get("rows", panel["rows"]))
     return {
         "panel": panel["panel"],
-        "input": {"path": str(panel["path"]), "sha256": panel["sha256"], "rows": panel["rows"]},
+        "input": {"path": str(panel["path"]), "sha256": panel["sha256"], "rows": input_rows},
         "summary_path": str(summary_path),
         "display_wording": display,
+        "decode": summary.get("decode", {}),
+        "selection": summary.get("selection", {}),
         "metrics": {"all": metric_bundle(scores["all"]), "new": metric_bundle(wording.get("new", {}))},
         "by_wording_items": {key: value.get("items", 0) for key, value in sorted(wording.items())},
     }
@@ -578,17 +596,30 @@ def preflight_serve(recipe: str, commit: str, digest: str) -> int:
 
 
 @app.function(image=image, gpu="H100", volumes={"/mnt/halo": volume}, timeout=2 * 60 * 60)
-def evaluate(model: str, panels: list[str], run_name: str, commit: str, digest: str) -> dict[str, Any]:
+def evaluate(
+    model: str,
+    panels: list[str],
+    run_name: str,
+    commit: str,
+    digest: str,
+    decode: str = "free",
+    row_limit: int | None = None,
+    wording: str = "",
+) -> dict[str, Any]:
     start = time.time()
     for subdir in ("hf", "tmp", "billing"):
         (VOLUME_ROOT / subdir).mkdir(parents=True, exist_ok=True)
     os.chdir("/workspace")
     run_name = clean_name(run_name, "run name")
     panels = parse_panels(panels)
+    decode = parse_decode_mode(decode)
+    if row_limit is not None and row_limit < 1:
+        raise ValueError("row_limit must be positive")
     spec = resolve_model(model)
     if spec["adapter"] is not None and not (spec["adapter"] / "adapter_config.json").is_file():
         raise FileNotFoundError(f"adapter_config.json not found under {spec['adapter']}")
-    output_dir = RESULTS_ROOT / run_name / spec["tag"]
+    result_tag = spec["tag"] if decode == "free" else clean_name(f"{spec['tag']}-{decode}", "result tag")
+    output_dir = RESULTS_ROOT / run_name / result_tag
     output_dir.mkdir(parents=True, exist_ok=True)
     print(f"commit={commit}", flush=True)
     print(f"serve_image_digest={digest}", flush=True)
@@ -602,7 +633,16 @@ def evaluate(model: str, panels: list[str], run_name: str, commit: str, digest: 
                 panel = panel_input(panel_name)
                 panel_dir = output_dir / panel_name
                 result = run_logged(
-                    evaluation_command(panel, spec["served_model"], endpoint, panel_dir), panel_dir / "run"
+                    evaluation_command(
+                        panel,
+                        spec["served_model"],
+                        endpoint,
+                        panel_dir,
+                        decode=decode,
+                        row_limit=row_limit,
+                        wording=wording,
+                    ),
+                    panel_dir / "run",
                 )
                 require_success(result, f"{panel_name} evaluation")
                 panel_results[panel_name] = summarize_panel(panel, panel_dir / "summary.json")
@@ -614,6 +654,9 @@ def evaluate(model: str, panels: list[str], run_name: str, commit: str, digest: 
             "commit": commit,
             "image_digest": digest,
             "seed": SEED,
+            "decode": decode,
+            "row_limit": row_limit,
+            "wording": wording or "all",
             "model": {
                 "spec": spec["spec"],
                 "kind": spec["kind"],
@@ -640,7 +683,7 @@ def evaluate(model: str, panels: list[str], run_name: str, commit: str, digest: 
                 "billed_seconds": billed,
                 "returncode": 0,
             },
-            spec["tag"],
+            result_tag,
         )
         print(f"modal_billed_seconds={billed}", flush=True)
         return document
@@ -840,13 +883,25 @@ def main(
     run_name: str = "pilot",
     checkpoints: str = "",
     pool: str = "general",
+    decode: str = "free",
+    row_limit: int = 0,
+    wording: str = "",
 ) -> None:
     commit = repo_commit()
     digest = image_digest()
     if mode == "preflight":
         raise SystemExit(preflight_serve.remote(recipe, commit, digest))
     if mode == "eval":
-        document = evaluate.remote(model, parse_panels(panels), run_name, commit, digest)
+        document = evaluate.remote(
+            model,
+            parse_panels(panels),
+            run_name,
+            commit,
+            digest,
+            decode=parse_decode_mode(decode),
+            row_limit=row_limit or None,
+            wording=wording,
+        )
         print_evaluation_summary(document)
         return
     if mode == "pick":

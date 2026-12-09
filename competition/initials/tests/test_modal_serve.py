@@ -95,6 +95,22 @@ class ModalServeTest(unittest.TestCase):
         self.assertEqual("abc123", command[command.index("--input-sha256") + 1])
         self.assertEqual("http://127.0.0.1:8123", command[command.index("--endpoint") + 1])
         self.assertEqual("adapter", command[command.index("--model") + 1])
+        self.assertEqual("free", command[command.index("--decode") + 1])
+        self.assertNotIn("--max-items", command)
+        self.assertNotIn("--wording", command)
+
+    def test_evaluation_command_carries_decode_row_limit_and_wording(self):
+        panel = {"panel": "tm1", "path": Path("/workspace/data/tm1.jsonl"), "sha256": "abc123"}
+        command = modal_serve.evaluation_command(
+            panel, "adapter", "http://127.0.0.1:8123", Path("/out/tm1"), decode="regex", row_limit=1000, wording="new"
+        )
+        self.assertEqual("regex", command[command.index("--decode") + 1])
+        self.assertEqual("1000", command[command.index("--max-items") + 1])
+        self.assertEqual("new", command[command.index("--wording") + 1])
+        with self.assertRaises(ValueError):
+            modal_serve.evaluation_command(
+                panel, "adapter", "http://127.0.0.1:8123", Path("/out/tm1"), decode="strict"
+            )
 
     def test_general_command_uses_two_point_drop_limit(self):
         command = modal_serve.general_command("http://127.0.0.1:8123", "adapter", Path("/out/general"))
