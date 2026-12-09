@@ -79,7 +79,7 @@ def training_texts_from_files(paths: list[Path]) -> set[str]:
                 row = json.loads(line)
                 messages = row.get("messages") or []
                 meta = row.get("meta") or {}
-                if "letters" in meta and len(messages) >= 2:
+                if meta.get("letters") and len(messages) >= 2:
                     texts.add(normalize_words(str(messages[-1].get("content", ""))))
                     prompt = str(messages[0].get("content", ""))
                     context = prompt.split("\n\nLetters:", 1)[0].splitlines()[1:]

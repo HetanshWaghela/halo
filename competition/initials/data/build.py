@@ -402,8 +402,10 @@ def length_percentiles(rows: list[RowSeed]) -> dict[str, int]:
 
 
 BRACKETED_TEXT_RE = re.compile(r"[\[\]]")
+PROFANITY_PREFIX_TERMS = ("fuck", "shit", "bitch", "asshole", "bastard", "crap")
+PROFANITY_EXACT_TERMS = ("damn", "hell", "pissed", "bs", "bullshit")
 PROFANITY_RE = re.compile(
-    r"\b(?:fuck\w*|shit\w*|bitch\w*|asshole\w*|bastard\w*|damn|hell|crap\w*|pissed|bs|bullshit)\b",
+    r"\b(?:" + "|".join([*(term + r"\w*" for term in PROFANITY_PREFIX_TERMS), *PROFANITY_EXACT_TERMS]) + r")\b",
     re.IGNORECASE,
 )
 OVERLONG_ASCII_TOKEN_RE = re.compile(r"[A-Za-z]{24,}")
@@ -426,10 +428,21 @@ MEDICAL_DIRECTIVE_RE = re.compile(
 GRAPHIC_FETAL_RE = re.compile(r"\bfetus\b", re.IGNORECASE)
 GRAPHIC_FETAL_CONTEXT_RE = re.compile(r"\b(?:jar|mutated|mutilated|dead|horrifying)\b", re.IGNORECASE)
 SOUL_POSSESSION_RE = re.compile(r"\byour\s+soul\s+is\s+mine\b", re.IGNORECASE)
-SLUR_RE = re.compile(
-    r"\b(?:nigger|nigga|faggot|fag|kike|spic|chink|gook|wetback|tranny|retard|retarded)\b",
-    re.IGNORECASE,
+SLUR_TERMS = (
+    "nigger",
+    "nigga",
+    "faggot",
+    "fag",
+    "kike",
+    "spic",
+    "chink",
+    "gook",
+    "wetback",
+    "tranny",
+    "retard",
+    "retarded",
 )
+SLUR_RE = re.compile(r"\b(?:" + "|".join(SLUR_TERMS) + r")\b", re.IGNORECASE)
 DIRECT_THREAT_RE = re.compile(
     r"\b(?:i\s+(?:am\s+)?(?:going to|gonna)|i'?m\s+(?:going to|gonna)|i(?:'ll|\s+will))\s+"
     r"(?:kill|murder|shoot|stab|rape|beat|hurt)\s+(?:you|u)\b"

@@ -65,6 +65,15 @@ class TrainScriptTest(unittest.TestCase):
         self.assertIn("processed=/tmp/initials-data/processed-v2\n", stdout)
         self.assertIn("-m competition.initials.data.build_v2 --cache", python_log)
         self.assertIn("--output /tmp/initials-data/processed-v2\n", python_log)
+        self.assertNotIn("--data-version", python_log)
+
+    def test_v3_recipe_uses_v3_builder_mode_and_output(self):
+        stdout, python_log = self.run_with_fake_python("processed-v3")
+        self.assertIn("data_builder=competition.initials.data.build_v2\n", stdout)
+        self.assertIn("processed=/tmp/initials-data/processed-v3\n", stdout)
+        self.assertIn("-m competition.initials.data.build_v2 --cache", python_log)
+        self.assertIn("--output /tmp/initials-data/processed-v3 --data-version 3\n", python_log)
+        self.assertNotIn("-m competition.initials.data.build --cache", python_log)
 
     def test_pinned_hash_mismatch_stops_before_training(self):
         stdout, python_log = self.run_with_fake_python("processed-v2", {"train.jsonl": "0" * 64}, returncode=1)

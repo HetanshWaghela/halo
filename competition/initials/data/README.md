@@ -7,6 +7,14 @@ Build the version-two mixture:
 python -m competition.initials.data.build_v2 --cache /path/to/cache --output /tmp/initials-data/processed-v2
 ```
 
+Build the cleaned version-three mixture:
+
+```bash
+python -m competition.initials.data.build_v2 --cache /path/to/cache --output /tmp/initials-data/processed-v3 --data-version 3
+```
+
+Version three keeps the version-two source mixture and replay file, repairs punctuation spacing and repeated adjacent function words outside AAC sources, strips leading field labels and trailing backslashes, drops rows with contact-number-like secrets, markup, impossible clock minutes, unmatched quotes, repeated context turns, narrow safety terms, strong profanity or slurs in context, production comments, context-dependent turn-zero reactions outside AAC sources, caps how much word slots reveal, and renders impossible count-noise rows as clean. A crowd-typo filter exists but is off: about half of what it dropped were valid rare words and names. `manifest.json` records the counts and examples.
+
 The default version-two mixture uses ABCD and STAR and excludes EmpatheticDialogues, MultiDoGO and SGD. Add `--include-empathetic`, `--include-multidogo` or `--include-sgd` to enable those sources; `--no-include-abcd` and `--no-include-star` disable the default service corpora. MultiDoGO rows are dropped when the target or context contains a run of nine or more digits, an SSN-like or card-like digit pattern, or an email address. `--short-repeat-cap N` changes the cap for normalized targets of at most four words (default 15). Input-form shares can be changed with `--input-form-shares clean=0.62,slots=0.23,keyboard=0.12,count=0.03`; the four values must sum to one. The version-two command writes `train.jsonl`, the pinned byte-identical `general-sd.jsonl`, unchanged evaluation panels, deterministic noisy panel copies, a 200-row audit sample, dropped-row examples and `manifest.json`.
 
 Version-two targets use both speakers of service dialogues, with agent rows capped at 35% of each service-corpus pool. Seventy percent of targets are first sentences; context always keeps whole turns. The default mixture is 62% clean letters, 23% word slots, 12% Gaussian keyboard typos and 3% skipped or doubled letters. Service rows not taken by fixed social and AAC quotas are distributed across the enabled service corpora in proportion to their locked weights.

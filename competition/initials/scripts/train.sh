@@ -35,10 +35,20 @@ for line in lines:
     break
 if not paths:
     raise SystemExit(f"no dataset list found in {sys.argv[1]}")
-print("v2" if all("/processed-v2/" in path or path.startswith("processed-v2/") for path in paths) else "v1")
+if all("/processed-v3/" in path or path.startswith("processed-v3/") for path in paths):
+    print("v3")
+elif all("/processed-v2/" in path or path.startswith("processed-v2/") for path in paths):
+    print("v2")
+else:
+    print("v1")
 PY
 )
-if [ "$DATA_LAYOUT" = v2 ]; then
+BUILD_ARGS=()
+if [ "$DATA_LAYOUT" = v3 ]; then
+  BUILD_MODULE=competition.initials.data.build_v2
+  PROCESSED_DIR=/tmp/initials-data/processed-v3
+  BUILD_ARGS=(--data-version 3)
+elif [ "$DATA_LAYOUT" = v2 ]; then
   BUILD_MODULE=competition.initials.data.build_v2
   PROCESSED_DIR=/tmp/initials-data/processed-v2
 else
@@ -49,7 +59,8 @@ printf 'processed=%s\n' "$PROCESSED_DIR"
 printf 'data_builder=%s\n' "$BUILD_MODULE"
 python -m "$BUILD_MODULE" \
   --cache "$DATA_CACHE" \
-  --output "$PROCESSED_DIR"
+  --output "$PROCESSED_DIR" \
+  "${BUILD_ARGS[@]}"
 # A recipe may pin the SHA-256 of the files it trains on, next to it as <recipe>.data-sha256.json.
 # A rebuilt file that differs stops the run here, before any training step.
 EXPECTED_HASHES="${1%.yaml}.data-sha256.json"

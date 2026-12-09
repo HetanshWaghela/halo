@@ -14,6 +14,9 @@ from competition.initials.common.letters import letters_for, slot_units
 from competition.initials.common.prompt import build_prompt
 from competition.initials.data.build import (
     ERROR_RATES,
+    PROFANITY_EXACT_TERMS,
+    PROFANITY_PREFIX_TERMS,
+    SLUR_TERMS,
     TM2_DOMAINS,
     apply_error_rate,
     choose_dev_scenarios,
@@ -61,6 +64,19 @@ from competition.initials.data.v2_sources import (
     iter_star,
     iter_turk_dialogues,
     iter_vertanen_messages,
+)
+from competition.initials.data.v3_cleaning import (
+    EXPLICIT_SEXUAL_TERMS,
+    STRONG_CONTEXT_PROFANITY_TERMS,
+    TYPO_SOURCE_EXEMPTIONS,
+    V3_TYPO_FILTER,
+    capped_word_slots,
+    exposure_summary,
+    filter_v3_rows,
+    likely_typo_index,
+    lowercase_alpha_words,
+    repair_v3_rows,
+    slot_exposure,
 )
 
 SEED = 42
@@ -459,6 +475,72 @@ def training_rows_v2(rows: list[V2Seed], seed: int, shares: dict[str, float]) ->
     return output
 
 
+def count_noise_can_change(letters: str, kind: str) -> bool:
+    positions = [token for token in letters.split() if len(token) == 1 and token.isalpha()]
+    if kind == "skipped":
+        return len(positions) > 1
+    if kind == "doubled":
+        return bool(positions)
+    raise ValueError(f"unknown count noise kind {kind!r}")
+
+
+def training_rows_v3(rows: list[V2Seed], seed: int, shares: dict[str, float]) -> tuple[list[dict], dict]:
+    frequencies = Counter()
+    for row in rows:
+        for unit in slot_units(row.target):
+            normalized = normalize_words(unit)
+            if normalized:
+                frequencies[normalized] += 1
+    ordered = stable_shuffle(seed, rows, "v2-train-order")
+    output = []
+    count_rendered_clean: Counter = Counter()
+    slots_redrawn = 0
+    slots_rendered_clean = 0
+    slots_rows = 0
+    exposure_before = []
+    exposure_after = []
+    for row in ordered:
+        requested_form = form_for_row(row, seed, shares)
+        form = requested_form
+        rng = stable_rng(seed, "v2-noise", row.key, requested_form)
+        if requested_form == "clean":
+            typed = row.letters
+        elif requested_form == "slots":
+            slots_rows += 1
+            before_typed = word_slots(row, frequencies, seed)
+            exposure_before.append(slot_exposure(row.target, before_typed))
+            typed, expanded, redrawn = capped_word_slots(row, frequencies, seed)
+            exposure_after.append(slot_exposure(row.target, typed))
+            slots_redrawn += int(redrawn)
+            if not expanded:
+                typed = row.letters
+                form = "clean"
+                slots_rendered_clean += 1
+        elif requested_form == "keyboard":
+            typed = apply_keyboard_noise(row.letters, rng)
+        else:
+            typed = apply_count_noise(row.letters, requested_form, rng)
+            if not count_noise_can_change(row.letters, requested_form):
+                typed = row.letters
+                form = "clean"
+                count_rendered_clean[requested_form] += 1
+        item = row_object(row, typed, form, f"{row.key}-{form}", "train", "new")  # type: ignore[arg-type]
+        item["meta"]["speaker_role"] = row.speaker_role
+        item["meta"]["target_form"] = row.target_form
+        output.append(item)
+    rendering = {
+        "count_noise_rendered_clean": dict(sorted(count_rendered_clean.items())),
+        "slots_rows_requested": slots_rows,
+        "slots_redrawn": slots_redrawn,
+        "slots_rendered_clean": slots_rendered_clean,
+        "slot_exposure": {
+            "before": exposure_summary(exposure_before),
+            "after": exposure_summary(exposure_after),
+        },
+    }
+    return output, rendering
+
+
 def ngrams(tokens: list[str], size: int) -> list[tuple[str, ...]]:
     return list(zip(*(tokens[index:] for index in range(size)), strict=False)) if len(tokens) >= size else []
 
@@ -530,7 +612,7 @@ def ensure_v2_sources(
     ):
         if enabled:
             needed.add(source)
-    subset = {"sources": {name: lock["sources"][name] for name in needed if name in lock["sources"]}}
+    subset = {"sources": {name: lock["sources"][name] for name in sorted(needed) if name in lock["sources"]}}
     return ensure_source_files(subset, raw_dir)
 
 
@@ -557,7 +639,10 @@ def build_v2(
     include_abcd: bool = True,
     include_star: bool = True,
     short_repeat_cap: int = SHORT_REPEAT_CAP,
+    data_version: int = 2,
 ) -> dict:
+    if data_version not in {2, 3}:
+        raise ValueError("data_version must be 2 or 3")
     shares = dict(DEFAULT_FORM_SHARES if form_shares is None else form_shares)
     if abs(sum(shares.values()) - 1.0) > 1e-9:
         raise ValueError("input form shares must sum to 1")
@@ -682,9 +767,35 @@ def build_v2(
 
     pool_stats = {}
     quality_examples = {}
+    prepared_pools = {}
+    prepared_quality = {}
+    repairs_by_source = {}
+    repair_examples_by_source = {}
     for source, rows in sorted(pools.items()):
         rows = apply_first_sentence_targets(rows, seed, FIRST_SENTENCE_SHARE)
+        if data_version == 3:
+            rows, repair_counts, repair_examples = repair_v3_rows(rows)
+            repairs_by_source[source] = repair_counts
+            repair_examples_by_source[source] = repair_examples
         rows, quality, examples = filter_v2_rows(rows)
+        prepared_pools[source] = rows
+        prepared_quality[source] = (quality, examples)
+        pools[source] = rows
+
+    typo_lookup = likely_typo_index(prepared_pools) if data_version == 3 and V3_TYPO_FILTER else {}
+    typo_dropped_rows = []
+    for source, rows in sorted(prepared_pools.items()):
+        quality, examples = prepared_quality[source]
+        if data_version == 3:
+            rows, v3_counts, v3_examples, source_typo_drops = filter_v3_rows(rows, typo_lookup)
+            typo_dropped_rows.extend(source_typo_drops)
+            quality["v3_repairs"] = repairs_by_source[source]
+            quality["v3_drops"] = v3_counts
+            examples = {
+                **examples,
+                **{f"repair_{name}": values for name, values in repair_examples_by_source[source].items()},
+                **{f"drop_{name}": values for name, values in v3_examples.items()},
+            }
         before_test_filter = len(rows)
         if source.startswith("aac-"):
             rows = [
@@ -711,6 +822,32 @@ def build_v2(
         pools[source] = rows
         pool_stats[source] = {"quality": quality, "after_agent_cap": len(rows), "length": length_percentiles(rows)}
         quality_examples[source] = examples
+
+    v3_summary = {}
+    if data_version == 3:
+        repair_totals: Counter = Counter()
+        for counts in repairs_by_source.values():
+            repair_totals.update(counts)
+        drop_totals: Counter = Counter()
+        for entry in pool_stats.values():
+            drop_totals.update(entry["quality"].get("v3_drops", {}))
+        v3_summary = {
+            "repairs": dict(sorted(repair_totals.items())),
+            "drops": dict(sorted(drop_totals.items())),
+            "safety_terms": {
+                "profanity_prefix_terms": list(PROFANITY_PREFIX_TERMS),
+                "profanity_exact_terms": list(PROFANITY_EXACT_TERMS),
+                "strong_context_profanity_terms": list(STRONG_CONTEXT_PROFANITY_TERMS),
+                "explicit_sexual_terms": list(EXPLICIT_SEXUAL_TERMS),
+                "slur_terms": list(SLUR_TERMS),
+            },
+            "typo_filter": {
+                "enabled": V3_TYPO_FILTER,
+                "likely_typo_words": len(typo_lookup),
+                "rows_dropped": len(typo_dropped_rows),
+                "exempt_sources": sorted(TYPO_SOURCE_EXEMPTIONS),
+            },
+        }
 
     fixed_quotas = {
         "personachat": 18_000,
@@ -741,7 +878,11 @@ def build_v2(
     mixture_stats["service_quota_weights"] = dict(sorted(active_service_weights.items()))
     mixture_stats["quotas"] = {source: quotas[source] for source in sorted(quotas)}
     mixture_stats["short_repeat_cap"] = short_repeat_cap
-    train_rows = training_rows_v2(mixture, seed, shares)
+    rendering_stats = {}
+    if data_version == 3:
+        train_rows, rendering_stats = training_rows_v3(mixture, seed, shares)
+    else:
+        train_rows = training_rows_v2(mixture, seed, shares)
     train_info = write_rows(processed / "train.jsonl", train_rows)
 
     training_texts = set()
@@ -882,6 +1023,30 @@ def build_v2(
         sorted(stable_shuffle(seed, list(range(train_info["rows"])), "audit-200")[:200]),
     )
     drop_info = write_json_document(processed / "dropped-examples.json", quality_examples)
+    artifacts = {"dropped_examples": drop_info, "audit_200": audit_info}
+    if data_version == 3:
+        typo_examples = []
+        for row in stable_shuffle(seed, typo_dropped_rows, "v3-typo-examples")[:40]:
+            hits = {
+                word: typo_lookup[word]
+                for word in sorted(set(lowercase_alpha_words(row.target)))
+                if word in typo_lookup
+            }
+            typo_examples.append(
+                {
+                    "source": row.source,
+                    "group": row.group,
+                    "turn_index": row.turn_index,
+                    "target": row.target,
+                    "history": [text for _, text in row.history],
+                    "likely_typos": hits,
+                }
+            )
+        typo_info = write_json_document(
+            processed / "v3-typo-drop-examples.json",
+            {"rows_dropped": len(typo_dropped_rows), "sample_rows": len(typo_examples), "examples": typo_examples},
+        )
+        artifacts["typo_drop_examples"] = typo_info
     manifest = {
         "schema": 2,
         "seed": seed,
@@ -906,12 +1071,15 @@ def build_v2(
         "taskmaster2_movie_dialogues_excluded": movie_dialogues,
         "taskmaster2_dev_scenarios": sorted(dev_scenarios),
         "generated_quality_filter": generated["quality_filter"],
-        "artifacts": {"dropped_examples": drop_info, "audit_200": audit_info},
+        "artifacts": artifacts,
         "splits": {
             name: {"path": info["path"], "rows": info["rows"], "sha256": info["sha256"], "bytes": info["bytes"]}
             for name, info in sorted(outputs.items())
         },
     }
+    if data_version == 3:
+        manifest["data_version"] = 3
+        manifest["v3"] = {**v3_summary, "rendering": rendering_stats}
     payload = (json.dumps(manifest, ensure_ascii=False, sort_keys=True, indent=2) + "\n").encode("utf-8")
     (processed / "manifest.json").write_bytes(payload)
     manifest["manifest_sha256"] = hashlib.sha256(payload).hexdigest()
@@ -942,6 +1110,7 @@ def main() -> None:
     parser.add_argument("--short-repeat-cap", type=int, default=SHORT_REPEAT_CAP)
     parser.add_argument("--seed", type=int, default=SEED)
     parser.add_argument("--input-form-shares", type=parse_share, default=None)
+    parser.add_argument("--data-version", type=int, choices=(2, 3), default=2)
     args = parser.parse_args()
     manifest = build_v2(
         args.cache,
@@ -954,6 +1123,7 @@ def main() -> None:
         include_abcd=args.include_abcd,
         include_star=args.include_star,
         short_repeat_cap=args.short_repeat_cap,
+        data_version=args.data_version,
     )
     print(f"rows train {manifest['mixture']['selected_rows']}")
     for source, count in sorted(manifest["rows_by_source"].items()):

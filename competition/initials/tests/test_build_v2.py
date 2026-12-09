@@ -121,6 +121,7 @@ class BuildV2Test(unittest.TestCase):
             ensure.return_value = 0
             ensure_v2_sources(lock, "unused", include_sgd=False)
         checked = set(ensure.call_args.args[0]["sources"])
+        self.assertEqual(sorted(checked), list(ensure.call_args.args[0]["sources"]))
         self.assertIn("abcd", checked)
         self.assertIn("star", checked)
         self.assertNotIn("empatheticdialogues", checked)
