@@ -22,9 +22,18 @@ def _keyword_count(output: str, keyword: str) -> int:
     return len(re.findall(pattern, output.casefold()))
 
 
-def _paragraph_count(output: str) -> int:
-    pieces = re.split(r"\n?\s*\*\*\*\s*\n?", output.strip())
+def _paragraph_count(output: str, separator: str = "***") -> int:
+    if separator in {"blank_line", "\n\n"}:
+        pieces = re.split(r"\n\s*\n", output.strip())
+    elif separator == "***":
+        pieces = re.split(r"\n?\s*\*\*\*\s*\n?", output.strip())
+    else:
+        raise ValueError(f"unsupported paragraph separator {separator!r}")
     return sum(1 for piece in pieces if piece.strip())
+
+
+def _markdown_header_count(output: str) -> int:
+    return len(re.findall(r"(?m)^\s{0,3}#{1,6}\s+\S", output))
 
 
 def _capital_words(output: str) -> int:
@@ -51,7 +60,9 @@ def check_constraint(output: str, check: dict[str, Any]) -> bool:
         count = len(re.findall(r"(?m)^\s*[*-]\s+", output))
         return count == int(check["num_bullets"])
     if kind == "length_constraints:number_paragraphs":
-        return _paragraph_count(output) == int(check["num_paragraphs"])
+        return _paragraph_count(output, str(check.get("separator", "***"))) == int(check["num_paragraphs"])
+    if kind == "detectable_format:number_markdown_headers":
+        return _markdown_header_count(output) == int(check["num_headers"])
     if kind == "change_case:english_lowercase":
         return not any(char.isupper() for char in output)
     if kind == "change_case:english_capital":
