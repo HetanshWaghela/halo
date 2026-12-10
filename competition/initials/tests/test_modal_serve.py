@@ -485,6 +485,7 @@ class ModalServeTest(unittest.TestCase):
                     "general": False,
                     "decode": "beam",
                     "rank": "seqlogprob",
+                    "data-version": "v1",
                     "beam-width": 16,
                     "base-prior": 0.25,
                     "repair-words": 1,
@@ -512,6 +513,7 @@ class ModalServeTest(unittest.TestCase):
                     "general": False,
                     "decode": "beam",
                     "rank": "seqlogprob",
+                    "data-version": "v1",
                     "correction-sim": "monotone",
                     "correction-max-steps": 2,
                     "memory": "both",
@@ -536,6 +538,26 @@ class ModalServeTest(unittest.TestCase):
             "runs": [
                 {
                     "model": "checkpoints/commit/unknown-run/checkpoint-1",
+                    "panels": ["dev"],
+                    "general": False,
+                    "decode": "beam",
+                    "rank": "seqlogprob",
+                }
+            ],
+        }
+        with self.assertRaisesRegex(ValueError, "beam entry data version"):
+            modal_serve.parse_grid_document(document)
+        document["runs"][0]["data-version"] = "v3"
+        entries = modal_serve.parse_grid_document(document)
+        expanded = modal_serve.expand_grid_entries(entries)
+        self.assertEqual("v3", expanded[0]["data_version"])
+
+    def test_beam_base_data_version_must_be_explicit(self):
+        document = {
+            "schema": 1,
+            "runs": [
+                {
+                    "model": "base",
                     "panels": ["dev"],
                     "general": False,
                     "decode": "beam",
@@ -1009,6 +1031,7 @@ class ModalServeTest(unittest.TestCase):
                         "general": False,
                         "decode": "beam",
                         "rank": "seqlogprob",
+                        "data-version": "v1",
                         "beam-width": 16,
                     },
                     {
@@ -1017,6 +1040,7 @@ class ModalServeTest(unittest.TestCase):
                         "general": False,
                         "decode": "beam",
                         "rank": "seqlogprob",
+                        "data-version": "v1",
                         "beam-width": 32,
                     },
                 ],

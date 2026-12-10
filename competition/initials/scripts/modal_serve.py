@@ -574,7 +574,7 @@ def expand_grid_entries(entries: list[dict[str, Any]]) -> list[dict[str, Any]]:
         data_version = data_version_for_spec(
             spec,
             override,
-            require_adapter_resolution=options.decode == "beam" and spec.get("adapter") is not None,
+            require_beam_resolution=options.decode == "beam",
         )
         for repeat_index in range(entry["repeats"]):
             seed = repeat_seed(repeat_index)
@@ -1513,15 +1513,20 @@ def recipe_data_version(fields: dict[str, Any]) -> str:
 
 
 def data_version_for_spec(
-    spec: dict[str, Any], override: str | None = None, require_adapter_resolution: bool = False
+    spec: dict[str, Any], override: str | None = None, require_beam_resolution: bool = False
 ) -> str:
     if override is not None:
         return validate_data_version(override)
     if spec.get("kind") == "base" or spec.get("adapter") is None:
+        if require_beam_resolution:
+            raise ValueError(
+                "beam entry data version cannot be resolved from the model; "
+                "set data-version explicitly in the grid entry"
+            )
         return "v1"
     recipe = adapter_recipe(spec)
     if not recipe["recipe_known"]:
-        if require_adapter_resolution:
+        if require_beam_resolution:
             raise ValueError(
                 "beam entry data version cannot be resolved from the adapter recipe; "
                 "set data-version explicitly in the grid entry"
