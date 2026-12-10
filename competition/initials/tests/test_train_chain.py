@@ -21,7 +21,7 @@ from competition.initials.scripts.train_chain import (
     verify_code_checkout,
     verify_ordered_data,
 )
-from competition.initials.scripts.verify_adapter_restore import compare_logits
+from competition.initials.scripts.verify_adapter_restore import compare_logits, regex_target_paths
 
 ROOT = Path(__file__).resolve().parents[3]
 SCRATCH = Path("/var/tmp/r10-chain")
@@ -532,6 +532,22 @@ class MockTensor:
 
 
 class RestoreComparisonTest(unittest.TestCase):
+    def test_target_regex_resolves_full_module_paths(self):
+        class FakeModel:
+            def named_modules(self):
+                return iter(
+                    [
+                        ("model.language_model.layers.0.q_proj", object()),
+                        ("model.vision_tower.q_proj", object()),
+                        ("model.language_model.layers.0.down_proj", object()),
+                    ]
+                )
+
+        self.assertEqual(
+            ["model.language_model.layers.0.down_proj", "model.language_model.layers.0.q_proj"],
+            regex_target_paths(FakeModel(), TARGET_MODULES),
+        )
+
     def test_logits_comparison_passes_inside_tolerance(self):
         reference = MockTensor([10.0, 20.0], shape=(1, 2))
         candidate = MockTensor([10.005, 20.01], shape=(1, 2))

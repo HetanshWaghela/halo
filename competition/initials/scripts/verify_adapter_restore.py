@@ -2,6 +2,7 @@
 
 import argparse
 import json
+import re
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -57,6 +58,11 @@ def compare_logits(reference: Any, candidate: Any, *, atol: float, rtol: float) 
     )
 
 
+def regex_target_paths(model: object, pattern: str) -> list[str]:
+    compiled = re.compile(pattern)
+    return sorted(name for name, _module in model.named_modules() if compiled.fullmatch(name))  # type: ignore[attr-defined]
+
+
 def fixture_prompt(tokenizer: object, fixture: Path) -> str:
     row = json.loads(fixture.read_text(encoding="utf-8").splitlines()[0])
     return tokenizer.apply_chat_template(  # type: ignore[attr-defined]
@@ -105,11 +111,14 @@ def load_restored_logits(adapter: Path, recipe: dict[str, Any], prompt: str, tok
         dtype=torch.bfloat16,
         device_map="cuda",
     )
+    target_modules = regex_target_paths(base, recipe["lora_target_modules"])
+    if not target_modules:
+        raise RuntimeError("tail recipe target regex matches no module of the base model")
     config = LoraConfig(
         r=recipe["lora_r"],
         lora_alpha=recipe["lora_alpha"],
         lora_dropout=recipe.get("lora_dropout", 0.0),
-        target_modules=recipe["lora_target_modules"],
+        target_modules=target_modules,
         use_rslora=recipe.get("use_rslora", False),
         use_dora=recipe.get("use_dora", False),
         bias="none",
