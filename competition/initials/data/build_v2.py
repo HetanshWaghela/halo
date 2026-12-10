@@ -49,6 +49,7 @@ from competition.initials.data.dialogues import (
     iter_soda,
     iter_taskmaster_file,
 )
+from competition.initials.data.exclusions import filter_pools_by_dialogue_exclusions, load_dialogue_exclusions
 from competition.initials.data.noise import (
     apply_count_noise,
     apply_keyboard_noise,
@@ -148,6 +149,35 @@ class V2Seed:
     @property
     def key(self) -> str:
         return f"{self.group}-t{self.turn_index:02d}"
+
+
+@dataclass
+class EvaluationInputs:
+    scenario_counts: Counter
+    movie_dialogues: int
+    dev_scenarios: set[str]
+    tm2_dev: list
+    dev_selected: list
+    tm1_test: list
+    tm3_test: list
+    imagine_test: list
+    evaluation_panel_targets: dict[str, list[str]]
+    evaluation_target_panels: dict[str, set[str]]
+    turk_uncorrected_rows: list[dict]
+    turk_corrected_rows: list[dict]
+    tm1_cai_rows: list[dict]
+
+
+@dataclass
+class PreparedPools:
+    pools: dict[str, list[V2Seed]]
+    pool_stats: dict
+    quality_examples: dict
+    typo_lookup: dict
+    typo_dropped_rows: list
+    v3_dropped_rows: list
+    evaluation_overlap_dropped: list
+    v3_summary: dict
 
 
 def speaker_role(source: str, speaker: str) -> str:
@@ -711,52 +741,10 @@ def exact_overlap_bucket_counts(targets: Iterable[str], training_targets: set[st
     }
 
 
-def build_v2(
-    cache: Path,
-    output_dir: Path,
-    include_sgd: bool = False,
-    seed: int = SEED,
-    form_shares: dict[str, float] | None = None,
-    include_empathetic: bool = False,
-    include_multidogo: bool = False,
-    include_abcd: bool = True,
-    include_star: bool = True,
-    short_repeat_cap: int = SHORT_REPEAT_CAP,
-    data_version: int = 2,
-) -> dict:
-    if data_version not in {2, 3}:
-        raise ValueError("data_version must be 2 or 3")
-    shares = dict(DEFAULT_FORM_SHARES if form_shares is None else form_shares)
-    if abs(sum(shares.values()) - 1.0) > 1e-9:
-        raise ValueError("input form shares must sum to 1")
-    if short_repeat_cap < 1:
-        raise ValueError("short repeat cap must be positive")
-    lock_path = Path(__file__).with_name("sources.lock")
-    lock = json.loads(lock_path.read_text(encoding="utf-8"))
-    raw_dir = cache / "raw"
-    processed = output_dir
-    processed.mkdir(parents=True, exist_ok=True)
-    checked = ensure_v2_sources(
-        lock,
-        raw_dir,
-        include_sgd,
-        include_empathetic=include_empathetic,
-        include_multidogo=include_multidogo,
-        include_abcd=include_abcd,
-        include_star=include_star,
-    )
-    generated_url, generated_sha256 = resolve_generated_source(lock)
-    generated = fetch_generated_rows(generated_url, generated_sha256, raw_dir, processed, {"pilot5": 0, "pilot20": 0})
-    if generated["quality_filter"].get("missing_previous_context_dropped"):
-        raise RuntimeError("replay quality filter would remove rows; refusing to alter the pinned replay")
-
-    counters: defaultdict[str, int] = defaultdict(int)
+def load_evaluation_inputs(raw_dir: Path, lock: dict, seed: int, data_version: int) -> EvaluationInputs:
     tm2_license = source_license(lock, "taskmaster2")
     scenario_counts, movie_dialogues = count_tm2_scenarios(raw_dir, tm2_license)
     dev_scenarios = choose_dev_scenarios(scenario_counts, seed)
-
-    turk_test_texts, imagine_test_texts = vertanen_test_texts(raw_dir)
-    forbidden_aac_test_texts = turk_test_texts | imagine_test_texts
 
     legacy_counters: defaultdict[str, int] = defaultdict(int)
     _tm2_train_unused, tm2_dev = rows_for_tm2(raw_dir, tm2_license, dev_scenarios, legacy_counters)
@@ -808,6 +796,9 @@ def build_v2(
         "imagine-test": [row.target for row in imagine_test],
     }
     evaluation_target_panels: dict[str, set[str]] = {}
+    turk_uncorrected_rows = []
+    turk_corrected_eval_rows = []
+    tm1_cai_eval_rows = []
     if data_version == 3:
         turk_uncorrected_rows = turk_dialogue_rows(
             uncorrected_turk_dialogue_path(raw_dir).read_text(encoding="utf-8"), "", set()
@@ -829,7 +820,37 @@ def build_v2(
             for target in targets:
                 add_evaluation_target(evaluation_target_panels, panel, target)
 
+    return EvaluationInputs(
+        scenario_counts=scenario_counts,
+        movie_dialogues=movie_dialogues,
+        dev_scenarios=dev_scenarios,
+        tm2_dev=tm2_dev,
+        dev_selected=dev_selected,
+        tm1_test=tm1_test,
+        tm3_test=tm3_test,
+        imagine_test=imagine_test,
+        evaluation_panel_targets=evaluation_panel_targets,
+        evaluation_target_panels=evaluation_target_panels,
+        turk_uncorrected_rows=turk_uncorrected_rows,
+        turk_corrected_rows=turk_corrected_eval_rows,
+        tm1_cai_rows=tm1_cai_eval_rows,
+    )
+
+
+def collect_v2_source_pools(
+    raw_dir: Path,
+    lock: dict,
+    seed: int,
+    dev_scenarios: set[str],
+    counters: defaultdict[str, int],
+    include_sgd: bool = False,
+    include_empathetic: bool = False,
+    include_multidogo: bool = False,
+    include_abcd: bool = True,
+    include_star: bool = True,
+) -> dict[str, list[V2Seed]]:
     pools: dict[str, list[V2Seed]] = {}
+    tm2_license = source_license(lock, "taskmaster2")
     tm2_dialogues = []
     for domain in TM2_DOMAINS:
         if domain == "movies":
@@ -918,7 +939,16 @@ def build_v2(
         pools["sgd"] = collect_v2_rows(
             iter_sgd(raw_dir / "sgd" / "sgd.zip", source_license(lock, "sgd")), PREFIXES["sgd"], counters
         )
+    return pools
 
+
+def prepare_training_pools(
+    pools: dict[str, list[V2Seed]],
+    seed: int,
+    data_version: int,
+    forbidden_aac_test_texts: set[str],
+    evaluation_target_panels: dict[str, set[str]],
+) -> PreparedPools:
     pool_stats = {}
     quality_examples = {}
     prepared_pools = {}
@@ -934,12 +964,12 @@ def build_v2(
         rows, quality, examples = filter_v2_rows(rows)
         prepared_pools[source] = rows
         prepared_quality[source] = (quality, examples)
-        pools[source] = rows
 
     typo_lookup = likely_typo_index(prepared_pools) if data_version == 3 and V3_TYPO_FILTER else {}
     typo_dropped_rows = []
     v3_dropped_rows = []
     evaluation_overlap_dropped = []
+    final_pools = {}
     for source, rows in sorted(prepared_pools.items()):
         quality, examples = prepared_quality[source]
         if data_version == 3:
@@ -988,7 +1018,7 @@ def build_v2(
         if source == "sgd":
             short = [row for row in rows if word_count(row.target) <= 12]
             rows = short if len(short) >= 45_000 else rows
-        pools[source] = rows
+        final_pools[source] = rows
         pool_stats[source] = {"quality": quality, "after_agent_cap": len(rows), "length": length_percentiles(rows)}
         quality_examples[source] = examples
 
@@ -1017,6 +1047,101 @@ def build_v2(
                 "exempt_sources": sorted(TYPO_SOURCE_EXEMPTIONS),
             },
         }
+
+    return PreparedPools(
+        pools=final_pools,
+        pool_stats=pool_stats,
+        quality_examples=quality_examples,
+        typo_lookup=typo_lookup,
+        typo_dropped_rows=typo_dropped_rows,
+        v3_dropped_rows=v3_dropped_rows,
+        evaluation_overlap_dropped=evaluation_overlap_dropped,
+        v3_summary=v3_summary,
+    )
+
+
+def build_v2(
+    cache: Path,
+    output_dir: Path,
+    include_sgd: bool = False,
+    seed: int = SEED,
+    form_shares: dict[str, float] | None = None,
+    include_empathetic: bool = False,
+    include_multidogo: bool = False,
+    include_abcd: bool = True,
+    include_star: bool = True,
+    short_repeat_cap: int = SHORT_REPEAT_CAP,
+    data_version: int = 2,
+    exclude_dialogues: Path | None = None,
+) -> dict:
+    if data_version not in {2, 3}:
+        raise ValueError("data_version must be 2 or 3")
+    shares = dict(DEFAULT_FORM_SHARES if form_shares is None else form_shares)
+    if abs(sum(shares.values()) - 1.0) > 1e-9:
+        raise ValueError("input form shares must sum to 1")
+    if short_repeat_cap < 1:
+        raise ValueError("short repeat cap must be positive")
+    lock_path = Path(__file__).with_name("sources.lock")
+    lock = json.loads(lock_path.read_text(encoding="utf-8"))
+    raw_dir = cache / "raw"
+    processed = output_dir
+    processed.mkdir(parents=True, exist_ok=True)
+    checked = ensure_v2_sources(
+        lock,
+        raw_dir,
+        include_sgd,
+        include_empathetic=include_empathetic,
+        include_multidogo=include_multidogo,
+        include_abcd=include_abcd,
+        include_star=include_star,
+    )
+    generated_url, generated_sha256 = resolve_generated_source(lock)
+    generated = fetch_generated_rows(generated_url, generated_sha256, raw_dir, processed, {"pilot5": 0, "pilot20": 0})
+    if generated["quality_filter"].get("missing_previous_context_dropped"):
+        raise RuntimeError("replay quality filter would remove rows; refusing to alter the pinned replay")
+
+    evaluation_inputs = load_evaluation_inputs(raw_dir, lock, seed, data_version)
+    movie_dialogues = evaluation_inputs.movie_dialogues
+    dev_scenarios = evaluation_inputs.dev_scenarios
+    tm2_dev = evaluation_inputs.tm2_dev
+    dev_selected = evaluation_inputs.dev_selected
+    tm1_test = evaluation_inputs.tm1_test
+    tm3_test = evaluation_inputs.tm3_test
+    imagine_test = evaluation_inputs.imagine_test
+    evaluation_panel_targets = evaluation_inputs.evaluation_panel_targets
+    evaluation_target_panels = evaluation_inputs.evaluation_target_panels
+
+    turk_test_texts, imagine_test_texts = vertanen_test_texts(raw_dir)
+    forbidden_aac_test_texts = turk_test_texts | imagine_test_texts
+
+    counters: defaultdict[str, int] = defaultdict(int)
+    pools = collect_v2_source_pools(
+        raw_dir,
+        lock,
+        seed,
+        dev_scenarios,
+        counters,
+        include_sgd=include_sgd,
+        include_empathetic=include_empathetic,
+        include_multidogo=include_multidogo,
+        include_abcd=include_abcd,
+        include_star=include_star,
+    )
+    exclusion_stats = None
+    if exclude_dialogues is not None:
+        pools, exclusion_stats = filter_pools_by_dialogue_exclusions(
+            pools, load_dialogue_exclusions(exclude_dialogues)
+        )
+
+    prepared = prepare_training_pools(pools, seed, data_version, forbidden_aac_test_texts, evaluation_target_panels)
+    pools = prepared.pools
+    pool_stats = prepared.pool_stats
+    quality_examples = prepared.quality_examples
+    typo_lookup = prepared.typo_lookup
+    typo_dropped_rows = prepared.typo_dropped_rows
+    v3_dropped_rows = prepared.v3_dropped_rows
+    evaluation_overlap_dropped = prepared.evaluation_overlap_dropped
+    v3_summary = prepared.v3_summary
 
     fixed_quotas = {
         "personachat": 18_000,
@@ -1252,6 +1377,7 @@ def build_v2(
         "trigram_coverage_new_wording": coverage,
         "contamination_checks": contamination_checks,
         "dialogue_disjointness": dialogue_disjointness,
+        "dialogue_exclusions": exclusion_stats,
         "test_wording_counts": dict(sorted(labels_before_after.items())),
         "taskmaster2_movie_dialogues_excluded": movie_dialogues,
         "taskmaster2_dev_scenarios": sorted(dev_scenarios),
@@ -1298,6 +1424,7 @@ def main() -> None:
     parser.add_argument("--seed", type=int, default=SEED)
     parser.add_argument("--input-form-shares", type=parse_share, default=None)
     parser.add_argument("--data-version", type=int, choices=(2, 3), default=2)
+    parser.add_argument("--exclude-dialogues", type=Path, default=None)
     args = parser.parse_args()
     manifest = build_v2(
         args.cache,
@@ -1311,6 +1438,7 @@ def main() -> None:
         include_star=args.include_star,
         short_repeat_cap=args.short_repeat_cap,
         data_version=args.data_version,
+        exclude_dialogues=args.exclude_dialogues,
     )
     print(f"rows train {manifest['mixture']['selected_rows']}")
     for source, count in sorted(manifest["rows_by_source"].items()):
