@@ -58,6 +58,16 @@ _FIXTURES = {
         "I have to go to the zoo.",
         "I have to go to the zoo.",
     ],
+    "i h t g t t v": [
+        "I have to go to the vest.",
+        "i have to go to the vest?",
+        "I have to go to the valley.",
+        "I have to go to the valley.",
+        "I have to go to the vest.",
+        "I have to go to the valley.",
+        "I have to go to the valley.",
+        "I have to go to the valley.",
+    ],
     "c i h s w": [
         "Can I have some water?",
         "Can I have some water?",
@@ -79,6 +89,15 @@ _FIXED_TOTAL_LOGPROBS = {
     "I can have some water.": -2.3,
 }
 
+END_OF_TURN_TOKEN = 256
+END_OF_TURN_LOGPROB = -0.25
+_FIXED_SAMPLE_TOTAL_LOGPROBS = {
+    **{text: value + END_OF_TURN_LOGPROB for text, value in _FIXED_TOTAL_LOGPROBS.items()},
+    "I have to go to the vest.": -3.0,
+    "i have to go to the vest?": -2.8,
+    "I have to go to the valley.": -3.2,
+}
+
 
 def _tokenize(text: str) -> list[int]:
     return [ord(char) for char in text]
@@ -98,6 +117,30 @@ def _candidate_suffix(prompt: str) -> str:
 
 def _position_logprob(token_id: int, value: float) -> dict[str, dict[str, float]]:
     return {str(token_id): {"logprob": value, "rank": 1, "decoded_token": chr(token_id)}}
+
+
+def _chat_token_ids(text: str) -> list[int]:
+    return [*_tokenize(text), END_OF_TURN_TOKEN]
+
+
+def _chat_logprobs(text: str) -> dict[str, Any]:
+    token_ids = _chat_token_ids(text)
+    total = _FIXED_SAMPLE_TOTAL_LOGPROBS.get(text, -0.08 * len(token_ids))
+    content_tokens = token_ids[:-1]
+    content_value = (total - END_OF_TURN_LOGPROB) / len(content_tokens)
+    values = [content_value] * len(content_tokens) + [END_OF_TURN_LOGPROB]
+    content = []
+    for token_id, value in zip(token_ids, values, strict=True):
+        end_of_turn = token_id == END_OF_TURN_TOKEN
+        content.append(
+            {
+                "token": "<turn|>" if end_of_turn else chr(token_id),
+                "logprob": value,
+                "bytes": [] if end_of_turn else list(chr(token_id).encode("utf-8")),
+                "top_logprobs": [],
+            }
+        )
+    return {"content": content}
 
 
 def _completion_choice(prompt: str, index: int) -> dict[str, Any]:
@@ -122,6 +165,19 @@ def _completion_choice(prompt: str, index: int) -> dict[str, Any]:
         "prompt_logprobs": positions,
         "token_ids": [46],
     }
+
+
+def _chat_choice(index: int, text: str, payload: dict[str, Any]) -> dict[str, Any]:
+    choice: dict[str, Any] = {
+        "index": index,
+        "message": {"role": "assistant", "content": text},
+        "finish_reason": "stop",
+    }
+    if payload.get("return_token_ids"):
+        choice["token_ids"] = _chat_token_ids(text)
+    if payload.get("logprobs"):
+        choice["logprobs"] = _chat_logprobs(text)
+    return choice
 
 
 def _letters_from_payload(payload: dict[str, Any]) -> str:
@@ -167,6 +223,7 @@ class MockState:
         self.lock = threading.Lock()
         self.requests: list[dict[str, Any]] = []
         self.completion_requests: list[dict[str, Any]] = []
+        self.logprobs_mode = "raw_logprobs"
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -186,8 +243,15 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self) -> None:
         if self.path.endswith("/v1/models") or self.path == "/v1/models":
             self._send(200, {"object": "list", "data": [{"id": "mock", "object": "model"}]})
-        elif self.path == "/server_info":
-            self._send(200, {"version": "0.0-test", "vllm_env": {"VLLM_HALO_PATCHES": "0.0-test|mock"}})
+        elif self.path.startswith("/server_info"):
+            self._send(
+                200,
+                {
+                    "version": "0.0-test",
+                    "vllm_env": {"VLLM_HALO_PATCHES": "0.0-test|mock"},
+                    "vllm_config": {"model_config": {"logprobs_mode": self.state.logprobs_mode}},
+                },
+            )
         elif self.path == "/version":
             self._send(200, {"version": "0.0-test"})
         elif self.path == "/debug/requests":
@@ -276,14 +340,7 @@ class Handler(BaseHTTPRequestHandler):
             "object": "chat.completion",
             "created": 0,
             "model": str(payload.get("model", "mock")),
-            "choices": [
-                {
-                    "index": index,
-                    "message": {"role": "assistant", "content": text},
-                    "finish_reason": "stop",
-                }
-                for index, text in enumerate(texts)
-            ],
+            "choices": [_chat_choice(index, text, payload) for index, text in enumerate(texts)],
             "usage": {
                 "prompt_tokens": prompt_count,
                 "completion_tokens": completion_count,

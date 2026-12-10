@@ -18,7 +18,7 @@ if os.environ.get("INITIALS_OFFLINE") == "1":
     os.environ.setdefault("HF_DATASETS_OFFLINE", "1")
 
 from ._compat import build_instructed_messages, replace_prompt_letters
-from .client import ChatClient, completion_texts
+from .client import ChatClient, completion_choice_text, completion_choices
 from .decoding import (
     DECODE_MODES,
     decode_counts,
@@ -32,18 +32,22 @@ from .panels import relabel_rows, training_texts_from_files
 from .repair import first_wrong_alpha_run, letters_with_spelled_words, simulate_strategy1, spelled_word_actions
 from .rerank import (
     DEFAULT_MIX_WEIGHT,
-    RANK_MODES,
+    RUN_RANK_MODES,
+    SECOND_PASS_RANK_MODES,
+    SEQLOGPROB_RANK_MODES,
     candidates_from_draws,
     parse_rank_mode,
     pool_for_item,
     pool_summary,
     rank_candidates,
     score_base_candidates,
+    validate_rank_decode,
 )
 from .rerank import (
     score_candidates as score_candidate_pool,
 )
 from .scoring import exact_at_k, rank_draws, score_item, summarize_scores
+from .seqlogprob import candidates_from_sequences, require_raw_logprobs, sampled_sequence
 from .server import managed_server
 from .text_units import normalize_words
 
@@ -197,8 +201,10 @@ def write_panel_manifest(
     return manifest
 
 
-def _sampler(seed: int, draws: int, temperature: float, top_p: float, top_k: int | None) -> dict[str, Any]:
-    return {
+def _sampler(
+    seed: int, draws: int, temperature: float, top_p: float, top_k: int | None, min_p: float = 0.0
+) -> dict[str, Any]:
+    sampler = {
         "draws": draws,
         "temperature": temperature,
         "top_p": top_p,
@@ -207,6 +213,9 @@ def _sampler(seed: int, draws: int, temperature: float, top_p: float, top_k: int
         "seed": seed,
         "extra_body": {"chat_template_kwargs": {"enable_thinking": False}},
     }
+    if min_p:
+        sampler["min_p"] = min_p
+    return sampler
 
 
 def _messages(prompt: str, variant: str, examples: list[dict[str, str]]) -> list[dict[str, str]]:
@@ -227,6 +236,8 @@ def _payload(
     top_k: int | None,
     regex_pattern: str | None = None,
     max_tokens: int = MAX_TOKENS,
+    min_p: float = 0.0,
+    sequence_logprobs: bool = False,
 ) -> dict[str, Any]:
     payload = {
         "model": model,
@@ -242,6 +253,11 @@ def _payload(
     }
     if top_k is not None:
         payload["top_k"] = top_k
+    if min_p:
+        payload["min_p"] = min_p
+    if sequence_logprobs:
+        payload["logprobs"] = True
+        payload["top_logprobs"] = 0
     if regex_pattern is not None:
         payload["structured_outputs"] = {"regex": regex_pattern}
     return payload
@@ -257,6 +273,7 @@ def completion_draws(client: ChatClient, payload: dict[str, Any], expected: int)
     prompt_text = None
     prompt_token_ids = None
     usage = {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}
+    choice_records: list[Any] = []
 
     def remember(response: dict[str, Any]) -> None:
         nonlocal prompt_text, prompt_token_ids
@@ -271,7 +288,9 @@ def completion_draws(client: ChatClient, payload: dict[str, Any], expected: int)
     try:
         response = client.chat_completion(payload)
         remember(response)
-        texts = completion_texts(response)
+        choices = completion_choices(response)
+        texts = [completion_choice_text(choice) for choice in choices]
+        choice_records.extend(choices)
         requests = 1
     except RuntimeError as error:
         if expected <= 8 or not _draw_limit_error(error):
@@ -291,12 +310,14 @@ def completion_draws(client: ChatClient, payload: dict[str, Any], expected: int)
         retry["seed"] = int(payload.get("seed", 0) or 0) + requests
         response = client.chat_completion(retry)
         remember(response)
-        part = completion_texts(response)
+        choices = completion_choices(response)
+        part = [completion_choice_text(choice) for choice in choices]
         if not part:
             raise RuntimeError("server returned an empty draw batch")
         if len(part) > retry["n"]:
             raise RuntimeError(f"server returned {len(part)} draws in a batch of {retry['n']}")
         texts.extend(part)
+        choice_records.extend(choices)
     return texts, {
         "requests": requests,
         "batched": requests > 1,
@@ -304,6 +325,7 @@ def completion_draws(client: ChatClient, payload: dict[str, Any], expected: int)
         "prompt_text": prompt_text,
         "prompt_token_ids": prompt_token_ids,
         "usage": usage,
+        "choice_records": choice_records,
     }
 
 
@@ -337,9 +359,11 @@ def _request_and_rank(
     score_base: bool = False,
     base_model: str | None = None,
     score_candidates_requested: bool = False,
+    min_p: float = 0.0,
 ) -> dict[str, Any]:
     pattern = letters_regex(constraint_letters) if decode == "regex" else None
     max_tokens = max_tokens_for_letters(constraint_letters)
+    sequence_logprobs = rank in SEQLOGPROB_RANK_MODES
     payload = _payload(
         served_model,
         _messages(prompt, prompt_variant, examples),
@@ -350,6 +374,8 @@ def _request_and_rank(
         top_k,
         pattern,
         max_tokens,
+        min_p,
+        sequence_logprobs,
     )
     try:
         draws, request_info = completion_draws(client, payload, draws_count)
@@ -366,10 +392,17 @@ def _request_and_rank(
     if pattern is not None:
         decode_info["regex_sha256"] = sha256_text(pattern)
     legacy_ranked = rank_draws(ranked_draws, constraint_letters)
-    candidates = candidates_from_draws(draws, constraint_letters)
+    choice_records = request_info.pop("choice_records", [])
+    if sequence_logprobs:
+        if len(choice_records) != len(draws):
+            raise RuntimeError(f"{row['id']}: server choices do not align with returned draws")
+        sequences = [sampled_sequence(choice, index) for index, choice in enumerate(choice_records)]
+        candidates = candidates_from_sequences(sequences, constraint_letters)
+    else:
+        candidates = candidates_from_draws(draws, constraint_letters)
     scoring: dict[str, Any] = {"requests": 0, "candidates": 0, "wall_seconds": 0.0}
     base_scoring: dict[str, Any] = {"requests": 0, "candidates": 0, "wall_seconds": 0.0}
-    scoring_enabled = bool(score_candidates_requested or score_base or rank != "freq")
+    scoring_enabled = bool(score_candidates_requested or score_base or rank in SECOND_PASS_RANK_MODES)
     if candidates and scoring_enabled:
         prompt_text = request_info.get("prompt_text")
         prompt_token_ids = request_info.get("prompt_token_ids")
@@ -475,6 +508,7 @@ def _add_strategy1_repair_sim(
                 decode,
                 prompt_variant,
                 examples,
+                min_p=float(sampler.get("min_p", 0.0)),
             )
             ranked_texts = [str(entry["text"]) for entry in response["ranked"]]
             response_cache[spelled_letters] = ranked_texts
@@ -516,6 +550,7 @@ def _generate_one(
     repair_sim: str = "none",
     repair_max_steps: int = 0,
 ) -> dict[str, Any]:
+    min_p = float(sampler.get("min_p", 0.0))
     result = _request_and_rank(
         row,
         row["prompt"],
@@ -535,6 +570,7 @@ def _generate_one(
         score_base,
         base_model,
         score_candidates_requested,
+        min_p,
     )
     item: dict[str, Any] = {
         "id": row["id"],
@@ -615,6 +651,7 @@ def _generate_one(
                 score_base,
                 base_model,
                 score_candidates_requested,
+                min_p,
             )
             current_ranked = repaired["ranked"]
             current_draws = repaired["draws"]
@@ -675,9 +712,14 @@ def generate_items(
     score_candidates_requested: bool = False,
     repair_sim: str = "none",
     repair_max_steps: int = 0,
+    min_p: float = 0.0,
+    server_logprobs_mode: str | None = None,
 ) -> list[dict[str, Any]]:
     output: list[dict[str, Any]] = []
-    sampler = _sampler(seed, draws_count, temperature, top_p, top_k)
+    validate_rank_decode(rank, decode)
+    if rank in SEQLOGPROB_RANK_MODES:
+        require_raw_logprobs(client.base_url, client.timeout, server_logprobs_mode)
+    sampler = _sampler(seed, draws_count, temperature, top_p, top_k, min_p)
     examples = load_instructed_examples() if prompt_variant == "instructed" else []
     for batch_start in range(0, len(rows), batch_size):
         batch = rows[batch_start : batch_start + batch_size]
@@ -768,9 +810,11 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
     temperature = float(getattr(args, "temperature", TEMPERATURE))
     top_p = float(getattr(args, "top_p", TOP_P))
     top_k = getattr(args, "top_k", None)
+    min_p = float(getattr(args, "min_p", 0.0))
     prompt_variant = str(getattr(args, "prompt_variant", "plain"))
     repair_words = int(getattr(args, "repair_words", 0))
     rank = parse_rank_mode(str(getattr(args, "rank", "freq")))
+    validate_rank_decode(rank, str(getattr(args, "decode", "free")))
     mix_weight = float(getattr(args, "mix_weight", DEFAULT_MIX_WEIGHT))
     score_base = bool(getattr(args, "score_base", False))
     if args.input_file:
@@ -817,6 +861,8 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
         url, served_model = endpoint, args.model
         items = _generate_with_endpoint(args, rows, url, served_model)
     else:
+        if args.server_command is None and getattr(args, "server_logprobs_mode", None) is None:
+            args.server_logprobs_mode = "raw_logprobs"
         with managed_server(args.model, args.base_model, output_dir, args.server_command) as (url, served_model):
             items = _generate_with_endpoint(args, rows, url, served_model)
 
@@ -828,7 +874,7 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
     scored_path = output_dir / "scored-items.jsonl"
     write_jsonl(scored_path, scored)
     scored_sha256 = sha256_file(scored_path)
-    sampler = _sampler(args.seed, draws_count, temperature, top_p, top_k)
+    sampler = _sampler(args.seed, draws_count, temperature, top_p, top_k, min_p)
     token_limits = [int(item["max_tokens"]) for item in items]
     sampler["max_tokens"] = {
         "min": min(token_limits),
@@ -859,7 +905,9 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
         "rank": {
             "mode": rank,
             "mix_weight": mix_weight,
-            "score_candidates": bool(getattr(args, "score_candidates", False) or score_base or rank != "freq"),
+            "score_candidates": bool(
+                getattr(args, "score_candidates", False) or score_base or rank in SECOND_PASS_RANK_MODES
+            ),
             "score_base": score_base,
         },
         "pool": pool_summary(scored),
@@ -933,6 +981,8 @@ def _generate_with_endpoint(args: argparse.Namespace, rows: list[dict[str, Any]]
         bool(getattr(args, "score_candidates", False)),
         str(getattr(args, "repair_sim", "none")),
         int(getattr(args, "repair_max_steps", 0)),
+        float(getattr(args, "min_p", 0.0)),
+        getattr(args, "server_logprobs_mode", None),
     )
 
 
@@ -957,7 +1007,7 @@ def main() -> None:
         "--wording", help="keep only rows whose meta wording has this value before applying --max-items"
     )
     parser.add_argument("--decode", choices=DECODE_MODES, default="free")
-    parser.add_argument("--rank", choices=RANK_MODES, default="freq")
+    parser.add_argument("--rank", choices=RUN_RANK_MODES, default="freq")
     parser.add_argument("--mix-weight", type=float, default=DEFAULT_MIX_WEIGHT)
     parser.add_argument("--score-candidates", action="store_true")
     parser.add_argument("--score-base", action="store_true")
@@ -969,6 +1019,12 @@ def main() -> None:
     parser.add_argument("--temperature", type=float, default=TEMPERATURE)
     parser.add_argument("--top-k", type=int, default=None)
     parser.add_argument("--top-p", type=float, default=TOP_P)
+    parser.add_argument("--min-p", type=float, default=0.0)
+    parser.add_argument(
+        "--server-logprobs-mode",
+        choices=("raw_logprobs", "processed_logprobs", "raw_logits", "processed_logits"),
+        help="authoritative logprobs_mode of an externally launched vLLM server",
+    )
     parser.add_argument("--prompt-variant", choices=PROMPT_VARIANTS, default="plain")
     parser.add_argument("--repair-words", type=int, choices=(0, 1, 2), default=0)
     parser.add_argument("--repair-sim", choices=("none", "strategy1"), default="none")
@@ -986,6 +1042,8 @@ def main() -> None:
         parser.error("--top-k must be positive")
     if not 0 < args.top_p <= 1:
         parser.error("--top-p must be greater than 0 and at most 1")
+    if not 0 <= args.min_p <= 1 or args.min_p in (float("inf"), float("-inf")):
+        parser.error("--min-p must be between 0 and 1")
     if not args.mix_weight >= 0 or args.mix_weight in (float("inf"), float("-inf")):
         parser.error("--mix-weight must be a finite non-negative number")
     if args.repair_max_steps < 0:

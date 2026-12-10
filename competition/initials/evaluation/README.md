@@ -37,12 +37,17 @@ The equivalent documented server launch is:
 vllm serve BASE_MODEL --revision a72c56a64fbff24246ca8ffb44e7e445c1d08631 \
   --tokenizer-revision a72c56a64fbff24246ca8ffb44e7e445c1d08631 \
   --host 127.0.0.1 --port 8000 \
-  --enable-lora --max-lora-rank 64 --lora-modules initials=/path/to/adapter
+  --enable-lora --max-lora-rank 64 --lora-modules initials=/path/to/adapter \
+  --logprobs-mode raw_logprobs
 ```
 
 Every request uses 8 draws, temperature 0.7, top-p 0.9, and `chat_template_kwargs={"enable_thinking": False}`. The token cap is row-dependent: `max(40, letter symbols + extra digit characters + 16)`, and each row's value is stored in `per-item.jsonl` while `summary.json` records the rule with the minimum, median and maximum used.
 
-Candidate scoring under the adapter is opt-in: it runs when `--rank` is not `freq` or when `--score-candidates` is passed (`--score-base` implies it). A candidate log-probability is the log-probability of the canonical candidate string exactly as it appears in `per-item.jsonl`, tokenized after the rendered prompt; it is not a sum over the draws that produced the candidate.
+Candidate scoring under the adapter is opt-in: it runs when `--rank` is `logprob`, `logprob-norm`, `freq-logprob` or `mix`, or when `--score-candidates` is passed (`--score-base` implies it). A candidate log-probability is the log-probability of the canonical candidate string exactly as it appears in `per-item.jsonl`, tokenized after the rendered prompt; it is not a sum over the draws that produced the candidate.
+
+`--rank seqlogprob` does not use that second pass. The sampling request asks for the sampled token ids and per-token log-probabilities, sums them for each draw, deduplicates draws by token ids, and log-sum-exps the distinct sequences that normalize to one candidate. The end-of-turn token is part of a sequence when generation stops on it. `per-item.jsonl` stores the result as `seqlogprob` and the distinct-sequence count as `sequence_count`. `--rank seqlogprob-mix` orders by `log(count / total) + mix_weight * seqlogprob`.
+
+These modes require vLLM's `raw_logprobs` mode, so raw model log-probabilities are still used when temperature, top-p, top-k or `--min-p` change sampling. The runner checks `/server_info` unless the mode is declared; because that is a vLLM development endpoint, an externally launched server can instead be declared with `--server-logprobs-mode raw_logprobs`. Any other logprobs mode is refused. `decode=regex` is refused with these modes because vLLM applies structured-output masks to the logits before the sampler computes raw log-probabilities. `--min-p` is also accepted as a sampler option.
 
 Wording and near-duplicate labels are recomputed row by row against the training files passed with `--training-file` (repeatable), and `panel-manifest.json` in the output directory records those files with their SHA-256 hashes, plus the recipe passed with `--training-recipe` or an explicit unknown-recipe note.
 

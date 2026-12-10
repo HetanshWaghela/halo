@@ -70,6 +70,7 @@ class ModalServeTest(unittest.TestCase):
         self.assertNotIn("--enable-lora", command)
         self.assertIn("--enable-auto-tool-choice", command)
         self.assertEqual("gemma4", command[command.index("--tool-call-parser") + 1])
+        self.assertEqual("raw_logprobs", command[command.index("--logprobs-mode") + 1])
 
     def test_adapter_server_command_keeps_required_lora_order(self):
         adapter = Path("/mnt/halo/checkpoints/abc123/initials-pilot-a/checkpoint-75")
@@ -324,9 +325,10 @@ class ModalServeTest(unittest.TestCase):
             row_limit=1000,
             wording="new",
             draws=32,
-            temperature=1.0,
+            temperature=1.2,
             top_k=40,
             top_p=0.8,
+            min_p=0.05,
             prompt_variant="instructed",
             repair_words=2,
             seed=17,
@@ -336,9 +338,10 @@ class ModalServeTest(unittest.TestCase):
         )
         self.assertEqual("17", command[command.index("--seed") + 1])
         self.assertEqual("32", command[command.index("--draws") + 1])
-        self.assertEqual("1", command[command.index("--temperature") + 1])
+        self.assertEqual("1.2", command[command.index("--temperature") + 1])
         self.assertEqual("40", command[command.index("--top-k") + 1])
         self.assertEqual("0.8", command[command.index("--top-p") + 1])
+        self.assertEqual("0.05", command[command.index("--min-p") + 1])
         self.assertEqual("instructed", command[command.index("--prompt-variant") + 1])
         self.assertEqual("2", command[command.index("--repair-words") + 1])
         self.assertEqual("filter", command[command.index("--decode") + 1])
@@ -352,22 +355,30 @@ class ModalServeTest(unittest.TestCase):
         self.assertEqual("8", command[command.index("--draws") + 1])
         self.assertEqual("0.7", command[command.index("--temperature") + 1])
         self.assertEqual("0.9", command[command.index("--top-p") + 1])
+        self.assertEqual("0", command[command.index("--min-p") + 1])
+        self.assertEqual("raw_logprobs", command[command.index("--server-logprobs-mode") + 1])
         self.assertEqual("plain", command[command.index("--prompt-variant") + 1])
         self.assertEqual("0", command[command.index("--repair-words") + 1])
         self.assertEqual("none", command[command.index("--repair-sim") + 1])
         self.assertEqual("0", command[command.index("--repair-max-steps") + 1])
         self.assertNotIn("--top-k", command)
 
+    def test_seqlogprob_rejects_regex_decode_in_validation(self):
+        options = modal_serve.EvaluationOptions(decode="regex", rank="seqlogprob")
+        with self.assertRaisesRegex(ValueError, "decode=regex"):
+            modal_serve.validate_evaluation_options(options)
+
     def test_result_tag_keeps_default_shape_and_separates_sweeps(self):
         spec = {"tag": "checkpoint-final"}
         default = modal_serve.EvaluationOptions()
         self.assertEqual("checkpoint-final", modal_serve.result_tag(spec, default))
-        sweep = modal_serve.EvaluationOptions(draws=32, temperature=1.0, top_k=40, top_p=0.8)
+        sweep = modal_serve.EvaluationOptions(draws=32, temperature=1.0, top_k=40, top_p=0.8, min_p=0.05)
         tag = modal_serve.result_tag(spec, sweep)
         self.assertIn("draws32", tag)
         self.assertIn("temperature1", tag)
         self.assertIn("topk40", tag)
         self.assertIn("topp0.8", tag)
+        self.assertIn("minp0.05", tag)
         self.assertIn("seed17", modal_serve.result_tag(spec, default, seed=17))
 
     def valid_grid_document(self):
@@ -383,6 +394,7 @@ class ModalServeTest(unittest.TestCase):
                     "temperature": 1.0,
                     "top-k": 40,
                     "top-p": 0.8,
+                    "min-p": 0.05,
                     "prompt-variant": "instructed",
                     "repair-words": 1,
                     "rank": "logprob-norm",
@@ -409,6 +421,7 @@ class ModalServeTest(unittest.TestCase):
         self.assertEqual(1.0, options["temperature"])
         self.assertEqual(40, options["top_k"])
         self.assertEqual(0.8, options["top_p"])
+        self.assertEqual(0.05, options["min_p"])
         self.assertEqual("instructed", options["prompt_variant"])
         self.assertEqual(1, options["repair_words"])
         self.assertEqual("logprob-norm", options["rank"])
@@ -429,6 +442,10 @@ class ModalServeTest(unittest.TestCase):
         document = self.valid_grid_document()
         document["runs"][0]["top-p"] = 1.5
         with self.assertRaisesRegex(ValueError, "top_p"):
+            modal_serve.parse_grid_document(document)
+        document = self.valid_grid_document()
+        document["runs"][0]["min-p"] = 1.5
+        with self.assertRaisesRegex(ValueError, "min_p"):
             modal_serve.parse_grid_document(document)
         document = self.valid_grid_document()
         document["runs"][0]["general"] = "yes"

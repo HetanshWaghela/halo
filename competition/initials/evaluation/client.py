@@ -43,18 +43,34 @@ class ChatClient:
             return list(pool.map(self.chat_completion, payloads))
 
 
-def completion_texts(response: dict[str, Any]) -> list[str]:
+def completion_choices(response: dict[str, Any]) -> list[Any]:
     choices = response.get("choices")
     if not isinstance(choices, list):
         raise RuntimeError("server response has no choices list")
-    texts: list[str] = []
-    for choice in choices:
-        message = choice.get("message", {}) if isinstance(choice, dict) else {}
-        content = message.get("content", "")
-        if isinstance(content, list):
-            content = "".join(str(part.get("text", "")) for part in content if isinstance(part, dict))
-        texts.append(str(content).strip())
-    return texts
+    return choices
+
+
+def completion_choice_text(choice: Any) -> str:
+    message = choice.get("message", {}) if isinstance(choice, dict) else {}
+    content = message.get("content", "")
+    if isinstance(content, list):
+        content = "".join(str(part.get("text", "")) for part in content if isinstance(part, dict))
+    return str(content).strip()
+
+
+def completion_texts(response: dict[str, Any]) -> list[str]:
+    return [completion_choice_text(choice) for choice in completion_choices(response)]
+
+
+def server_root(base_url: str) -> str:
+    base = base_url.rstrip("/")
+    if base.endswith("/v1/chat/completions"):
+        return base[: -len("/v1/chat/completions")]
+    if base.endswith("/chat/completions"):
+        return base[: -len("/chat/completions")]
+    if base.endswith("/v1"):
+        return base[: -len("/v1")]
+    return base
 
 
 def models_url(base_url: str) -> str:

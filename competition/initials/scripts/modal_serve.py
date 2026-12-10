@@ -33,7 +33,11 @@ from competition.initials.evaluation.panels import (  # noqa: E402
     training_texts_from_files,
 )
 from competition.initials.evaluation.paper_noise import apply_paper_noise  # noqa: E402
-from competition.initials.evaluation.rerank import DEFAULT_MIX_WEIGHT, parse_rank_mode  # noqa: E402
+from competition.initials.evaluation.rerank import (  # noqa: E402
+    DEFAULT_MIX_WEIGHT,
+    parse_rank_mode,
+    validate_rank_decode,
+)
 from competition.initials.evaluation.server import free_port  # noqa: E402
 from competition.initials.scripts import pick_checkpoint  # noqa: E402
 
@@ -125,6 +129,7 @@ GRID_PASS_THROUGH = {
     "temperature": "temperature",
     "top-k": "top_k",
     "top-p": "top_p",
+    "min-p": "min_p",
     "prompt-variant": "prompt_variant",
     "repair-words": "repair_words",
     "rank": "rank",
@@ -146,6 +151,7 @@ class EvaluationOptions:
     temperature: float = 0.7
     top_k: int = 0
     top_p: float = 0.9
+    min_p: float = 0.0
     prompt_variant: str = "plain"
     repair_words: int = 0
     rank: str = "freq"
@@ -182,11 +188,16 @@ def validate_evaluation_options(options: EvaluationOptions) -> EvaluationOptions
         raise ValueError("top_p must be a number")
     if not 0.0 < float(options.top_p) <= 1.0:
         raise ValueError("top_p must be greater than 0 and at most 1")
+    if not isinstance(options.min_p, int | float) or isinstance(options.min_p, bool):
+        raise ValueError("min_p must be a number")
+    if not math.isfinite(float(options.min_p)) or not 0.0 <= float(options.min_p) <= 1.0:
+        raise ValueError("min_p must be between 0 and 1")
     if options.prompt_variant not in {"plain", "instructed"}:
         raise ValueError("prompt_variant must be plain or instructed")
     if options.repair_words not in {0, 1, 2}:
         raise ValueError("repair_words must be 0, 1 or 2")
     parse_rank_mode(options.rank)
+    validate_rank_decode(options.rank, options.decode)
     if not isinstance(options.mix_weight, int | float) or isinstance(options.mix_weight, bool):
         raise ValueError("mix_weight must be a number")
     if not math.isfinite(float(options.mix_weight)) or float(options.mix_weight) < 0:
@@ -226,6 +237,8 @@ def result_tag(spec: dict[str, Any], options: EvaluationOptions, seed: int = SEE
         parts.append(f"topk{options.top_k}")
     if float(options.top_p) != 0.9:
         parts.append(f"topp{number_tag(float(options.top_p))}")
+    if float(options.min_p):
+        parts.append(f"minp{number_tag(float(options.min_p))}")
     if options.prompt_variant != "plain":
         parts.append(f"prompt-{options.prompt_variant}")
     if options.repair_words:
@@ -649,7 +662,13 @@ def vllm_launch_command(
             str(supported_lora_rank(max_lora_rank)),
         ]
         command += ["--max-loras", str(len(adapters))]
-    command += ["--enable-auto-tool-choice", "--tool-call-parser", "gemma4"]
+    command += [
+        "--enable-auto-tool-choice",
+        "--tool-call-parser",
+        "gemma4",
+        "--logprobs-mode",
+        "raw_logprobs",
+    ]
     return command
 
 
@@ -1043,6 +1062,7 @@ def evaluation_command(
     temperature: float = 0.7,
     top_k: int = 0,
     top_p: float = 0.9,
+    min_p: float = 0.0,
     prompt_variant: str = "plain",
     repair_words: int = 0,
     repair_sim: str = "none",
@@ -1092,6 +1112,7 @@ def evaluation_command(
             temperature=temperature,
             top_k=top_k,
             top_p=top_p,
+            min_p=min_p,
             prompt_variant=prompt_variant,
             repair_words=repair_words,
             rank=rank,
@@ -1113,6 +1134,10 @@ def evaluation_command(
         number_tag(float(options.temperature)),
         "--top-p",
         number_tag(float(options.top_p)),
+        "--min-p",
+        number_tag(float(options.min_p)),
+        "--server-logprobs-mode",
+        "raw_logprobs",
         "--prompt-variant",
         options.prompt_variant,
         "--repair-words",
@@ -1404,6 +1429,7 @@ def run_evaluation_panels(
                 temperature=float(options.temperature),
                 top_k=options.top_k,
                 top_p=float(options.top_p),
+                min_p=float(options.min_p),
                 prompt_variant=options.prompt_variant,
                 repair_words=options.repair_words,
                 repair_sim=options.repair_sim,
@@ -1481,6 +1507,7 @@ def evaluation_document(
         "temperature": float(options.temperature),
         "top_k": options.top_k,
         "top_p": float(options.top_p),
+        "min_p": float(options.min_p),
         "prompt_variant": options.prompt_variant,
         "repair_words": options.repair_words,
         "rank": options.rank,
@@ -1688,6 +1715,7 @@ def evaluate(
     temperature: float = 0.7,
     top_k: int = 0,
     top_p: float = 0.9,
+    min_p: float = 0.0,
     prompt_variant: str = "plain",
     repair_words: int = 0,
     repair_sim: str = "none",
@@ -1709,6 +1737,7 @@ def evaluate(
             temperature=temperature,
             top_k=top_k,
             top_p=top_p,
+            min_p=min_p,
             prompt_variant=prompt_variant,
             repair_words=repair_words,
             repair_sim=repair_sim,
@@ -2053,6 +2082,7 @@ def main(
     temperature: float = 0.7,
     top_k: int = 0,
     top_p: float = 0.9,
+    min_p: float = 0.0,
     prompt_variant: str = "plain",
     repair_words: int = 0,
     grid: str = "",
@@ -2075,6 +2105,7 @@ def main(
             temperature=temperature,
             top_k=top_k,
             top_p=top_p,
+            min_p=min_p,
             prompt_variant=prompt_variant,
             repair_words=repair_words,
         )

@@ -12,15 +12,26 @@ from .scoring import rank_draws
 from .text_units import normalize_words
 
 RANK_MODES = ("freq", "logprob", "logprob-norm", "freq-logprob", "mix")
+SECOND_PASS_RANK_MODES = ("logprob", "logprob-norm", "freq-logprob", "mix")
+SEQLOGPROB_RANK_MODES = ("seqlogprob", "seqlogprob-mix")
+RUN_RANK_MODES = (*RANK_MODES, *SEQLOGPROB_RANK_MODES)
 DEFAULT_MIX_WEIGHT = 1.0
 SCORE_BATCH_SIZE = 32
 SCORING_SEED = 42
 
 
 def parse_rank_mode(value: str) -> str:
-    if value not in RANK_MODES:
-        raise ValueError(f"rank must be one of {RANK_MODES}, got {value!r}")
+    if value not in RUN_RANK_MODES:
+        raise ValueError(f"rank must be one of {RUN_RANK_MODES}, got {value!r}")
     return value
+
+
+def validate_rank_decode(rank: str, decode: str) -> None:
+    if rank in SEQLOGPROB_RANK_MODES and decode == "regex":
+        raise ValueError(
+            "seqlogprob requires raw model log-probabilities; "
+            "decode=regex applies structured-output masks before vLLM computes them"
+        )
 
 
 def candidates_from_draws(draws: list[str], letters: str) -> list[dict[str, Any]]:
@@ -54,6 +65,13 @@ def _normalized_score(candidate: dict[str, Any]) -> float:
     return float(candidate.get("logprob", 0.0)) / tokens
 
 
+def _sequence_score(candidate: dict[str, Any]) -> float:
+    value = candidate.get("seqlogprob")
+    if not isinstance(value, int | float) or not math.isfinite(float(value)):
+        return float("-inf")
+    return float(value)
+
+
 def rank_candidates(candidates: list[dict[str, Any]], mode: str, mix_weight: float) -> list[dict[str, Any]]:
     parse_rank_mode(mode)
     rows = []
@@ -74,6 +92,17 @@ def rank_candidates(candidates: list[dict[str, Any]], mode: str, mix_weight: flo
         rows.sort(key=lambda row: (-_normalized_score(row), -int(row["count"]), *ties(row)))
     elif mode == "freq-logprob":
         rows.sort(key=lambda row: (-int(row["count"]), -float(row["logprob"]), *ties(row)))
+    elif mode == "seqlogprob":
+        rows.sort(key=lambda row: (-_sequence_score(row), -int(row["count"]), *ties(row)))
+    elif mode == "seqlogprob-mix":
+        total = sum(int(row["count"]) for row in rows)
+        rows.sort(
+            key=lambda row: (
+                -(math.log(int(row["count"]) / total) + mix_weight * _sequence_score(row)),
+                -int(row["count"]),
+                *ties(row),
+            )
+        )
     else:
         rows.sort(
             key=lambda row: (

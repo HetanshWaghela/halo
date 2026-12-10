@@ -44,6 +44,7 @@ def args_for(root: Path, items: Path, port: int, **overrides) -> argparse.Namesp
         "temperature": 0.7,
         "top_k": None,
         "top_p": 0.9,
+        "min_p": 0.0,
         "prompt_variant": "plain",
         "repair_words": 0,
     }
@@ -79,17 +80,19 @@ class ProtocolTest(unittest.TestCase):
             items = self.write_items(root, [row_for("I have to go to the bathroom.", "i h t g t t b")])
             with Handler.state.lock:
                 Handler.state.requests.clear()
-            summary = run(args_for(root, items, port, draws=4, temperature=0.2, top_k=7, top_p=0.5))
+            summary = run(args_for(root, items, port, draws=4, temperature=1.2, top_k=7, top_p=0.5, min_p=0.05))
             with Handler.state.lock:
                 payload = dict(Handler.state.requests[-1])
             self.assertEqual(4, payload["n"])
-            self.assertEqual(0.2, payload["temperature"])
+            self.assertEqual(1.2, payload["temperature"])
             self.assertEqual(7, payload["top_k"])
             self.assertEqual(0.5, payload["top_p"])
+            self.assertEqual(0.05, payload["min_p"])
             self.assertEqual(4, summary["sampler"]["draws"])
-            self.assertEqual(0.2, summary["sampler"]["temperature"])
+            self.assertEqual(1.2, summary["sampler"]["temperature"])
             self.assertEqual(7, summary["sampler"]["top_k"])
             self.assertEqual(0.5, summary["sampler"]["top_p"])
+            self.assertEqual(0.05, summary["sampler"]["min_p"])
             self.assertEqual(4, summary["decode"]["draws"])
 
     def test_large_draw_count_uses_one_request_when_server_allows(self) -> None:
@@ -128,6 +131,7 @@ class ProtocolTest(unittest.TestCase):
             self.assertEqual("user", payload["messages"][0]["role"])
             self.assertNotIn("Write the full sentence", payload["messages"][0]["content"])
             self.assertNotIn("top_k", payload)
+            self.assertNotIn("min_p", payload)
             self.assertEqual(8, payload["n"])
             self.assertEqual(0.7, payload["temperature"])
             self.assertEqual(0.9, payload["top_p"])
