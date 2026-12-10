@@ -89,8 +89,9 @@ def select_rows(rows: list[dict[str, Any]], selection: str, limit: int, seed: in
 def load_peft_model(args: argparse.Namespace) -> tuple[Any, Any]:
     tokenizer = AutoTokenizer.from_pretrained(args.base_model, revision=args.revision)
     kwargs: dict[str, Any] = {"revision": args.revision, "dtype": torch.bfloat16}
-    if torch.cuda.is_available() and args.device != "cpu":
-        kwargs["device_map"] = args.device
+    device = torch.device(args.device)
+    if torch.cuda.is_available() and device.type == "cuda":
+        kwargs["device_map"] = {"": device.index if device.index is not None else 0}
     base = AutoModelForImageTextToText.from_pretrained(args.base_model, **kwargs)
     if args.adapter:
         from peft import PeftModel  # noqa: PLC0415 - only needed when an adapter is requested
@@ -98,8 +99,8 @@ def load_peft_model(args: argparse.Namespace) -> tuple[Any, Any]:
         model = PeftModel.from_pretrained(base, str(args.adapter))
     else:
         model = base
-    if args.device == "cpu":
-        model = model.to(torch.device("cpu"))
+    if device.type == "cpu":
+        model = model.to(device)
     model.eval()
     return tokenizer, model
 

@@ -210,6 +210,33 @@ class BeamSearchTest(unittest.TestCase):
         for row in result:
             self.assertAlmostEqual(sequence_logprob(model, self.prompt, row.token_ids), row.logprob, delta=1e-4)
 
+    def test_end_turn_token_is_scored_and_returned_once(self) -> None:
+        result = constrained_beam_search(self.model, self.tokenizer, self.prompt, "a c", 8, 6, fsa=self.fsa)
+        self.assertGreater(len(result), 0)
+        for row in result:
+            self.assertEqual(self.fsa.end_token_id, row.token_ids[-1])
+            self.assertNotIn(self.fsa.end_token_id, row.token_ids[:-1])
+            without_end = sequence_logprob(self.model, self.prompt, row.token_ids[:-1])
+            self.assertNotAlmostEqual(without_end, row.logprob, delta=1e-5)
+
+    def test_scores_are_not_renormalized_over_allowed_tokens(self) -> None:
+        result = constrained_beam_search(self.model, self.tokenizer, self.prompt, "a c", 8, 6, fsa=self.fsa)
+        self.assertGreater(len(result), 0)
+        row = result[0]
+        ids = torch.tensor([self.prompt + list(row.token_ids)], dtype=torch.long)
+        with torch.inference_mode():
+            logprobs = torch.log_softmax(self.model(input_ids=ids, use_cache=False).logits[0].float(), dim=-1)
+        state = self.fsa.start("a c")
+        normalized = 0.0
+        for offset, token_id in enumerate(row.token_ids):
+            position = len(self.prompt) + offset - 1
+            allowed = torch.tensor(self.fsa.allowed(state), dtype=torch.long)
+            normalized += float((logprobs[position, token_id] - torch.logsumexp(logprobs[position, allowed], dim=0)).item())
+            state = self.fsa.advance(state, token_id)
+        self.assertTrue(self.fsa.accepting(state))
+        self.assertAlmostEqual(sequence_logprob(self.model, self.prompt, row.token_ids), row.logprob, delta=1e-4)
+        self.assertNotAlmostEqual(normalized, row.logprob, delta=1e-4)
+
     def test_results_are_deduplicated_by_normalized_words(self) -> None:
         result = constrained_beam_search(self.model, self.tokenizer, self.prompt, "a c", 32, 6, fsa=self.fsa)
         keys = [row.text.lower().replace(".", " ").replace("!", " ") for row in result]

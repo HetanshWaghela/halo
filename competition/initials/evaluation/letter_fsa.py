@@ -378,7 +378,7 @@ class LetterFSA:
             if progress is None:
                 return None
             return replace(state, phase=ALPHA, progress=progress)
-        if _is_mark(char) or kind != "other" or char != program.symbols[state.index]:
+        if kind != "other" or char != program.symbols[state.index]:
             return None
         return replace(state, index=state.index + 1, progress=0, tail=0)
 

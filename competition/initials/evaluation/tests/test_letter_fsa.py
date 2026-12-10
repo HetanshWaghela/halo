@@ -36,6 +36,8 @@ class TinyTokenizer:
             "<0xE3>",
             "<0x90>",
             "<0x82>",
+            "-",
+            "\u0301",
         ]
         self.ids = {token: index for index, token in enumerate(self.tokens)}
         self.all_special_ids = [0, 1, 2, 3]
@@ -126,6 +128,20 @@ class LetterFSATest(unittest.TestCase):
         invalid = self.run_tokens("i", ["I", " ", ".", " ", ".", "<turn|>"])
         self.assertTrue(self.fsa.accepting(valid))
         self.assertIsNone(invalid)
+
+    def test_hyphen_is_a_required_mid_sentence_symbol(self) -> None:
+        state = self.run_tokens("i - r", ["I", " ", "-", "▁ready", "<turn|>"])
+        self.assertTrue(self.fsa.accepting(state))
+        missing = self.run_tokens("i - r", ["I", "▁ready", "<turn|>"])
+        self.assertIsNone(missing)
+
+    def test_leading_space_is_skipped_before_the_first_symbol(self) -> None:
+        state = self.run_tokens("i r", [" ", "I", "▁ready", "<turn|>"])
+        self.assertTrue(self.fsa.accepting(state))
+
+    def test_standalone_combining_mark_can_be_a_required_symbol(self) -> None:
+        state = self.run_tokens("\u0301 i", ["\u0301", "I", "<turn|>"])
+        self.assertTrue(self.fsa.accepting(state))
 
     def test_allowed_contains_end_only_when_finished_text_is_complete(self) -> None:
         state = self.run_tokens("i m r", ["I", "'", "m", "▁ready"])
