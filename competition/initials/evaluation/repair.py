@@ -152,6 +152,7 @@ def simulate_strategy1(
     matches,
     k: int,
     max_steps: int,
+    exact_slots: bool = False,
 ) -> dict:
     """Simulate SpeakFaster Strategy 1 with letter-at-a-time keyword spelling.
 
@@ -206,7 +207,13 @@ def simulate_strategy1(
         revealed[active_index] = active_word[:active_length]
         spelled_letters = letters_with_spelled_words(letters, revealed)
         presses += 1
-        ranked = list(query(spelled_letters) or [])
+        if exact_slots:
+            locked = set(completed)
+            if active_length >= len(active_word):
+                locked.add(active_index)
+            ranked = list(query(spelled_letters, locked) or [])
+        else:
+            ranked = list(query(spelled_letters) or [])
         found = hit(ranked)
         steps.append(
             {

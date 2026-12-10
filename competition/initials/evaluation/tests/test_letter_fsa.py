@@ -38,6 +38,9 @@ class TinyTokenizer:
             "<0x82>",
             "-",
             "\u0301",
+            "Johnny",
+            "Jo",
+            "▁is",
         ]
         self.ids = {token: index for index, token in enumerate(self.tokens)}
         self.all_special_ids = [0, 1, 2, 3]
@@ -62,8 +65,8 @@ class LetterFSATest(unittest.TestCase):
         self.fsa = LetterFSA(self.tokenizer)
         self.ids = {token: index for index, token in enumerate(self.tokenizer.tokens)}
 
-    def run_tokens(self, letters: str, tokens: list[str]):
-        state = self.fsa.start(letters)
+    def run_tokens(self, letters: str, tokens: list[str], state=None):
+        state = state or self.fsa.start(letters)
         for token in tokens:
             state = self.fsa.advance(state, self.ids[token])
             if state is None:
@@ -128,6 +131,17 @@ class LetterFSATest(unittest.TestCase):
         invalid = self.run_tokens("i", ["I", " ", ".", " ", ".", "<turn|>"])
         self.assertTrue(self.fsa.accepting(valid))
         self.assertIsNone(invalid)
+
+    def test_exact_word_slot_rejects_a_longer_completion(self) -> None:
+        prefix_state = self.fsa.start("jo i")
+        prefix_state = self.run_tokens("jo i", ["Johnny", "▁is", "<turn|>"], state=prefix_state)
+        self.assertTrue(self.fsa.accepting(prefix_state))
+        exact_state = self.fsa.start("jo i", exact_slots={0})
+        exact_state = self.run_tokens("jo i", ["Johnny", "▁is", "<turn|>"], state=exact_state)
+        self.assertIsNone(exact_state)
+        exact_state = self.fsa.start("jo i", exact_slots={0})
+        exact_state = self.run_tokens("jo i", ["Jo", "▁is", "<turn|>"], state=exact_state)
+        self.assertTrue(self.fsa.accepting(exact_state))
 
     def test_hyphen_is_a_required_mid_sentence_symbol(self) -> None:
         state = self.run_tokens("i - r", ["I", " ", "-", "▁ready", "<turn|>"])

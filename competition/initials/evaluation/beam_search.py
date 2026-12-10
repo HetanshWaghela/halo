@@ -259,6 +259,7 @@ def constrained_beam_search(
     fsa: LetterFSA | None = None,
     device: torch.device | str | None = None,
     return_stats: bool = False,
+    exact_slots: set[int] | frozenset[int] | None = None,
 ) -> list[BeamCandidate] | tuple[list[BeamCandidate], dict[str, int]]:
     """Search letter-valid completions without renormalizing model probabilities.
 
@@ -295,7 +296,7 @@ def constrained_beam_search(
         if past is None:
             raise RuntimeError("model did not return past_key_values; KV cache support is required")
         logprobs = _raw_logprobs(outputs.logits[:, -1, :])
-        active = [_Beam(token_ids=(), logprob=0.0, state=fsa.start(letters))]
+        active = [_Beam(token_ids=(), logprob=0.0, state=fsa.start(letters, exact_slots=exact_slots))]
         finished: list[_Expansion] = []
         finished_best: dict[str, float] = {}
 

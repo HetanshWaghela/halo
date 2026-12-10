@@ -53,7 +53,7 @@ def _symbol_kind(symbol: str) -> str:
 class _LetterProgram:
     """The immutable letter sequence against which states are interpreted."""
 
-    def __init__(self, letters: str, owner: "LetterFSA") -> None:
+    def __init__(self, letters: str, owner: "LetterFSA", exact_slots: set[int] | None = None) -> None:
         symbols = letters.split()
         if not symbols:
             raise ValueError("letters must contain at least one symbol")
@@ -64,6 +64,13 @@ class _LetterProgram:
             len(symbol) > 1 and kind == "alpha" for symbol, kind in zip(symbols, self.kinds, strict=True)
         )
         self.alpha_keys = tuple(symbol.casefold() if self.slots_mode else symbol for symbol in symbols)
+        self.exact_slots = frozenset(exact_slots or ())
+        unknown = sorted(index for index in self.exact_slots if index < 0 or index >= len(symbols))
+        if unknown:
+            raise ValueError(f"exact slot indices out of range: {unknown}")
+        nonalpha = sorted(index for index in self.exact_slots if self.kinds[index] != "alpha")
+        if nonalpha:
+            raise ValueError(f"exact slot indices must be alphabetic word slots: {nonalpha}")
         self.owner = owner
 
 
@@ -179,9 +186,9 @@ class LetterFSA:
         forked._allowed = {}
         return forked
 
-    def start(self, letters: str) -> LetterState:
+    def start(self, letters: str, exact_slots: set[int] | frozenset[int] | None = None) -> LetterState:
         """Return the initial state for one spaced letter string."""
-        return LetterState(program=_LetterProgram(letters, self), index=0)
+        return LetterState(program=_LetterProgram(letters, self, set(exact_slots or ())), index=0)
 
     def accepting(self, state: LetterState | None) -> bool:
         """Return whether the end-of-turn token has completed a valid sentence."""
@@ -287,14 +294,17 @@ class LetterFSA:
     def _advance_alpha_piece(self, state: LetterState, text: str, leading_space: bool) -> LetterState | None:
         if not leading_space and state.phase == ALPHA:
             key = state.program.alpha_keys[state.index]
+            exact = state.index in state.program.exact_slots
             progress = state.progress
             if progress >= len(key):
-                return state
+                return None if exact else state
             for char in text:
+                if exact and progress >= len(key):
+                    return None
                 progress = self._alpha_progress(state.program, state.index, char, progress)
                 if progress is None:
                     return None
-                if progress >= len(key):
+                if progress >= len(key) and not exact:
                     break
             return replace(state, progress=progress)
 
@@ -305,11 +315,14 @@ class LetterFSA:
             return None
         progress = 0
         key = current.program.alpha_keys[current.index]
+        exact = current.index in current.program.exact_slots
         for char in text:
+            if exact and progress >= len(key):
+                return None
             progress = self._alpha_progress(current.program, current.index, char, progress)
             if progress is None:
                 return None
-            if progress >= len(key):
+            if progress >= len(key) and not exact:
                 break
         return replace(current, phase=ALPHA, progress=progress)
 
@@ -400,7 +413,7 @@ class LetterFSA:
         program = state.program
         key = program.alpha_keys[state.index]
         if state.progress >= len(key):
-            return state
+            return None if state.index in program.exact_slots else state
         progress = self._alpha_progress(program, state.index, char, state.progress)
         if progress is None:
             return None

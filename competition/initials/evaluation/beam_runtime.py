@@ -97,6 +97,7 @@ def beam_request(
     session: BeamSession,
     options: BeamOptions,
     examples: list[dict[str, str]],
+    exact_slots: set[int] | frozenset[int] | None = None,
 ) -> dict[str, Any]:
     started = time.monotonic()
     ids = beam_prompt_ids(session.tokenizer, prompt, options.prompt_variant, examples)
@@ -111,6 +112,7 @@ def beam_request(
         fsa=session.fsa,
         device=session.device,
         return_stats=True,
+        exact_slots=exact_slots,
     )
     base_logprobs = None
     base_info: dict[str, Any] = {"requests": 0, "candidates": 0, "wall_seconds": 0.0}
@@ -178,21 +180,29 @@ def add_strategy1_repair_sim(
 ) -> None:
     initial_texts = [str(entry["text"]) for entry in initial_ranked]
     runs = {}
-    response_cache: dict[str, list[str]] = {}
+    response_cache: dict[tuple[str, tuple[int, ...]], list[str]] = {}
     cache_stats = {"hits": 0, "misses": 0}
     for k in (3, 5):
         calls = [0]
 
-        def query(spelled_letters: str, k: int = k, calls: list[int] = calls) -> list[str]:
-            if spelled_letters in response_cache:
+        def query(
+            spelled_letters: str,
+            locked_slots: set[int] | None = None,
+            k: int = k,
+            calls: list[int] = calls,
+        ) -> list[str]:
+            cache_key = (spelled_letters, tuple(sorted(locked_slots or ())))
+            if cache_key in response_cache:
                 cache_stats["hits"] += 1
-                return list(response_cache[spelled_letters])
+                return list(response_cache[cache_key])
             calls[0] += 1
             cache_stats["misses"] += 1
             repair_prompt = replace_prompt_letters(row["prompt"], spelled_letters)
-            response = beam_request(row, repair_prompt, spelled_letters, session, options, examples)
+            response = beam_request(
+                row, repair_prompt, spelled_letters, session, options, examples, exact_slots=locked_slots
+            )
             ranked_texts = [str(entry["text"]) for entry in response["ranked"]]
-            response_cache[spelled_letters] = ranked_texts
+            response_cache[cache_key] = ranked_texts
             return list(ranked_texts)
 
         runs[f"top{k}"] = simulate_strategy1(
@@ -203,6 +213,7 @@ def add_strategy1_repair_sim(
             lambda target, candidate: normalize_words(target) == normalize_words(candidate),
             k,
             max_steps,
+            exact_slots=True,
         )
     item["repair_sim"] = {
         "strategy": "strategy1",
@@ -276,7 +287,9 @@ def generate_beam_item(
             revealed[wrong.index] = wrong.word
             repair_letters = letters_with_spelled_words(row["letters"], revealed)
             repair_prompt = replace_prompt_letters(row["prompt"], repair_letters)
-            repaired = beam_request(row, repair_prompt, repair_letters, session, options, examples)
+            repaired = beam_request(
+                row, repair_prompt, repair_letters, session, options, examples, exact_slots=set(revealed)
+            )
             current_ranked = repaired["ranked"]
             rounds.append(
                 {

@@ -132,7 +132,7 @@ class BeamRuntimeTest(unittest.TestCase):
         row = fixture_row()
         calls = []
 
-        def fake_beam_request(row, prompt, constraint_letters, session, options, examples):
+        def fake_beam_request(row, prompt, constraint_letters, session, options, examples, exact_slots=None):
             calls.append(constraint_letters)
             return fake_result(constraint_letters)
 
@@ -148,7 +148,7 @@ class BeamRuntimeTest(unittest.TestCase):
         row = fixture_row()
         calls = []
 
-        def fake_beam_request(row, prompt, constraint_letters, session, options, examples):
+        def fake_beam_request(row, prompt, constraint_letters, session, options, examples, exact_slots=None):
             calls.append(constraint_letters)
             return fake_result(constraint_letters)
 
@@ -198,7 +198,7 @@ class BeamRuntimeTest(unittest.TestCase):
             panel = modal_serve.panel_input("dev", root, root)
             output = root / "out"
 
-            def fake_beam_request(row, prompt, constraint_letters, session, options, examples):
+            def fake_beam_request(row, prompt, constraint_letters, session, options, examples, exact_slots=None):
                 return fake_result(constraint_letters, initial_hit=True)
 
             session = type("Session", (), {"system": "test-system"})()
