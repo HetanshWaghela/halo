@@ -288,8 +288,8 @@ def rule_instruction(check: dict[str, Any], rng: Any) -> str:
         count = int(check["num_bullets"])
         return rng.choice(
             (
-                f"Use exactly {count} markdown bullet lines, each beginning with '- '.",
-                f"Format the substance as {count} hyphen bullets, no more and no fewer.",
+                f"Use exactly {count} markdown bullet lines.",
+                f"Format the substance as {count} markdown bullets, no more and no fewer.",
                 f"Include exactly {count} lines that start as markdown bullets.",
             )
         )
