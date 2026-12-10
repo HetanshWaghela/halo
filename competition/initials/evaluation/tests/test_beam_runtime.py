@@ -131,15 +131,18 @@ class BeamRuntimeTest(unittest.TestCase):
     def test_word_repair_reruns_search_under_the_full_word_constraint(self):
         row = fixture_row()
         calls = []
+        locked = []
 
         def fake_beam_request(row, prompt, constraint_letters, session, options, examples, exact_slots=None):
             calls.append(constraint_letters)
+            locked.append(exact_slots)
             return fake_result(constraint_letters)
 
         session = type("Session", (), {"system": "test-system"})()
         with patch.object(beam_runtime, "beam_request", fake_beam_request):
             item = beam_runtime.generate_beam_item(row, session, 42, BeamOptions(repair_words=1), [])
         self.assertEqual(["i n c", "i need c"], calls)
+        self.assertEqual([None, {1}], locked)
         self.assertEqual("need", item["repair"]["rounds"][0]["word"])
         self.assertEqual("I need coffee.", item["ranked"][0]["text"])
         self.assertTrue(item["scores"]["exact_words@1"])

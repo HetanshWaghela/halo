@@ -342,6 +342,8 @@ def write_beam_panel_output(
     processed_manifest_sha256: str,
     input_sha256: str,
     input_rows: int,
+    row_limit: int | None,
+    wording: str,
 ) -> dict[str, Any]:
     output_dir.mkdir(parents=True, exist_ok=True)
     panel_manifest = write_panel_manifest(
@@ -356,8 +358,13 @@ def write_beam_panel_output(
         data_version,
         processed_manifest_sha256,
     )
+    raw_items = []
+    for item in items:
+        raw_item = dict(item)
+        raw_item.pop("scores", None)
+        raw_items.append(raw_item)
     raw_path = output_dir / "per-item.jsonl"
-    write_jsonl(raw_path, items)
+    write_jsonl(raw_path, raw_items)
     scored_path = output_dir / "scored-items.jsonl"
     write_jsonl(scored_path, items)
     sampler = _sampler(seed, 0, 1.0, 1.0, None, 0.0)
@@ -380,7 +387,7 @@ def write_beam_panel_output(
         "model": session.system,
         "seed": seed,
         "input": {"path": str(panel["path"]), "sha256": input_sha256, "rows": len(rows)},
-        "selection": {"wording": "all", "max_items": len(rows) if len(rows) != input_rows else None},
+        "selection": {"wording": wording or "all", "max_items": row_limit},
         "training_labels": {
             "recipe": panel_manifest["recipe"],
             "files": panel_manifest["training_files"],
@@ -468,4 +475,6 @@ def evaluate_beam_panel(
         processed_manifest_sha256,
         input_sha256,
         len(all_rows),
+        row_limit,
+        wording,
     )
