@@ -62,6 +62,25 @@ class CooldownMixTest(unittest.TestCase):
             self.assertEqual(6, result["output"]["rows"])
             self.assertTrue(result["manifest"].is_file())
 
+    def test_ratio_interleaving_places_one_replay_before_each_typing_block(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            rows = [typing_row(index) for index in range(8)]
+            replay_rows = [replay_row(index) for index in range(8)]
+            train, replay = self.write_inputs(root, rows, replay_rows)
+            output = root / "cooldown-ratio.jsonl"
+
+            result = build_cooldown_mix(train, replay, output, rows_per_class=2, seed=42, typing_rows_per_replay=3)
+
+            mixed = read_jsonl(output)
+            kinds = ["replay" if row["id"].startswith("replay-") else "typing" for row in mixed]
+            self.assertEqual(["replay", "typing", "typing", "typing"] * 2, kinds)
+            self.assertEqual(8, len(mixed))
+            self.assertEqual(3, result["typing_rows_per_replay"])
+            self.assertEqual(2, result["replay_rows_requested"])
+            self.assertEqual(6, result["typing_rows_requested"])
+            self.assertEqual("replay,typing,typing,typing", result["selection"]["interleaving"])
+
     def test_selection_is_deterministic_under_input_permutation(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -121,9 +140,11 @@ class CooldownMixTest(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "share a row id"):
                 build_cooldown_mix(train, replay, root / "out.jsonl", rows_per_class=1, seed=42)
 
-    def test_interleave_requires_equal_lengths(self):
-        with self.assertRaisesRegex(ValueError, "same length"):
+    def test_interleave_validates_ratio_lengths(self):
+        with self.assertRaisesRegex(ValueError, "times typing_rows_per_replay"):
             interleave([replay_row(1)], [])
+        with self.assertRaisesRegex(ValueError, "positive"):
+            interleave([replay_row(1)], [typing_row(1)], 0)
 
 
 if __name__ == "__main__":
