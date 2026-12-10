@@ -77,6 +77,16 @@ class ValidationSetsTest(unittest.TestCase):
         self.assertEqual(primary_rejection_reason(empty, test_texts, variants, index), "empty_context")
         copied = row("personachat", "d1", 1, "I am fine.", (("A", "i am fine"),))
         self.assertEqual(primary_rejection_reason(copied, test_texts, variants, index), "target_copies_context")
+        copied_part = row(
+            "personachat",
+            "d1",
+            1,
+            "copy this phrase exactly",
+            (("A", "well copy this phrase exactly please"),),
+        )
+        self.assertEqual(primary_rejection_reason(copied_part, test_texts, variants, index), "target_copies_context")
+        short_answer = row("personachat", "d1", 1, "yes", (("A", "yes we can"),))
+        self.assertIsNone(primary_rejection_reason(short_answer, test_texts, variants, index))
         exact = row("personachat", "d1", 1, "Exact panel target!")
         self.assertEqual(primary_rejection_reason(exact, test_texts, variants, index), "test_panel_exact_target")
         near = row("personachat", "d1", 1, "please book a table for two people tonight now")

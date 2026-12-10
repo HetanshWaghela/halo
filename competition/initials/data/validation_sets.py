@@ -129,6 +129,14 @@ def load_ceiling_row_ids(paths: list[Path]) -> tuple[set[str], dict[str, str]]:
     return row_ids, file_hashes
 
 
+def contains_word_sequence(text: str, phrase: str) -> bool:
+    words = text.split()
+    needle = phrase.split()
+    if not needle or len(needle) > len(words):
+        return False
+    return any(words[index : index + len(needle)] == needle for index in range(len(words) - len(needle) + 1))
+
+
 def primary_rejection_reason(
     row: V2Seed,
     test_texts: set[str],
@@ -140,7 +148,12 @@ def primary_rejection_reason(
     if not row.history:
         return "empty_context"
     normalized_target = normalize_words(row.target)
-    if normalized_target and any(normalized_target == normalize_words(text) for _, text in row.history):
+    target_words = len(normalized_target.split())
+    context_texts = [normalize_words(text) for _, text in row.history]
+    if normalized_target and any(
+        normalized_target == context or (target_words > 1 and contains_word_sequence(context, normalized_target))
+        for context in context_texts
+    ):
         return "target_copies_context"
     _wording, near = wording_label(row.target, test_texts, test_variants, test_index)
     if normalized_target in test_texts:
