@@ -86,6 +86,7 @@ class SlipLetterFSATest(unittest.TestCase):
     def test_exact_word_slots_do_not_use_slip(self):
         self.assertFalse(slip_supported("can i", {0}))
         self.assertFalse(slip_supported("ca i"))
+        self.assertTrue(slip_supported("a 20 c"))
 
 
 class SlipMergeTest(unittest.TestCase):

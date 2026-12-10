@@ -53,6 +53,14 @@ def _is_letter(char: str) -> bool:
     return bool(char) and unicodedata.category(char).startswith("L")
 
 
+def _is_mark(char: str) -> bool:
+    return bool(char) and unicodedata.category(char).startswith("M")
+
+
+def _spelled_alpha_slot(symbol: str) -> bool:
+    return len(symbol) > 1 and _is_letter(symbol[0]) and all(_is_letter(char) or _is_mark(char) for char in symbol)
+
+
 def _single_letter(symbol: str) -> bool:
     return len(symbol) == 1 and _is_letter(symbol)
 
@@ -76,7 +84,7 @@ def slip_supported(letters: str, exact_slots: set[int] | frozenset[int] | None =
     if exact_slots:
         return False
     symbols = letters.split()
-    return bool(symbols) and all(len(symbol) == 1 for symbol in symbols)
+    return bool(symbols) and not any(_spelled_alpha_slot(symbol) for symbol in symbols)
 
 
 def slip_alignment(typed_letters: str, text: str) -> SlipEdit | None:
