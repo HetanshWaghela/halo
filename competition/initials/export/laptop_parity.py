@@ -43,7 +43,11 @@ SEED = 42
 NORMAL_95_ONE_SIDED = 1.6448536269514722
 
 
-def llama_server_command(binary: Path, gguf: Path, port: int, parallel: int = DRAW_COUNT) -> list[str]:
+def llama_server_command(
+    binary: Path, gguf: Path, port: int, parallel: int = DRAW_COUNT, context: int | None = None
+) -> list[str]:
+    if context is None:
+        context = max(8192, 512 * parallel)
     return [
         str(binary),
         "-m",
@@ -53,7 +57,7 @@ def llama_server_command(binary: Path, gguf: Path, port: int, parallel: int = DR
         "--port",
         str(port),
         "-c",
-        "8192",
+        str(context),
         "-np",
         str(parallel),
     ]
@@ -432,6 +436,7 @@ def main() -> int:
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--items", type=int, default=500)
     parser.add_argument("--draws", type=int, default=DRAW_COUNT, help="draws per row; must match the server artifact")
+    parser.add_argument("--context", type=int, help="total llama.cpp context tokens across slots")
     parser.add_argument("--gguf", type=Path)
     parser.add_argument("--llama-server", type=Path)
     parser.add_argument("--server-command", help="optional local command template with {gguf} and {port}")
@@ -448,6 +453,8 @@ def main() -> int:
     args = parser.parse_args()
     if args.items < 1 or args.warmup < 0 or args.draws < 1 or args.slip_penalty < 0:
         parser.error("--items and --draws must be positive and --warmup and --slip-penalty non-negative")
+    if args.context is not None and args.context < 1:
+        parser.error("--context must be positive")
     rows = load_rows(args.rows)[: args.items]
     if len(rows) != args.items:
         raise ValueError(f"requested {args.items} rows but {args.rows} has {len(rows)}")
@@ -468,7 +475,9 @@ def main() -> int:
             if not args.llama_server or not args.llama_server.is_file():
                 parser.error("--llama-server is required unless --server-command or --stub-model is used")
             port = free_port()
-            command = llama_server_command(args.llama_server, args.gguf, port, parallel=args.draws)
+            command = llama_server_command(
+                args.llama_server, args.gguf, port, parallel=args.draws, context=args.context
+            )
         url = loopback_url(f"http://127.0.0.1:{port}")
         env = os.environ.copy()
         env.update({"HF_HUB_OFFLINE": "1", "TRANSFORMERS_OFFLINE": "1", "NO_PROXY": "*"})

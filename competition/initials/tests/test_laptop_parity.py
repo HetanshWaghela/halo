@@ -15,6 +15,9 @@ class LaptopParityTest(unittest.TestCase):
         self.assertEqual("127.0.0.1", command[command.index("--host") + 1])
         self.assertEqual("8899", command[command.index("--port") + 1])
         self.assertEqual(128, int(command[command.index("-np") + 1]))
+        self.assertEqual(65536, int(command[command.index("-c") + 1]))
+        explicit = laptop_parity.llama_server_command(Path("/bin/llama-server"), Path("/m.gguf"), 8899, context=12345)
+        self.assertEqual(12345, int(explicit[explicit.index("-c") + 1]))
 
     def test_paired_bound_is_row_paired_and_one_sided(self):
         bound = laptop_parity.paired_bound([1, 0, 1, 0], [1, 1, 0, 0])
