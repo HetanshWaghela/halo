@@ -1374,6 +1374,168 @@ class ModalServeTest(unittest.TestCase):
                 self.assertEqual(first, second)
                 self.assertEqual(["v3"], builds)
 
+    def test_beam_smoke_entry_validation_requires_real_adapter_five_dev_rows_and_width32(self):
+        entry = {
+            "model": "checkpoints/testcommit/initials-v3/checkpoint-3000",
+            "panels": ["dev"],
+            "general": False,
+            "repeats": 1,
+            "decode": "beam",
+            "rank": "seqlogprob",
+            "beam-width": 32,
+            "row-limit": 5,
+            "data-version": "v3",
+        }
+        expanded = modal_serve.expand_grid_entries(modal_serve.parse_grid_document({"schema": 1, "runs": [entry]}))
+        validated = modal_serve.validate_beam_smoke_entry(expanded)
+        self.assertEqual("v3", validated["data_version"])
+        narrower = dict(entry)
+        narrower["beam-width"] = 16
+        bad = modal_serve.expand_grid_entries(modal_serve.parse_grid_document({"schema": 1, "runs": [narrower]}))
+        with self.assertRaisesRegex(ValueError, "beam-width 32"):
+            modal_serve.validate_beam_smoke_entry(bad)
+
+    def test_beam_smoke_search_upper_bound_counts_correction_and_repeat_rows(self):
+        expanded = [
+            {
+                "position": 1,
+                "panels": ["dev", "turk"],
+                "options": {
+                    "decode": "beam",
+                    "row_limit": 50,
+                    "wording": "",
+                    "correction_sim": "monotone",
+                    "correction_max_steps": 2,
+                    "repair_words": 0,
+                    "repair_sim": "none",
+                    "repair_max_steps": 0,
+                },
+                "data_version": "v3",
+            },
+            {
+                "position": 2,
+                "panels": ["name-rows"],
+                "options": {
+                    "decode": "beam",
+                    "row_limit": 100,
+                    "wording": "",
+                    "correction_sim": "none",
+                    "correction_max_steps": 0,
+                    "repair_words": 0,
+                    "repair_sim": "none",
+                    "repair_max_steps": 0,
+                },
+                "data_version": "v3",
+            },
+        ]
+        rows = {"dev": 500, "turk": 253, "name-rows": 351}
+
+        def fake_panel_input(panel, processed_dir=None, data_version="v1"):
+            return {"panel": panel, "path": Path(f"/unused/{panel}.jsonl"), "sha256": "x", "rows": rows[panel]}
+
+        with mock.patch.object(modal_serve, "panel_input", fake_panel_input):
+            estimate = modal_serve.beam_smoke_search_upper_bound(expanded, {"v3": Path("/unused")})
+        self.assertEqual(300 + 100, estimate["searches"])
+        self.assertEqual(2, len(estimate["entries"]))
+        self.assertEqual([300, 100], [entry["search_upper_bound"] for entry in estimate["entries"]])
+
+    def test_beam_smoke_cost_estimate_uses_row_mean_fixed_costs_and_budget(self):
+        estimate = modal_serve.beam_smoke_cost_estimate(
+            row_times=[0.2, 0.4, 0.3, 0.3, 0.3],
+            searches=1800,
+            data_seconds=300.0,
+            load_seconds=60.0,
+            model_loads=2,
+            entry_count=6,
+        )
+        self.assertAlmostEqual(0.3, estimate["mean_row_seconds"])
+        self.assertAlmostEqual(990.0, estimate["estimated_seconds"])
+        self.assertAlmostEqual(16.5, estimate["estimated_gpu_minutes"])
+        self.assertAlmostEqual(1.17975, estimate["estimated_cost_usd"], places=5)
+        self.assertFalse(estimate["over_budget"])
+        expensive = modal_serve.beam_smoke_cost_estimate(
+            row_times=[2.0] * 5,
+            searches=1800,
+            data_seconds=300.0,
+            load_seconds=60.0,
+            model_loads=2,
+            entry_count=6,
+        )
+        self.assertTrue(expensive["over_budget"])
+
+    def test_run_beam_smoke_writes_summary_and_stops_over_budget(self):
+        smoke_document = {
+            "schema": 1,
+            "runs": [
+                {
+                    "model": "checkpoints/testcommit/initials-v3/checkpoint-3000",
+                    "panels": ["dev"],
+                    "general": False,
+                    "decode": "beam",
+                    "rank": "seqlogprob",
+                    "beam-width": 32,
+                    "row-limit": 5,
+                    "data-version": "v3",
+                }
+            ],
+        }
+        cost_document = {
+            "schema": 1,
+            "runs": [
+                {
+                    "model": "checkpoints/testcommit/initials-v3/checkpoint-3000",
+                    "panels": ["dev"],
+                    "general": False,
+                    "decode": "beam",
+                    "rank": "seqlogprob",
+                    "beam-width": 32,
+                    "data-version": "v3",
+                }
+            ],
+        }
+        smoke_entries = modal_serve.parse_grid_document(smoke_document)
+        cost_entries = modal_serve.parse_grid_document(cost_document)
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            session = mock.Mock()
+
+            def fake_evaluation(
+                spec, panels, loaded_session, output_dir, options, seed, processed_dir, data_version="v1"
+            ):
+                self.assertIs(session, loaded_session)
+                panel_dir = output_dir / "dev"
+                panel_dir.mkdir(parents=True, exist_ok=True)
+                rows = [{"id": f"row-{index}", "beam": {"wall_seconds": 20.0}} for index in range(5)]
+                write_jsonl(panel_dir / "per-item.jsonl", rows)
+                return {
+                    "panels": {},
+                    "general": {"enabled": False, "categories": {}},
+                    "data": {},
+                    "training_labels": {},
+                }
+
+            def fake_panel_input(panel, processed_dir=None, data_version="v1"):
+                return {"panel": panel, "path": Path("/unused/dev.jsonl"), "sha256": "x", "rows": 500}
+
+            with (
+                mock.patch.object(modal_serve, "VOLUME_ROOT", root / "volume"),
+                mock.patch.object(modal_serve, "RESULTS_ROOT", root / "results"),
+                mock.patch.object(modal_serve.os, "chdir"),
+                mock.patch.object(modal_serve, "prepare_grid_data", return_value={"v3": root / "processed"}),
+                mock.patch.object(modal_serve.BeamSession, "load", return_value=session),
+                mock.patch.object(modal_serve, "run_beam_evaluation_entry", side_effect=fake_evaluation),
+                mock.patch.object(modal_serve, "panel_input", fake_panel_input),
+                mock.patch.object(modal_serve, "billing_record"),
+                self.assertRaisesRegex(RuntimeError, r"over the \$4 budget"),
+            ):
+                modal_serve.run_beam_smoke(smoke_entries, cost_entries, "smoke-test", "c" * 40, "digest")
+            summaries = list((root / "results").glob("smoke-test/smoke-summary.json"))
+            self.assertEqual(1, len(summaries))
+            summary = json.loads(summaries[0].read_text(encoding="utf-8"))
+            self.assertTrue(summary["cost"]["over_budget"])
+            self.assertEqual([20.0] * 5, summary["cost"]["row_times"])
+            session.close.assert_called_once_with()
+
     def test_compile_cache_env_sets_vllm_inductor_and_triton_roots(self):
         env = modal_serve.compile_cache_env(Path("/mnt/halo/vllm-cache/sessions/one"))
         self.assertEqual("/mnt/halo/vllm-cache/sessions/one/vllm", env["VLLM_CACHE_ROOT"])

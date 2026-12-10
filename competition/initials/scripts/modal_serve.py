@@ -105,6 +105,9 @@ EXACT_METRICS = ("exact_words@1", "exact_words@3", "exact_words@5")
 PROCESSED_CACHE_ROOT = VOLUME_ROOT / "processed-cache"
 VLLM_CACHE_VOLUME = VOLUME_ROOT / "vllm-cache"
 REPEAT_SEEDS = (42, 17, 73)
+H100_HOURLY_COST_USD = 4.29
+BEAM_SMOKE_BUDGET_USD = 4.0
+BEAM_SMOKE_ENTRY_OVERHEAD_SECONDS = 5.0
 VLLM_LORA_RANKS = (64, 128, 256, 320, 512)
 DATA_INPUT_FILES = (
     "competition/initials/common/letters.py",
@@ -1914,6 +1917,100 @@ def beam_entry_time(
     return row
 
 
+def validate_beam_smoke_entry(expanded: list[dict[str, Any]]) -> dict[str, Any]:
+    if len(expanded) != 1:
+        raise ValueError("beam smoke grid must expand to exactly one entry")
+    entry = expanded[0]
+    options = EvaluationOptions(**entry["options"])
+    spec = resolve_model(entry["model"])
+    if spec.get("adapter") is None:
+        raise ValueError("beam smoke requires a real adapter, not the base model")
+    if entry["panels"] != ["dev"] or entry["general"]:
+        raise ValueError("beam smoke requires exactly the dev panel with general=false")
+    if options.row_limit != 5:
+        raise ValueError("beam smoke requires row-limit 5")
+    if options.beam_width != 32:
+        raise ValueError("beam smoke requires beam-width 32")
+    if options.decode != "beam" or options.rank != "seqlogprob":
+        raise ValueError("beam smoke requires decode=beam and rank=seqlogprob")
+    if not entry.get("data_version_override"):
+        raise ValueError("beam smoke requires an explicit data-version")
+    return entry
+
+
+def beam_smoke_search_upper_bound(expanded: list[dict[str, Any]], processed_dirs: dict[str, Path]) -> dict[str, Any]:
+    entries = []
+    total = 0
+    for entry in expanded:
+        options = EvaluationOptions(**entry["options"])
+        if options.decode != "beam":
+            raise ValueError("beam smoke cost extrapolation requires an all-beam grid")
+        data_version = validate_data_version(str(entry.get("data_version", "v1")))
+        rows = 0
+        panel_rows = {}
+        for panel_name in entry["panels"]:
+            panel = panel_input(panel_name, processed_dir=processed_dirs[data_version], data_version=data_version)
+            count = int(panel["rows"])
+            if options.row_limit is not None:
+                count = min(count, options.row_limit)
+            panel_rows[panel_name] = count
+            rows += count
+        searches = rows * (1 + int(options.repair_words))
+        if options.correction_sim == "monotone":
+            searches += rows * int(options.correction_max_steps)
+        if options.repair_sim == "strategy1":
+            searches += rows * 2 * int(options.repair_max_steps)
+        entries.append(
+            {
+                "position": entry["position"],
+                "tag": str(entry.get("output_tag", entry["position"])),
+                "rows": rows,
+                "panel_rows": panel_rows,
+                "search_upper_bound": searches,
+            }
+        )
+        total += searches
+    return {"searches": total, "entries": entries}
+
+
+def beam_smoke_cost_estimate(
+    row_times: list[float],
+    searches: int,
+    data_seconds: float,
+    load_seconds: float,
+    model_loads: int,
+    entry_count: int,
+) -> dict[str, Any]:
+    if len(row_times) != 5 or any(value <= 0 for value in row_times):
+        raise ValueError("beam smoke needs five positive row wall times")
+    if searches < 0 or model_loads < 1 or entry_count < 1:
+        raise ValueError("beam smoke cost inputs are invalid")
+    mean_row = sum(row_times) / len(row_times)
+    estimated_seconds = (
+        data_seconds
+        + load_seconds * model_loads
+        + mean_row * searches
+        + BEAM_SMOKE_ENTRY_OVERHEAD_SECONDS * entry_count
+    )
+    estimated_gpu_minutes = estimated_seconds / 60.0
+    estimated_cost = estimated_gpu_minutes * H100_HOURLY_COST_USD / 60.0
+    return {
+        "row_times": row_times,
+        "mean_row_seconds": mean_row,
+        "max_row_seconds": max(row_times),
+        "search_upper_bound": searches,
+        "data_seconds": data_seconds,
+        "load_seconds_per_model": load_seconds,
+        "model_loads": model_loads,
+        "entry_overhead_seconds": BEAM_SMOKE_ENTRY_OVERHEAD_SECONDS * entry_count,
+        "estimated_seconds": estimated_seconds,
+        "estimated_gpu_minutes": estimated_gpu_minutes,
+        "estimated_cost_usd": estimated_cost,
+        "budget_usd": BEAM_SMOKE_BUDGET_USD,
+        "over_budget": estimated_cost > BEAM_SMOKE_BUDGET_USD,
+    }
+
+
 def run_beam_grid_entries(
     expanded: list[dict[str, Any]],
     grid_root: Path,
@@ -1985,6 +2082,119 @@ def run_beam_grid_entries(
             session.close()
             del session
     return entry_times
+
+
+def run_beam_smoke(
+    smoke_entries: list[dict[str, Any]],
+    cost_entries: list[dict[str, Any]],
+    run_name: str,
+    commit: str,
+    digest: str,
+) -> dict[str, Any]:
+    start = time.time()
+    for subdir in ("hf", "tmp", "billing"):
+        (VOLUME_ROOT / subdir).mkdir(parents=True, exist_ok=True)
+    os.chdir("/workspace")
+    run_name = clean_name(run_name, "run name")
+    smoke_expanded = expand_grid_entries(smoke_entries)
+    smoke_entry = validate_beam_smoke_entry(smoke_expanded)
+    cost_expanded = expand_grid_entries(cost_entries)
+    grid_root = RESULTS_ROOT / run_name
+    grid_root.mkdir(parents=True, exist_ok=True)
+    print(f"commit={commit}", flush=True)
+    print(f"serve_image_digest={digest}", flush=True)
+    print(
+        f"beam_smoke entry_tag={smoke_entry['output_tag']} cost_entries={len(cost_expanded)}",
+        flush=True,
+    )
+    data_start = time.monotonic()
+    processed_dirs = prepare_grid_data([*cost_expanded, smoke_entry], grid_root, commit)
+    data_seconds = time.monotonic() - data_start
+    print_timing("beam-smoke-data", data_start)
+
+    spec = resolve_model(smoke_entry["model"])
+    load_start = time.monotonic()
+    session = BeamSession.load(spec["adapter"], spec["tag"])
+    load_seconds = time.monotonic() - load_start
+    print_timing("beam-smoke-model-load", load_start)
+    options = EvaluationOptions(**smoke_entry["options"])
+    data_version = validate_data_version(str(smoke_entry.get("data_version", "v1")))
+    output_dir = grid_root / smoke_entry["output_tag"]
+    output_dir.mkdir(parents=True, exist_ok=True)
+    try:
+        run_beam_evaluation_entry(
+            spec,
+            smoke_entry["panels"],
+            session,
+            output_dir,
+            options,
+            smoke_entry["seed"],
+            processed_dirs[data_version],
+            data_version=data_version,
+        )
+    finally:
+        session.close()
+        del session
+
+    item_path = output_dir / "dev" / "per-item.jsonl"
+    items = read_jsonl(item_path)
+    failed = [item for item in items if item.get("failed")]
+    if failed:
+        raise RuntimeError(f"beam smoke had {len(failed)} failed rows: {', '.join(item['id'] for item in failed)}")
+    row_times = [float((item.get("beam") or {}).get("wall_seconds", 0.0)) for item in items]
+    for position, row_time in enumerate(row_times, 1):
+        print(f"beam_smoke_row={position}/5 wall_seconds={row_time:.3f}", flush=True)
+    search_estimate = beam_smoke_search_upper_bound(cost_expanded, processed_dirs)
+    cost = beam_smoke_cost_estimate(
+        row_times=row_times,
+        searches=int(search_estimate["searches"]),
+        data_seconds=data_seconds,
+        load_seconds=load_seconds,
+        model_loads=len({str(entry["model"]) for entry in cost_expanded}),
+        entry_count=len(cost_expanded),
+    )
+    billed = math.ceil(time.time() - start)
+    document = {
+        "schema": 1,
+        "kind": "beam-smoke",
+        "run_name": run_name,
+        "commit": commit,
+        "image_digest": digest,
+        "smoke_entry": {
+            "model": smoke_entry["model"],
+            "tag": smoke_entry["output_tag"],
+            "data_version": data_version,
+            "rows": len(items),
+            "beam_width": options.beam_width,
+        },
+        "search_estimate": search_estimate,
+        "cost": cost,
+        "billed_seconds": billed,
+        "artifacts": {"summary_path": str(grid_root / "smoke-summary.json")},
+    }
+    write_json(grid_root / "smoke-summary.json", document)
+    billing_record(
+        "beam-smoke",
+        run_name,
+        {
+            "run_name": run_name,
+            "commit": commit,
+            "image_digest": digest,
+            "billed_seconds": billed,
+            "cost": cost,
+            "returncode": 1 if cost["over_budget"] else 0,
+        },
+    )
+    print(
+        "beam_smoke_extrapolation "
+        f"searches={search_estimate['searches']} mean_row_seconds={cost['mean_row_seconds']:.3f} "
+        f"estimated_gpu_minutes={cost['estimated_gpu_minutes']:.2f} "
+        f"estimated_cost_usd={cost['estimated_cost_usd']:.2f} budget_usd={cost['budget_usd']:.2f}",
+        flush=True,
+    )
+    if cost["over_budget"]:
+        raise RuntimeError("beam smoke extrapolated grid cost is over the $4 budget; stopping before the full grid")
+    return document
 
 
 app = modal.App("initials-serve")
@@ -2134,6 +2344,16 @@ def evaluate(
         )
         print(f"modal_billed_seconds={billed}", flush=True)
         return document
+    finally:
+        volume.commit()
+
+
+@app.function(image=image, gpu="H100", volumes={"/mnt/halo": volume}, timeout=60 * 60)
+def beam_smoke(
+    smoke_entries: list[dict[str, Any]], cost_entries: list[dict[str, Any]], run_name: str, commit: str, digest: str
+) -> dict[str, Any]:
+    try:
+        return run_beam_smoke(smoke_entries, cost_entries, run_name, commit, digest)
     finally:
         volume.commit()
 
@@ -2402,6 +2622,17 @@ def print_distill_summary(document: dict[str, Any]) -> None:
         print(f"file {stem}-{name} rows={info['rows']} sha256={info['sha256']}")
 
 
+def print_beam_smoke_summary(document: dict[str, Any]) -> None:
+    cost = document["cost"]
+    print(f"beam smoke rows={document['smoke_entry']['rows']} billed_seconds={document['billed_seconds']}")
+    for position, row_time in enumerate(cost["row_times"], 1):
+        print(f"row {position}: {row_time:.3f}s")
+    print(
+        f"extrapolation searches={cost['search_upper_bound']} "
+        f"gpu_minutes={cost['estimated_gpu_minutes']:.2f} cost_usd={cost['estimated_cost_usd']:.2f}"
+    )
+
+
 def print_grid_summary(document: dict[str, Any]) -> None:
     print(f"grid entries={len(document['entries'])} billed_seconds={document['billed_seconds']}")
     print("position  tag                                      seed   seconds")
@@ -2443,6 +2674,7 @@ def main(
     prompt_variant: str = "plain",
     repair_words: int = 0,
     grid: str = "",
+    cost_grid: str = "",
 ) -> None:
     commit = repo_commit()
     digest = image_digest()
@@ -2475,6 +2707,14 @@ def main(
         document = evaluate_grid.remote(entries, run_name, commit, digest)
         print_grid_summary(document)
         return
+    if mode == "beam-smoke":
+        if not grid or not cost_grid:
+            raise ValueError("--grid and --cost-grid are required in beam-smoke mode")
+        smoke_entries = load_grid(Path(grid))
+        cost_entries = load_grid(Path(cost_grid))
+        document = beam_smoke.remote(smoke_entries, cost_entries, run_name, commit, digest)
+        print_beam_smoke_summary(document)
+        return
     if mode == "pick":
         if not checkpoints:
             raise ValueError("--checkpoints is required in pick mode")
@@ -2485,4 +2725,4 @@ def main(
         document = distill.remote(run_name, commit, digest, parse_pool(pool))
         print_distill_summary(document)
         return
-    raise ValueError("mode must be preflight, eval, grid, pick or distill")
+    raise ValueError("mode must be preflight, eval, grid, beam-smoke, pick or distill")
