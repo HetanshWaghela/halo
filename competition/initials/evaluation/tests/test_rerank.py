@@ -11,7 +11,7 @@ from unittest import mock
 from evaluation.decoding import max_tokens_for_letters
 from evaluation.jsonl import canonical_json, read_jsonl, write_jsonl
 from evaluation.mock_server import Handler, serve
-from evaluation.rerank import candidates_from_draws
+from evaluation.rerank import candidates_from_draws, pool_for_item
 from evaluation.run import run
 from evaluation.tests.test_protocol import args_for, row_for
 from scripts import rerank_offline
@@ -48,6 +48,11 @@ class RerankTest(unittest.TestCase):
         summary = run(args_for(root, items, port, **overrides))
         scored = read_jsonl(root / "out" / "scored-items.jsonl")
         return summary, scored[0]
+
+    def test_beam_pool_mismatch_samples_floor_at_zero(self) -> None:
+        pool = pool_for_item([{"text": "beam answer", "count": 2}], "target", [], [])
+        self.assertEqual(2, pool["samples"])
+        self.assertEqual(0, pool["letter_mismatch_samples"])
 
     def test_candidate_features_target_index_and_pool_stats(self) -> None:
         port = self.start_server()
