@@ -124,14 +124,16 @@ def validate_dataset_rows(config: dict, recipe: Path) -> None:
         raise ValueError(f"{recipe}: replay rows are malformed ({preview})")
     if total_rows < required_rows:
         raise ValueError(f"{recipe}: replay block has {total_rows} rows; the run consumes {required_rows} rows")
-    if lengths_known and usable_rows < required_rows:
+    if not lengths_known:
+        raise ValueError(f"{recipe}: every replay row must carry meta.rendered_tokens for the max_length gate")
+    if usable_rows < required_rows:
         raise ValueError(
             f"{recipe}: only {usable_rows} rows fit max_length={config['max_length']}; "
             f"the run consumes {required_rows} rows"
         )
     if assistant_rows == 0:
         raise ValueError(f"{recipe}: no replay row has a non-empty assistant message")
-    length_note = f", {usable_rows} fit by rendered_tokens" if lengths_known else ", lengths unknown"
+    length_note = f", {usable_rows} fit by rendered_tokens"
     print(f"dataset_rows={total_rows} required={required_rows}{length_note}", flush=True)
 
 

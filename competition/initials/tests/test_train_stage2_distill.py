@@ -289,6 +289,10 @@ class TrainStage2DistillTest(unittest.TestCase):
                 validate_dataset_rows(config, RECIPE)
             data.write_text((json.dumps(row) + "\n") * 4, encoding="utf-8")
             validate_dataset_rows(config, RECIPE)
+            no_meta = {"messages": [{"role": "assistant", "content": "answer"}]}
+            data.write_text((json.dumps(no_meta) + "\n") * 4, encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "meta.rendered_tokens"):
+                validate_dataset_rows(config, RECIPE)
 
     def test_dataset_row_gate_rejects_malformed_or_prompt_only_rows(self):
         config = {
