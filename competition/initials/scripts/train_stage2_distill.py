@@ -88,6 +88,53 @@ def require_dataset_files(config: dict, recipe: Path) -> None:
         raise FileNotFoundError(f"{recipe}: replay dataset file(s) missing inside the training container: {missing}")
 
 
+def validate_dataset_rows(config: dict, recipe: Path) -> None:
+    conversation_field = config.get("conversation_field", "messages")
+    required_rows = config["max_steps"] * config["per_device_train_batch_size"] * config["gradient_accumulation_steps"]
+    total_rows = 0
+    usable_rows = 0
+    lengths_known = True
+    assistant_rows = 0
+    errors = []
+    for dataset in config["dataset"]:
+        with Path(dataset).open(encoding="utf-8") as handle:
+            for line_number, line in enumerate(handle, 1):
+                try:
+                    row = json.loads(line)
+                    messages = row.get(conversation_field)
+                    if not isinstance(messages, list) or not messages:
+                        raise ValueError(f"{conversation_field} is missing or empty")
+                    if not all(
+                        isinstance(message, dict) and isinstance(message.get("content"), str) for message in messages
+                    ):
+                        raise ValueError(f"{conversation_field} holds a message without string content")
+                except (json.JSONDecodeError, ValueError) as error:
+                    errors.append(f"{dataset}:{line_number}: {error}")
+                    continue
+                total_rows += 1
+                if any(message.get("role") == "assistant" and message.get("content") for message in messages):
+                    assistant_rows += 1
+                rendered = row.get("meta", {}).get("rendered_tokens") if isinstance(row.get("meta"), dict) else None
+                if isinstance(rendered, int) and not isinstance(rendered, bool):
+                    usable_rows += rendered <= config["max_length"]
+                else:
+                    lengths_known = False
+    if errors:
+        preview = "; ".join(errors[:5])
+        raise ValueError(f"{recipe}: replay rows are malformed ({preview})")
+    if total_rows < required_rows:
+        raise ValueError(f"{recipe}: replay block has {total_rows} rows; the run consumes {required_rows} rows")
+    if lengths_known and usable_rows < required_rows:
+        raise ValueError(
+            f"{recipe}: only {usable_rows} rows fit max_length={config['max_length']}; "
+            f"the run consumes {required_rows} rows"
+        )
+    if assistant_rows == 0:
+        raise ValueError(f"{recipe}: no replay row has a non-empty assistant message")
+    length_note = f", {usable_rows} fit by rendered_tokens" if lengths_known else ", lengths unknown"
+    print(f"dataset_rows={total_rows} required={required_rows}{length_note}", flush=True)
+
+
 def sha256_file(path: Path) -> str:
     digest = hashlib.sha256()
     with path.open("rb") as handle:
@@ -209,6 +256,7 @@ def main(argv: list[str] | None = None) -> None:
     validate_distill_recipe(config, args.recipe)
     require_dataset_files(config, args.recipe)
     verify_data_hashes(config, args.recipe)
+    validate_dataset_rows(config, args.recipe)
     output_dir = Path(config["output_dir"])
     try:
         run_stage2_distill(args.recipe, args.initial_adapter)

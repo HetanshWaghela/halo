@@ -20,6 +20,7 @@ from competition.initials.scripts.train_stage2_distill import (
     read_recipe,
     require_dataset_files,
     run_stage2_distill,
+    validate_dataset_rows,
     validate_distill_recipe,
     verify_data_hashes,
     write_receipt,
@@ -269,6 +270,45 @@ class TrainStage2DistillTest(unittest.TestCase):
         config = dict(read_recipe(RECIPE), dataset=["/definitely/missing/replay-block.jsonl"])
         with self.assertRaisesRegex(FileNotFoundError, "missing inside the training container"):
             require_dataset_files(config, RECIPE)
+
+    def test_dataset_row_gate_counts_the_rows_the_run_consumes(self):
+        config = {
+            "dataset": [],
+            "conversation_field": "messages",
+            "max_steps": 2,
+            "per_device_train_batch_size": 1,
+            "gradient_accumulation_steps": 2,
+            "max_length": 10,
+        }
+        row = {"messages": [{"role": "assistant", "content": "answer"}], "meta": {"rendered_tokens": 5}}
+        with tempfile.TemporaryDirectory() as directory:
+            data = Path(directory) / "replay.jsonl"
+            config["dataset"] = [str(data)]
+            data.write_text((json.dumps(row) + "\n") * 3, encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "the run consumes 4 rows"):
+                validate_dataset_rows(config, RECIPE)
+            data.write_text((json.dumps(row) + "\n") * 4, encoding="utf-8")
+            validate_dataset_rows(config, RECIPE)
+
+    def test_dataset_row_gate_rejects_malformed_or_prompt_only_rows(self):
+        config = {
+            "dataset": [],
+            "conversation_field": "messages",
+            "max_steps": 1,
+            "per_device_train_batch_size": 1,
+            "gradient_accumulation_steps": 1,
+            "max_length": 10,
+        }
+        with tempfile.TemporaryDirectory() as directory:
+            data = Path(directory) / "replay.jsonl"
+            config["dataset"] = [str(data)]
+            data.write_text("not-json\n", encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "malformed"):
+                validate_dataset_rows(config, RECIPE)
+            row = {"messages": [{"role": "user", "content": "prompt"}], "meta": {"rendered_tokens": 5}}
+            data.write_text(json.dumps(row) + "\n", encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "non-empty assistant"):
+                validate_dataset_rows(config, RECIPE)
 
     def test_data_hash_pin_accepts_the_matching_replay_file(self):
         with tempfile.TemporaryDirectory() as directory:
