@@ -3,8 +3,14 @@
 from collections import Counter
 from typing import Any
 
-from ._compat import letters_for
+from ._compat import letters_for, slots_match
 from .text_units import letter_distance, normalize_punctuation, normalize_words
+
+
+def typed_letter_fit(text: str, letters: str) -> int:
+    if any(len(symbol) > 1 for symbol in letters.split()) and slots_match(text, letters):
+        return 0
+    return letter_distance(letters, text, letters_for)
 
 
 def rank_draws(draws: list[str], letters: str) -> list[dict[str, Any]]:
@@ -29,7 +35,7 @@ def rank_draws(draws: list[str], letters: str) -> list[dict[str, Any]]:
             {
                 "text": text,
                 "votes": count,
-                "letter_fit": letter_distance(letters, text, letters_for),
+                "letter_fit": typed_letter_fit(text, letters),
                 "first_draw": first_seen[key],
             }
         )

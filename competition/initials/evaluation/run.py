@@ -497,7 +497,7 @@ def _add_strategy1_repair_sim(
             response = _request_and_rank(
                 row,
                 repair_prompt,
-                row["letters"],
+                spelled_letters,
                 client,
                 served_model,
                 seed + calls[0],
@@ -635,7 +635,7 @@ def _generate_one(
             repaired = _request_and_rank(
                 row,
                 repair_prompt,
-                row["letters"],
+                repair_letters,
                 client,
                 served_model,
                 seed + step,
@@ -1026,7 +1026,13 @@ def main() -> None:
         help="authoritative logprobs_mode of an externally launched vLLM server",
     )
     parser.add_argument("--prompt-variant", choices=PROMPT_VARIANTS, default="plain")
-    parser.add_argument("--repair-words", type=int, choices=(0, 1, 2), default=0)
+    parser.add_argument(
+        "--repair-words",
+        type=int,
+        choices=(0, 1, 2),
+        default=0,
+        help="reveal whole wrong words; words longer than 4 letters are outside the training distribution",
+    )
     parser.add_argument("--repair-sim", choices=("none", "strategy1"), default="none")
     parser.add_argument("--repair-max-steps", type=int, default=0)
     args = parser.parse_args()

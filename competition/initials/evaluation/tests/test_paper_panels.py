@@ -83,7 +83,7 @@ class PaperPanelsTest(unittest.TestCase):
 
         def query(letters):
             calls.append(letters)
-            return ["Go home."] if letters.endswith("h o") else ["Go store."]
+            return ["Go home."] if letters == "g ho" else ["Go store."]
 
         result = simulate_strategy1(
             "Go home.",
@@ -100,7 +100,7 @@ class PaperPanelsTest(unittest.TestCase):
         self.assertEqual(4, result["actions"])
         self.assertEqual(8, result["target_characters"])
         self.assertAlmostEqual(0.5, result["keystroke_saving"])
-        self.assertEqual(["g h o"], calls)
+        self.assertEqual(["g ho"], calls)
 
     def test_strategy1_fake_server_writes_counts(self) -> None:
         class RepairHandler(mock_server.Handler):
@@ -112,7 +112,7 @@ class PaperPanelsTest(unittest.TestCase):
                     return
                 payload = json.loads(self.rfile.read(int(self.headers.get("Content-Length", "0"))))
                 letters = payload["messages"][-1]["content"].rsplit("\nLetters: ", 1)[1]
-                text = "I zero." if letters == "i z e" else "I zoom."
+                text = "I zero." if letters == "i ze" else "I zoom."
                 choices = [{"message": {"content": text}, "finish_reason": "stop"} for _ in range(int(payload["n"]))]
                 prompt_text = mock_server._render_prompt(payload["messages"])
                 self._send(
@@ -142,7 +142,7 @@ class PaperPanelsTest(unittest.TestCase):
                 self.assertEqual(1, result["success_step"])
                 self.assertEqual(3, result["key_presses"])
                 self.assertEqual(4, result["actions"])
-                self.assertEqual("i z e", result["steps"][0]["letters"])
+                self.assertEqual("i ze", result["steps"][0]["letters"])
         server.shutdown()
         thread.join(timeout=5)
 

@@ -56,6 +56,17 @@ class SeqlogprobTest(unittest.TestCase):
         self.assertEqual(2, vest["sequence_count"])
         self.assertAlmostEqual(logsumexp([-3.0, -2.8]), vest["seqlogprob"], places=12)
 
+    def test_candidates_from_sequences_use_slot_matching(self) -> None:
+        candidates = candidates_from_sequences(
+            [
+                sequence("Okay what are the available train tables?", (1, 2), -0.2),
+                sequence("Okay what are the available train times?", (1, 3), -0.3),
+            ],
+            "oka w a t a trai tim",
+        )
+        self.assertEqual(["Okay what are the available train times?"], [candidate["text"] for candidate in candidates])
+        self.assertIn("seqlogprob", candidates[0])
+
     def test_end_of_turn_token_logprob_is_included(self) -> None:
         choice = {
             "message": {"role": "assistant", "content": "A."},

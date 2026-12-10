@@ -3,7 +3,7 @@
 import unicodedata
 from typing import Any
 
-from ._compat import letters_for
+from ._compat import letters_for, slots_match
 
 DECODE_MODES = ("free", "filter", "regex")
 MAX_WORD_CHARS = 32
@@ -55,7 +55,13 @@ def parse_decode_mode(value: str) -> str:
     return value
 
 
+def uses_word_slots(letters: str) -> bool:
+    return any(len(symbol) > 1 for symbol in letters.split())
+
+
 def letters_match(text: str, letters: str) -> bool:
+    if uses_word_slots(letters):
+        return slots_match(text, letters)
     return letters_for(text) == letters
 
 
@@ -104,6 +110,12 @@ def _token_kind(symbol: str) -> str:
         return "digit"
     if len(symbol) == 1 and _is_letter(symbol):
         return "letter"
+    if (
+        len(symbol) > 1
+        and _is_letter(symbol[0])
+        and all(_is_letter(char) or unicodedata.category(char).startswith("M") for char in symbol)
+    ):
+        return "letter"
     return "other"
 
 
@@ -134,11 +146,13 @@ def letters_regex(letters: str) -> str:
             )
             parts.append(_separator("+" if required else "*"))
         if kind == "letter":
-            parts.append(_initial_class(symbol) + f"[{_LETTER_CONTINUATION}]{{0,{MAX_WORD_CHARS - 1}}}")
+            prefix = "".join(_initial_class(char) for char in symbol)
+            remaining = max(0, MAX_WORD_CHARS - len(symbol))
+            parts.append(prefix + f"[{_LETTER_CONTINUATION}]{{0,{remaining}}}")
         elif kind == "digit" or (len(symbol) == 1 and not symbol.isspace() and symbol not in "'‘’ʼ"):
             parts.append(_escape_literal(symbol))
         else:
-            raise ValueError(f"letters symbol {symbol!r} is not one letter, digit run or non-skipped character")
+            raise ValueError(f"letters symbol {symbol!r} is not a word slot, digit run or non-skipped character")
         previous_kind = kind
     parts.append(_separator("*") + f"[{_FINAL_PUNCTUATION}]*")
     return "".join(parts)

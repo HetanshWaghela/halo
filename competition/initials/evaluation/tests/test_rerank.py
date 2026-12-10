@@ -11,11 +11,13 @@ from unittest import mock
 from evaluation.decoding import max_tokens_for_letters
 from evaluation.jsonl import canonical_json, read_jsonl, write_jsonl
 from evaluation.mock_server import Handler, serve
+from evaluation.rerank import candidates_from_draws
 from evaluation.run import run
 from evaluation.tests.test_protocol import args_for, row_for
 from scripts import rerank_offline
 
 FIXTURE = Path(__file__).parent / "fixtures" / "freq-per-item.jsonl"
+UNSCORED_FIXTURE = Path(__file__).parent / "fixtures" / "scoring-off-per-item.jsonl"
 
 
 class RerankTest(unittest.TestCase):
@@ -123,6 +125,16 @@ class RerankTest(unittest.TestCase):
                 payload = dict(Handler.state.requests[-1])
             self.assertEqual(57, payload["max_tokens"])
 
+    def test_candidates_from_draws_accept_slot_prefixes_and_reject_wrong_words(self) -> None:
+        candidates = candidates_from_draws(
+            [
+                "Okay what are the available train tables?",
+                "Okay what are the available train times?",
+            ],
+            "oka w a t a trai tim",
+        )
+        self.assertEqual(["Okay what are the available train times?"], [candidate["text"] for candidate in candidates])
+
     def test_offline_script_selects_weight_on_dev_and_reports_panels(self) -> None:
         rows = [
             {
@@ -140,7 +152,11 @@ class RerankTest(unittest.TestCase):
                 write_jsonl(root / panel / "scored-items.jsonl", rows)
             output = io.StringIO()
             with (
-                mock.patch.object(sys, "argv", ["rerank_offline", str(root), "--weights", "0,1"]),
+                mock.patch.object(
+                    sys,
+                    "argv",
+                    ["rerank_offline", str(root / "dev"), str(root / "tm1"), "--weights", "0,1"],
+                ),
                 contextlib.redirect_stdout(output),
             ):
                 rerank_offline.main()
@@ -152,6 +168,86 @@ class RerankTest(unittest.TestCase):
             self.assertIn("logprob-norm:", text)
             self.assertIn("mix w=", text)
             self.assertIn("exact@3=1/1 (100.00%)", text)
+
+    def test_offline_script_fails_when_all_rows_are_unscored(self) -> None:
+        errors = io.StringIO()
+        with (
+            mock.patch.object(sys, "argv", ["rerank_offline", str(UNSCORED_FIXTURE)]),
+            contextlib.redirect_stderr(errors),
+            self.assertRaises(SystemExit) as raised,
+        ):
+            rerank_offline.main()
+        self.assertEqual(2, raised.exception.code)
+        self.assertIn("no rows have collected log-probability scores", errors.getvalue())
+
+    def test_offline_script_reports_partially_unscored_rows(self) -> None:
+        scored = {
+            "candidates": [{"text": "scored", "count": 1, "first_draw": 0, "tokens": 2, "logprob": -1.0}],
+            "target_index": 0,
+            "rank": {"score_candidates": True},
+        }
+        unscored = {
+            "candidates": [{"text": "unscored", "count": 1, "first_draw": 0, "tokens": 0, "logprob": 0.0}],
+            "target_index": 0,
+            "rank": {"score_candidates": False},
+        }
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "dev").mkdir()
+            write_jsonl(root / "dev" / "scored-items.jsonl", [scored, unscored])
+            output = io.StringIO()
+            with (
+                mock.patch.object(sys, "argv", ["rerank_offline", str(root), "--weights", "1"]),
+                contextlib.redirect_stdout(output),
+            ):
+                rerank_offline.main()
+            text = output.getvalue()
+            self.assertIn("rankers=second-pass excluded_unscored_rows=1/2", text)
+            self.assertIn("logprob: exact@1=1/1 (100.00%)", text)
+
+    def test_offline_script_reranks_sequence_scores_at_several_weights(self) -> None:
+        row = {
+            "candidates": [
+                {
+                    "text": "frequent",
+                    "count": 4,
+                    "first_draw": 0,
+                    "tokens": 0,
+                    "logprob": 0.0,
+                    "seqlogprob": -5.0,
+                    "sequence_count": 1,
+                },
+                {
+                    "text": "likely",
+                    "count": 1,
+                    "first_draw": 1,
+                    "tokens": 0,
+                    "logprob": 0.0,
+                    "seqlogprob": -0.1,
+                    "sequence_count": 1,
+                },
+            ],
+            "target_index": 1,
+            "rank": {"score_candidates": False, "mode": "seqlogprob"},
+        }
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "dev").mkdir()
+            write_jsonl(root / "dev" / "scored-items.jsonl", [row])
+            output = io.StringIO()
+            with (
+                mock.patch.object(sys, "argv", ["rerank_offline", str(root), "--weights", "0,4"]),
+                contextlib.redirect_stdout(output),
+            ):
+                rerank_offline.main()
+            text = output.getvalue()
+            self.assertIn("rankers=second-pass unavailable", text)
+            self.assertIn("seqlogprob_mix_weight_selected_on=dev w=4", text)
+            self.assertIn("seqlogprob: exact@1=1/1 (100.00%)", text)
+            self.assertIn("seqlogprob-mix w=4", text)
+            self.assertIn("grid=seqlogprob-mix", text)
+            self.assertIn("w=0: exact@1=0/1 (0.00%)", text)
+            self.assertIn("w=4: exact@1=1/1 (100.00%)", text)
 
 
 if __name__ == "__main__":

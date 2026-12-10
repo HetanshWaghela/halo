@@ -47,11 +47,17 @@ Candidate scoring under the adapter is opt-in: it runs when `--rank` is `logprob
 
 `--rank seqlogprob` does not use that second pass. The sampling request asks for the sampled token ids and per-token log-probabilities, sums them for each draw, deduplicates draws by token ids, and log-sum-exps the distinct sequences that normalize to one candidate. The end-of-turn token is part of a sequence when generation stops on it. `per-item.jsonl` stores the result as `seqlogprob` and the distinct-sequence count as `sequence_count`. `--rank seqlogprob-mix` orders by `log(count / total) + mix_weight * seqlogprob`.
 
+`scripts/rerank_offline.py` reranks saved `scored-items.jsonl` files. It refuses input in which no row has any collected log-probability score, excludes and counts rows missing the score family being ranked, and reads both second-pass `logprob` fields and single-pass `seqlogprob` fields.
+
 These modes require vLLM's `raw_logprobs` mode, so raw model log-probabilities are still used when temperature, top-p, top-k or `--min-p` change sampling. The runner checks `/server_info` unless the mode is declared; because that is a vLLM development endpoint, an externally launched server can instead be declared with `--server-logprobs-mode raw_logprobs`. Any other logprobs mode is refused. `decode=regex` is refused with these modes because vLLM applies structured-output masks to the logits before the sampler computes raw log-probabilities. `--min-p` is also accepted as a sampler option.
 
 Wording and near-duplicate labels are recomputed row by row against the training files passed with `--training-file` (repeatable), and `panel-manifest.json` in the output directory records those files with their SHA-256 hashes, plus the recipe passed with `--training-recipe` or an explicit unknown-recipe note.
 
 The runner writes `per-item.jsonl` before scoring, then `scored-items.jsonl` and `summary.json` under `results/<split>/<model>/seed-<seed>/` unless `--output-dir` is given.
+
+## Repair evaluation
+
+`--repair-sim strategy1` types one more letter of the leftmost wrong word at each step. The model input renders that partial spelling as one word-slot token, matching the training data. `--repair-words` instead reveals the whole wrong word in one step. It remains available as a generalization probe, but a revealed alphabetic word longer than 4 letters is outside the training distribution because training slots cap a partial spelling at 4 letters.
 
 ## Fresh items
 

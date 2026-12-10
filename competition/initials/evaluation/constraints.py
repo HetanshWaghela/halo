@@ -1,6 +1,7 @@
 """Execution checks for constrained instruction rows."""
 
 import re
+from collections import Counter
 from typing import Any
 
 _WORD = re.compile(r"\b\w+\b", re.UNICODE)
@@ -71,13 +72,15 @@ def check_constraint(output: str, check: dict[str, Any]) -> bool:
 
 
 def constraint_results(output: str, checks: list[dict[str, Any]]) -> dict[str, bool]:
+    type_counts = Counter(str(check.get("type", "invalid")) for check in checks if isinstance(check, dict))
     results = {}
-    for check in checks:
-        kind = str(check["type"])
+    for index, check in enumerate(checks):
         try:
-            results[kind] = check_constraint(output, check)
+            kind = str(check["type"])
+            key = f"{index}:{kind}" if type_counts[kind] > 1 else kind
+            results[key] = check_constraint(output, check)
         except (KeyError, TypeError, ValueError):
-            results[kind] = False
+            results[f"{index}:invalid"] = False
     return results
 
 

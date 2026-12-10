@@ -72,6 +72,7 @@ PROCESSED_DIR = Path("/tmp/initials-data/processed")
 PROCESSED_DATA_ROOTS = {
     "v1": Path("/tmp/initials-data/processed"),
     "v2": Path("/tmp/initials-data/processed-v2"),
+    "v3": Path("/tmp/initials-data/processed-v3"),
 }
 GENERAL_PROMPTS = Path("/workspace/competition/initials/data/general_prompts.jsonl")
 DATA_PYTHON_DEPS = DATA_CACHE / "python-deps"
@@ -120,7 +121,8 @@ DATA_INPUT_FILES_V2_EXTRA = (
     "competition/initials/data/dev_panel_v1_ids.json",
     "competition/initials/data/v2_sources.py",
 )
-DATA_VERSIONS = ("v1", "v2")
+DATA_INPUT_FILES_V3_EXTRA = DATA_INPUT_FILES_V2_EXTRA + ("competition/initials/data/v3_cleaning.py",)
+DATA_VERSIONS = ("v1", "v2", "v3")
 GRID_PASS_THROUGH = {
     "decode": "decode",
     "row-limit": "row_limit",
@@ -273,6 +275,8 @@ def data_input_files(data_version: str = "v1") -> tuple[str, ...]:
     validate_data_version(data_version)
     if data_version == "v2":
         return DATA_INPUT_FILES + DATA_INPUT_FILES_V2_EXTRA
+    if data_version == "v3":
+        return DATA_INPUT_FILES + DATA_INPUT_FILES_V3_EXTRA
     return DATA_INPUT_FILES
 
 
@@ -451,11 +455,11 @@ def parse_grid_entry(value: Any, index: int) -> dict[str, Any]:
     data_version = value.get("data-version")
     if data_version is not None:
         if not isinstance(data_version, str):
-            raise ValueError(f"grid entry {index} data-version must be v1 or v2")
+            raise ValueError(f"grid entry {index} data-version must be one of {', '.join(DATA_VERSIONS)}")
         try:
             data_version = validate_data_version(data_version)
         except ValueError as error:
-            raise ValueError(f"grid entry {index} data-version must be v1 or v2") from error
+            raise ValueError(f"grid entry {index} data-version must be one of {', '.join(DATA_VERSIONS)}") from error
     options = {}
     for json_key, field in GRID_PASS_THROUGH.items():
         if json_key in value:
@@ -506,7 +510,7 @@ def expand_grid_entries(entries: list[dict[str, Any]]) -> list[dict[str, Any]]:
         for repeat_index in range(entry["repeats"]):
             seed = repeat_seed(repeat_index)
             tag = result_tag(spec, options, seed)
-            if data_version == "v2" or override is not None:
+            if data_version != "v1" or override is not None:
                 tag = clean_name(f"{tag}-data-{data_version}", "result tag")
             if tag in seen_tags:
                 raise ValueError(f"duplicate result tag {tag!r} in grid entries {seen_tags[tag]} and {entry_index}")
@@ -817,21 +821,21 @@ def data_build_commands(
     spanish: bool = False, output_dir: Path = PROCESSED_DIR, data_version: str = "v1"
 ) -> list[tuple[list[str], str]]:
     validate_data_version(data_version)
-    module = "competition.initials.data.build_v2" if data_version == "v2" else "competition.initials.data.build"
-    commands = [
-        (
-            [
-                "python",
-                "-m",
-                module,
-                "--cache",
-                str(DATA_CACHE),
-                "--output",
-                str(output_dir),
-            ],
-            "data-build",
-        )
+    module = (
+        "competition.initials.data.build_v2" if data_version in ("v2", "v3") else "competition.initials.data.build"
+    )
+    build_command = [
+        "python",
+        "-m",
+        module,
+        "--cache",
+        str(DATA_CACHE),
+        "--output",
+        str(output_dir),
     ]
+    if data_version == "v3":
+        build_command.extend(["--data-version", "3"])
+    commands = [(build_command, "data-build")]
     if spanish:
         commands.append((spanish_build_command(), "spanish-build"))
     return commands
@@ -1357,14 +1361,20 @@ def adapter_recipe(spec: dict[str, Any]) -> dict[str, Any]:
 
 def recipe_data_version(fields: dict[str, Any]) -> str:
     versions = set()
-    for dataset in fields.get("dataset", []):
-        parts = Path(str(dataset)).parts
+    datasets = [str(dataset) for dataset in fields.get("dataset", [])]
+    for dataset in datasets:
+        path = Path(dataset)
         for version, root in PROCESSED_DATA_ROOTS.items():
-            if root.name in parts:
-                versions.add(version)
+            try:
+                path.relative_to(root)
+            except ValueError:
+                continue
+            versions.add(version)
+    if not versions:
+        raise ValueError(f"recipe datasets match no known processed data root: {', '.join(datasets) or 'none given'}")
     if len(versions) > 1:
         raise ValueError("recipe datasets mix processed data versions")
-    return versions.pop() if versions else "v1"
+    return versions.pop()
 
 
 def data_version_for_spec(spec: dict[str, Any], override: str | None = None) -> str:
@@ -1748,8 +1758,8 @@ def evaluate(
     data_version = data_version_for_spec(spec)
     rank = adapter_rank(spec["adapter"]) if spec["adapter"] is not None else 64
     tag = result_tag(spec, options, SEED)
-    if data_version == "v2":
-        tag = clean_name(f"{tag}-data-v2", "result tag")
+    if data_version != "v1":
+        tag = clean_name(f"{tag}-data-{data_version}", "result tag")
     output_dir = RESULTS_ROOT / run_name / tag
     output_dir.mkdir(parents=True, exist_ok=True)
     print(f"commit={commit}", flush=True)

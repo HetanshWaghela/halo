@@ -5,10 +5,16 @@ import threading
 import unittest
 from pathlib import Path
 
+from evaluation._compat import letters_for, slots_match
 from evaluation.jsonl import read_jsonl
 from evaluation.mock_server import Handler, serve
 from evaluation.panels import abbreviation_length, tm1_user2_rows, turk_dialogue_rows
-from evaluation.repair import first_wrong_alpha_run, letters_with_spelled_words, spelled_word_actions
+from evaluation.repair import (
+    first_wrong_alpha_run,
+    letters_with_spelled_words,
+    simulate_strategy1,
+    spelled_word_actions,
+)
 from evaluation.run import completion_draws, load_instructed_examples, run
 
 
@@ -209,11 +215,32 @@ class ProtocolTest(unittest.TestCase):
         wrong = first_wrong_alpha_run(target, candidate)
         self.assertIsNotNone(wrong)
         self.assertEqual((6, "bathroom"), (wrong.index, wrong.word))
-        repaired = letters_with_spelled_words("i h t g t t b", {wrong.index: wrong.word})
-        self.assertEqual("i h t g t t b a t h r o o m", repaired)
+        repaired = letters_with_spelled_words("i h t g t t b", {wrong.index: "bath"})
+        self.assertEqual("i h t g t t bath", repaired)
+        self.assertTrue(slots_match(target, repaired))
+        whole_word = letters_with_spelled_words("i h t g t t b", {wrong.index: wrong.word})
+        self.assertEqual("i h t g t t bathroom", whole_word)
+        self.assertEqual("oka wha a", letters_with_spelled_words("oka w a", {1: "wha"}))
         self.assertEqual(7, spelled_word_actions("bathroom"))
 
-    def test_repair_request_uses_training_spelled_format(self) -> None:
+    def test_strategy1_repair_prompts_are_valid_target_slots(self) -> None:
+        target = "I'm ready, version 2.5 isn't ready."
+        letters = letters_for(target)
+        prompts = []
+
+        def query(spelled_letters: str) -> list[str]:
+            prompts.append(spelled_letters)
+            return []
+
+        result = simulate_strategy1(target, letters, ["Wrong words entirely."], query, lambda a, b: False, 3, 5)
+        self.assertFalse(result["success"])
+        self.assertGreaterEqual(len(prompts), 1)
+        for prompt in prompts:
+            with self.subTest(prompt=prompt):
+                self.assertTrue(slots_match(target, prompt))
+        self.assertEqual(prompts, [step["letters"] for step in result["steps"]])
+
+    def test_repair_request_uses_training_word_slot_format(self) -> None:
         port = self.start_server()
         target = "I have to go to the zebra."
         with tempfile.TemporaryDirectory() as directory:
@@ -226,7 +253,7 @@ class ProtocolTest(unittest.TestCase):
                 requests = [dict(payload) for payload in Handler.state.requests]
             self.assertGreaterEqual(len(requests), 2)
             self.assertIn("Letters: i h t g t t z", requests[0]["messages"][-1]["content"])
-            self.assertIn("Letters: i h t g t t z e b r a", requests[1]["messages"][-1]["content"])
+            self.assertIn("Letters: i h t g t t zebra", requests[1]["messages"][-1]["content"])
             item = read_jsonl(root / "out" / "per-item.jsonl")[0]
             self.assertEqual("zebra", item["repair"]["rounds"][0]["word"])
             self.assertEqual(4, item["repair"]["extra_letter_actions"])

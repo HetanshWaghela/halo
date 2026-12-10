@@ -42,13 +42,13 @@ def first_wrong_alpha_run(target: str, candidate: str, skip: set[int] | None = N
 
 
 def letters_with_spelled_words(letters: str, spelled: dict[int, str]) -> str:
-    """Render revealed words in the same form as the training data's spelled-word noise."""
+    """Render revealed word prefixes as single tokens in the training word-slot form."""
     output: list[str] = []
     word_index = 0
     for token in letters.split():
-        if len(token) == 1 and token.isalpha():
+        if token.isalpha():
             if word_index in spelled:
-                output.extend(spelled[word_index].lower())
+                output.append(spelled[word_index].lower())
             else:
                 output.append(token)
             word_index += 1
@@ -155,9 +155,9 @@ def simulate_strategy1(
 ) -> dict:
     """Simulate SpeakFaster Strategy 1 with letter-at-a-time keyword spelling.
 
-    The leftmost wrong word is kept active until it is fully spelled. A new word
-    is then chosen from the newest best option. Fully spelled words are not
-    selected again.
+    The letters sent to the model use word-slot tokens. The leftmost wrong word
+    is kept active until it is fully spelled. A new word is then chosen from the
+    newest best option. Fully spelled words are not selected again.
     """
     presses = initial_key_presses(letters)
     steps = []
