@@ -56,7 +56,7 @@ from competition.initials.data.noise import (
     stable_rng,
     stable_shuffle,
 )
-from competition.initials.data.sentences import first_sentence
+from competition.initials.data.sentences import first_sentence, split_sentences
 from competition.initials.data.v2_sources import (
     iter_abcd,
     iter_blended_skill_talk,
@@ -92,6 +92,8 @@ SEED = 42
 FIRST_LETTER_ROWS = 200_000
 FIRST_SENTENCE_SHARE = 0.70
 LONG_TARGET_MIN_WORDS = 13
+RUN_ON_MAX_SENTENCES = 2
+RUN_ON_MAX_UNPUNCTUATED_CLAUSE_WORDS = 16
 AGENT_CAP = 0.35
 SHORT_REPEAT_CAP = 15
 SERVICE_SOURCES = {"taskmaster2", "multiwoz22", "sgd", "multidogo", "abcd", "star"}
@@ -109,6 +111,7 @@ DIGIT_RUN_RE = re.compile(r"\d{9,}")
 SSN_RE = re.compile(r"(?<!\d)\d{3}-\d{2}-\d{4}(?!\d)")
 CARD_CANDIDATE_RE = re.compile(r"(?<!\d)(?:\d[ -]?){12,19}(?!\d)")
 EMAIL_RE = re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b")
+CLAUSE_PUNCTUATION_RE = re.compile(r"[.!?,;:…—–]")
 INPUT_FORMS = ("clean", "slots", "keyboard", "skipped", "doubled")
 DEFAULT_FORM_SHARES = {"clean": 0.62, "slots": 0.23, "keyboard": 0.12, "count": 0.03}
 PREFIXES = {
@@ -208,12 +211,16 @@ def collect_v2_rows(
     return rows
 
 
+def uses_first_sentence(row: V2Seed, seed: int, share: float) -> bool:
+    return stable_int(seed, "first-sentence", row.key, row.source) % 10_000 < int(share * 10_000)
+
+
 def apply_first_sentence_targets(
     rows: list[V2Seed], seed: int, share: float, preserve_min_words: int | None = None
 ) -> list[V2Seed]:
     output = []
     for row in rows:
-        use_first = stable_int(seed, "first-sentence", row.key, row.source) % 10_000 < int(share * 10_000)
+        use_first = uses_first_sentence(row, seed, share)
         preserve = preserve_min_words is not None and word_count(row.target) >= preserve_min_words
         if not use_first or preserve:
             output.append(row)
@@ -323,6 +330,52 @@ def is_long_target(row: V2Seed) -> bool:
     return word_count(row.target) >= LONG_TARGET_MIN_WORDS
 
 
+def max_unpunctuated_clause_words(text: str) -> int:
+    return max((word_count(clause) for clause in CLAUSE_PUNCTUATION_RE.split(text)), default=0)
+
+
+def is_run_on_long_target(row: V2Seed) -> bool:
+    if not is_long_target(row):
+        return False
+    return (
+        len(split_sentences(row.target)) > RUN_ON_MAX_SENTENCES
+        or max_unpunctuated_clause_words(row.target) > RUN_ON_MAX_UNPUNCTUATED_CLAUSE_WORDS
+    )
+
+
+def selective_long_drop_reason(row: V2Seed) -> str | None:
+    if is_run_on_long_target(row):
+        return "run_on_long_turn"
+    return None
+
+
+def filter_selective_long_rows(rows: list[V2Seed]) -> tuple[list[V2Seed], dict, dict[str, list[dict]]]:
+    kept = []
+    counts: Counter = Counter()
+    by_source: dict[str, Counter] = defaultdict(Counter)
+    examples: dict[str, list[dict]] = defaultdict(list)
+    for row in rows:
+        if is_long_target(row):
+            counts["long_rows"] += 1
+        reason = selective_long_drop_reason(row)
+        if reason is None:
+            kept.append(row)
+            continue
+        counts["rows_dropped"] += 1
+        counts[f"{reason}_rows_dropped"] += 1
+        by_source[row.source][reason] += 1
+        if len(examples[reason]) < 10:
+            examples[reason].append({"source": row.source, "group": row.group, "target": row.target})
+    counts["rows_dropped_by_source"] = {
+        source: sum(values.values()) for source, values in sorted(by_source.items())
+    }
+    counts["rows_dropped_by_source_and_reason"] = {
+        source: dict(sorted(values.items())) for source, values in sorted(by_source.items())
+    }
+    counts["after"] = len(kept)
+    return kept, dict(counts), dict(examples)
+
+
 def capped_length_allocations(weights: dict[str, int], capacities: dict[str, int], total: int) -> dict[str, int]:
     if total < 0:
         raise ValueError("length allocation total must not be negative")
@@ -394,11 +447,19 @@ def select_mixture(
         )
 
     long_target_rows = 0
+    requested_long_target_rows = 0
+    long_capacity_rows = 0
     long_quotas: dict[str, int] = {}
     if long_target_share is not None:
-        long_target_rows = int(round(total_rows * long_target_share))
+        requested_long_target_rows = int(round(total_rows * long_target_share))
+        long_target_rows = requested_long_target_rows
         weights = {source: min(quotas.get(source, 0), len(rows)) for source, rows in pools.items()}
-        capacities = {source: sum(1 for row in rows if is_long_target(row)) for source, rows in pools.items()}
+        capacities = {
+            source: min(quotas.get(source, 0), sum(1 for row in rows if is_long_target(row)))
+            for source, rows in pools.items()
+        }
+        long_capacity_rows = sum(capacities.values())
+        long_target_rows = min(long_target_rows, long_capacity_rows)
         long_quotas = capped_length_allocations(weights, capacities, long_target_rows)
 
     def try_select(row: V2Seed, source: str, quota: int, selected_ids: set[int], rejected_ids: set[int]) -> bool:
@@ -490,7 +551,9 @@ def select_mixture(
         stats["long_target_curriculum"] = {
             "minimum_words": LONG_TARGET_MIN_WORDS,
             "requested_share": long_target_share,
-            "requested_rows": long_target_rows,
+            "requested_rows": requested_long_target_rows,
+            "capacity_rows": long_capacity_rows,
+            "effective_requested_rows": long_target_rows,
             "selected_rows": selected_long_rows,
             "selected_share": selected_long_rows / len(final_rows) if final_rows else 0.0,
             "source_quotas": {source: long_quotas.get(source, 0) for source in sorted(pools)},
@@ -597,7 +660,9 @@ def count_noise_can_change(letters: str, kind: str) -> bool:
     raise ValueError(f"unknown count noise kind {kind!r}")
 
 
-def training_rows_v3(rows: list[V2Seed], seed: int, shares: dict[str, float]) -> tuple[list[dict], dict]:
+def training_rows_v3(
+    rows: list[V2Seed], seed: int, shares: dict[str, float], drop_bad_readmitted_long_targets: bool = False
+) -> tuple[list[dict], dict]:
     frequencies = Counter()
     for row in rows:
         for unit in slot_units(row.target):
@@ -607,6 +672,7 @@ def training_rows_v3(rows: list[V2Seed], seed: int, shares: dict[str, float]) ->
     ordered = stable_shuffle(seed, rows, "v2-train-order")
     output = []
     count_rendered_clean: Counter = Counter()
+    long_service_input_variants_dropped: Counter = Counter()
     slots_redrawn = 0
     slots_rendered_clean = 0
     slots_rows = 0
@@ -616,7 +682,17 @@ def training_rows_v3(rows: list[V2Seed], seed: int, shares: dict[str, float]) ->
         requested_form = form_for_row(row, seed, shares)
         form = requested_form
         rng = stable_rng(seed, "v2-noise", row.key, requested_form)
-        if requested_form == "clean":
+        drop_input_variant = (
+            drop_bad_readmitted_long_targets
+            and row.source in SERVICE_SOURCES
+            and is_long_target(row)
+            and requested_form in {"slots", "keyboard"}
+        )
+        if drop_input_variant:
+            typed = row.letters
+            form = "clean"
+            long_service_input_variants_dropped[requested_form] += 1
+        elif requested_form == "clean":
             typed = row.letters
         elif requested_form == "slots":
             slots_rows += 1
@@ -643,6 +719,7 @@ def training_rows_v3(rows: list[V2Seed], seed: int, shares: dict[str, float]) ->
         output.append(item)
     rendering = {
         "count_noise_rendered_clean": dict(sorted(count_rendered_clean.items())),
+        "long_service_input_variants_dropped": dict(sorted(long_service_input_variants_dropped.items())),
         "slots_rows_requested": slots_rows,
         "slots_redrawn": slots_redrawn,
         "slots_rendered_clean": slots_rendered_clean,
@@ -830,6 +907,8 @@ def build_v2(
     restore_long_targets: bool = False,
     long_target_share: float | None = None,
     restore_social_long_targets: bool = False,
+    drop_bad_readmitted_long_targets: bool = False,
+    first_sentence_share: float = FIRST_SENTENCE_SHARE,
 ) -> dict:
     if data_version not in {2, 3}:
         raise ValueError("data_version must be 2 or 3")
@@ -839,6 +918,10 @@ def build_v2(
         raise ValueError("long_target_share requires restore_long_targets")
     if restore_social_long_targets and not restore_long_targets:
         raise ValueError("restore_social_long_targets requires restore_long_targets")
+    if drop_bad_readmitted_long_targets and not restore_long_targets:
+        raise ValueError("drop_bad_readmitted_long_targets requires restore_long_targets")
+    if not 0.0 <= first_sentence_share <= 1.0:
+        raise ValueError("first sentence share must be between 0 and 1")
     shares = dict(DEFAULT_FORM_SHARES if form_shares is None else form_shares)
     if abs(sum(shares.values()) - 1.0) > 1e-9:
         raise ValueError("input form shares must sum to 1")
@@ -1043,7 +1126,7 @@ def build_v2(
         rows = apply_first_sentence_targets(
             rows,
             seed,
-            FIRST_SENTENCE_SHARE,
+            first_sentence_share,
             preserve_min_words=LONG_TARGET_MIN_WORDS if restore_long_targets else None,
         )
         if data_version == 3:
@@ -1107,6 +1190,13 @@ def build_v2(
         if source == "sgd" and not restore_long_targets:
             short = [row for row in rows if word_count(row.target) <= 12]
             rows = short if len(short) >= 45_000 else rows
+        if drop_bad_readmitted_long_targets:
+            rows, selective_counts, selective_examples = filter_selective_long_rows(rows)
+            quality["bad_long_target_filter"] = selective_counts
+            examples = {
+                **examples,
+                **{f"selective_{name}": values for name, values in selective_examples.items()},
+            }
         pools[source] = rows
         pool_stats[source] = {"quality": quality, "after_agent_cap": len(rows), "length": length_percentiles(rows)}
         quality_examples[source] = examples
@@ -1174,7 +1264,9 @@ def build_v2(
     mixture_stats["short_repeat_cap"] = short_repeat_cap
     rendering_stats = {}
     if data_version == 3:
-        train_rows, rendering_stats = training_rows_v3(mixture, seed, shares)
+        train_rows, rendering_stats = training_rows_v3(
+            mixture, seed, shares, drop_bad_readmitted_long_targets=drop_bad_readmitted_long_targets
+        )
     else:
         train_rows = training_rows_v2(mixture, seed, shares)
     train_info = write_rows(processed / "train.jsonl", train_rows)
@@ -1367,6 +1459,8 @@ def build_v2(
         "include_star": include_star,
         "restore_long_targets": restore_long_targets,
         "restore_social_long_targets": restore_social_long_targets,
+        "drop_bad_readmitted_long_targets": drop_bad_readmitted_long_targets,
+        "first_sentence_share": first_sentence_share,
         "long_target_share": long_target_share,
         "source_files_verified": checked,
         "input_form_shares": shares,
@@ -1442,6 +1536,17 @@ def main() -> None:
         action="store_true",
         help="also lift the 10-word PersonaChat, SODA and Blended Skill Talk source caps",
     )
+    parser.add_argument(
+        "--drop-bad-readmitted-long-targets",
+        action="store_true",
+        help="drop long run-ons and render long service rows clean instead of using slots or keyboard input forms",
+    )
+    parser.add_argument(
+        "--first-sentence-share",
+        type=float,
+        default=FIRST_SENTENCE_SHARE,
+        help="share of targets rewritten to their first sentence before cleaning and mixture selection",
+    )
     args = parser.parse_args()
     manifest = build_v2(
         args.cache,
@@ -1458,6 +1563,8 @@ def main() -> None:
         restore_long_targets=args.restore_long_targets,
         long_target_share=args.long_target_share,
         restore_social_long_targets=args.restore_social_long_targets,
+        drop_bad_readmitted_long_targets=args.drop_bad_readmitted_long_targets,
+        first_sentence_share=args.first_sentence_share,
     )
     print(f"rows train {manifest['mixture']['selected_rows']}")
     for source, count in sorted(manifest["rows_by_source"].items()):
