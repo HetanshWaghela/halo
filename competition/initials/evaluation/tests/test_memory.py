@@ -244,6 +244,32 @@ class NameRowsTest(unittest.TestCase):
         self.assertEqual(1, summary["memory_exact_words@3"]["hits"])
         self.assertGreater(summary["memory_exact_words@3"]["rate"], summary["baseline_exact_words@3"]["rate"])
 
+    def test_memory_pool_candidate_limit_uses_score_order_not_discovery_order(self) -> None:
+        rows = build_name_rows(
+            [row("dev-row", "I want to visit Alpha Place tonight.")],
+            [row(f"tm-{index}", f"I want to visit Name{index} Place tonight.") for index in range(20)],
+            distractor_count=20,
+        )
+        target = str((rows[0].get("messages") or [{}])[-1].get("content", ""))
+        candidates = [
+            {"text": "I want to go home.", "seqlogprob": -0.1, "first_draw": 0},
+            {"text": "I want to visit today.", "seqlogprob": -0.3, "first_draw": 1},
+            {"text": target, "seqlogprob": -0.2, "first_draw": 2},
+        ]
+        ranked = sorted(candidates, key=lambda candidate: -float(candidate["seqlogprob"]))
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            name_path = root / "names.jsonl"
+            dev_path = root / "dev.jsonl"
+            tm_path = root / "tm.jsonl"
+            write_jsonl(name_path, rows[:1])
+            write_jsonl(dev_path, [{"id": "dev-row", "ranked": ranked, "candidates": candidates}])
+            write_jsonl(tm_path, [])
+            summary = evaluate_memory_pool(
+                name_path, dev_path, tm_path, root / "out", row_limit=1, bonus=2.0, candidate_limit=2
+            )
+        self.assertEqual(1, summary["memory_exact_words@3"]["hits"])
+
     def test_rows_whose_detail_already_appears_in_context_are_excluded(self) -> None:
         rows = build_name_rows(
             [row("dev-row", "I want to visit Alpha Place tonight.", context="A: Tell me about Alpha Place.")],

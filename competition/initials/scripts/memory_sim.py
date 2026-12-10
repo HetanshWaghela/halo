@@ -45,6 +45,13 @@ def evaluate_memory_pool(
         target_names = {str(entry.get("text", "")) for entry in entries if entry.get("role") == "target"}
         distractors = {str(entry.get("text", "")) for entry in entries if entry.get("role") == "distractor"}
         candidates = copy.deepcopy(prediction.get("candidates") or [])
+        candidates.sort(
+            key=lambda candidate: (
+                -float(candidate.get("seqlogprob", 0.0)),
+                int(candidate.get("first_draw", 0)),
+                str(candidate.get("text", "")),
+            )
+        )
         if candidate_limit is not None:
             candidates = candidates[:candidate_limit]
         baseline_hit = exact_at_k(
