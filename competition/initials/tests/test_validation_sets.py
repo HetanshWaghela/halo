@@ -58,6 +58,8 @@ class ValidationSetsTest(unittest.TestCase):
         aac_everyday = sum(quota.count for quota in spec.quotas if quota.domain in {"aac", "everyday"})
         self.assertEqual(service, 150)
         self.assertEqual(aac_everyday, 150)
+        self.assertEqual(sum(quota.count for quota in spec.quotas if quota.domain == "aac"), 75)
+        self.assertEqual(sum(quota.count for quota in spec.quotas if quota.domain == "everyday"), 75)
         for start, end, expected in ((1, 3, 75), (4, 9, 150), (10, 25, 75)):
             total = sum(quota.count for quota in spec.quotas if quota.min_words == start and quota.max_words == end)
             self.assertEqual(total, expected)

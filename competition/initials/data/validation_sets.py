@@ -74,8 +74,8 @@ def validation_specs() -> dict[str, ValidationSpec]:
     gate_quotas = []
     for domain, short, middle, long_count in (
         ("service", 37, 75, 38),
-        ("aac", 19, 38, 19),
-        ("everyday", 19, 37, 18),
+        ("aac", 19, 38, 18),
+        ("everyday", 19, 37, 19),
     ):
         gate_quotas.extend(
             (
@@ -499,7 +499,7 @@ def build_validation_sets(
             "service": sorted(SERVICE_SOURCES),
             "aac": "sources beginning with aac-",
             "everyday": "training-side sources that are neither service nor AAC",
-            "gate300_aac_everyday_half": "76 AAC rows and 74 everyday rows, summing to the required 150",
+            "gate300_aac_everyday_half": "75 AAC rows and 75 everyday rows, summing to the required 150",
             "val_short_length": "1 to 12 words",
         },
         "selection_rule": {
