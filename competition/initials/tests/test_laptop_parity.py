@@ -32,6 +32,17 @@ class LaptopParityTest(unittest.TestCase):
         self.assertIn("[Dd]", payload["grammar"])
         self.assertEqual(8, payload["n"])
 
+    def test_unconstrained_sample_ranking_filters_before_fallback(self):
+        response = {
+            "choices": [
+                {"message": {"content": "dog cat"}, "logprobs": {"content": [{"id": 1, "logprob": -0.1}]}},
+                {"message": {"content": "cat dog"}, "logprobs": {"content": [{"id": 2, "logprob": -2.0}]}},
+            ]
+        }
+        ranked, ranking = laptop_parity.rank_laptop_response(response, "c d", "sample")
+        self.assertEqual("seqlogprob", ranking)
+        self.assertEqual(["cat dog"], [row["text"] for row in ranked])
+
     def test_sequence_logprob_ranking_deduplicates_tokenizations(self):
         sequences = [
             {"text": "cat dog", "token_ids": (1, 2), "seqlogprob": -2.0},

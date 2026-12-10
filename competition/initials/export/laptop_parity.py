@@ -25,7 +25,11 @@ from competition.initials.evaluation.client import (  # noqa: E402
     completion_choices,
     completion_texts,
 )
-from competition.initials.evaluation.decoding import max_tokens_for_letters  # noqa: E402
+from competition.initials.evaluation.decoding import (  # noqa: E402
+    draws_for_ranking,
+    letters_match,
+    max_tokens_for_letters,
+)
 from competition.initials.evaluation.jsonl import sha256_file, write_json, write_jsonl  # noqa: E402
 from competition.initials.evaluation.letter_gbnf import letters_gbnf  # noqa: E402
 from competition.initials.evaluation.run import DRAW_COUNT, load_rows  # noqa: E402
@@ -160,12 +164,21 @@ def rank_laptop_sequences(
     return ranked
 
 
-def rank_laptop_response(response: dict[str, Any], letters: str, decoder: str) -> tuple[list[dict[str, Any]], str]:
+def rank_laptop_response(
+    response: dict[str, Any], letters: str, decoder: str, slip_penalty: float = 3.05
+) -> tuple[list[dict[str, Any]], str]:
     sequences = response_sequences(response)
     if sequences is not None:
-        penalty = 3.05 if decoder == "sample-slip-grammar" else None
+        if decoder == "sample":
+            matched = [sequence for sequence in sequences if letters_match(str(sequence["text"]), letters)]
+            if matched:
+                sequences = matched
+        penalty = float(slip_penalty) if decoder == "sample-slip-grammar" else None
         return rank_laptop_sequences(sequences, letters, penalty), "seqlogprob"
-    return rank_draws(completion_texts(response), letters), "frequency"
+    texts = completion_texts(response)
+    if decoder == "sample":
+        texts, _fallback = draws_for_ranking(texts, letters, "filter")
+    return rank_draws(texts, letters), "frequency"
 
 
 def collect_laptop(
@@ -177,6 +190,7 @@ def collect_laptop(
     draws: int = DRAW_COUNT,
     temperature: float = 0.7,
     top_p: float = 0.9,
+    slip_penalty: float = 3.05,
     probe: Any | None = None,
 ) -> tuple[list[dict[str, Any]], list[float]]:
     items = []
@@ -188,7 +202,7 @@ def collect_laptop(
         texts = completion_texts(response)
         if len(texts) != draws:
             raise RuntimeError(f"{row['id']}: laptop returned {len(texts)} draws, expected {draws}")
-        ranked, ranking = rank_laptop_response(response, row["letters"], decoder)
+        ranked, ranking = rank_laptop_response(response, row["letters"], decoder, slip_penalty)
         items.append(
             {
                 "id": row["id"],
@@ -338,6 +352,7 @@ def run_parity(
     temperature: float = 0.7,
     top_p: float = 0.9,
     draws: int = DRAW_COUNT,
+    slip_penalty: float = 3.05,
 ) -> dict[str, Any]:
     missing = [row["id"] for row in rows if row["id"] not in server_top3]
     if missing:
@@ -363,10 +378,20 @@ def run_parity(
             draws=draws,
             temperature=temperature,
             top_p=top_p,
+            slip_penalty=slip_penalty,
             probe=probe,
         )
     items, latencies = collect_laptop(
-        rows, client, served_model, decoder, seed, draws=draws, temperature=temperature, top_p=top_p, probe=probe
+        rows,
+        client,
+        served_model,
+        decoder,
+        seed,
+        draws=draws,
+        temperature=temperature,
+        top_p=top_p,
+        slip_penalty=slip_penalty,
+        probe=probe,
     )
     server_items = []
     laptop_hits = []
@@ -389,7 +414,7 @@ def run_parity(
                 "p50": percentile_nearest(latencies, 0.50),
                 "p95": percentile_nearest(latencies, 0.95),
             },
-            "sampler": {"draws": draws, "temperature": temperature, "top_p": top_p},
+            "sampler": {"draws": draws, "temperature": temperature, "top_p": top_p, "slip_penalty": slip_penalty},
             "server": {"top3_hits": sum(server_hits)},
             "laptop": {
                 "top3_hits": sum(laptop_hits),
@@ -417,11 +442,12 @@ def main() -> int:
     parser.add_argument("--seed", type=int, default=SEED)
     parser.add_argument("--temperature", type=float, default=0.7)
     parser.add_argument("--top-p", type=float, default=0.9)
+    parser.add_argument("--slip-penalty", type=float, default=3.05)
     parser.add_argument("--warmup", type=int, default=8)
     parser.add_argument("--stub-model", action="store_true", help="exercise the harness without model weights")
     args = parser.parse_args()
-    if args.items < 1 or args.warmup < 0 or args.draws < 1:
-        parser.error("--items and --draws must be positive and --warmup non-negative")
+    if args.items < 1 or args.warmup < 0 or args.draws < 1 or args.slip_penalty < 0:
+        parser.error("--items and --draws must be positive and --warmup and --slip-penalty non-negative")
     rows = load_rows(args.rows)[: args.items]
     if len(rows) != args.items:
         raise ValueError(f"requested {args.items} rows but {args.rows} has {len(rows)}")
@@ -467,6 +493,7 @@ def main() -> int:
             args.temperature,
             args.top_p,
             draws=args.draws,
+            slip_penalty=args.slip_penalty,
         )
     finally:
         if process is not None:
