@@ -26,6 +26,32 @@ class ModalAppTest(unittest.TestCase):
             command,
         )
 
+    def test_beam_command_passes_exact_search_options(self):
+        command = modal_app.beam_command("panel.jsonl", "out", "adapter", "16,32,64", 200, "tm1-plan", 0.25, "system")
+        self.assertEqual(
+            [
+                "python",
+                "competition/initials/scripts/beam_eval.py",
+                "--panel",
+                "panel.jsonl",
+                "--output-dir",
+                "out",
+                "--beam-widths",
+                "16,32,64",
+                "--selection",
+                "tm1-plan",
+                "--base-prior",
+                "0.25",
+                "--adapter",
+                "adapter",
+                "--rows",
+                "200",
+                "--system",
+                "system",
+            ],
+            command,
+        )
+
     def test_training_billing_record_names_both_recipes(self):
         record = modal_app.training_billing_record(
             "competition/initials/recipes/initials-v3.yaml",
