@@ -10,6 +10,7 @@ import socket
 import subprocess
 import sys
 import time
+import traceback
 import urllib.error
 import urllib.request
 from contextlib import contextmanager, suppress
@@ -1663,17 +1664,39 @@ def run_grid_entries(
             f"repeat={entry['repeat_number']}/{entry['repeats']} seed={entry['seed']} data_version={data_version}",
             flush=True,
         )
-        results = run_evaluation_entry(
-            spec,
-            entry["panels"],
-            endpoint,
-            output_dir,
-            options,
-            entry["seed"],
-            processed_dirs[data_version],
-            general=entry["general"],
-            data_version=data_version,
-        )
+        try:
+            results = run_evaluation_entry(
+                spec,
+                entry["panels"],
+                endpoint,
+                output_dir,
+                options,
+                entry["seed"],
+                processed_dirs[data_version],
+                general=entry["general"],
+                data_version=data_version,
+            )
+        except Exception as error:  # noqa: BLE001 - one failed entry must not discard the rest of a paid grid
+            elapsed = print_timing(f"entry-{position}-{entry['output_tag']}", entry_start)
+            print(f"grid_entry_failed={position} tag={entry['output_tag']} error={error!r}", flush=True)
+            traceback.print_exc()
+            entry_times.append(
+                {
+                    "position": position,
+                    "entry_index": entry["entry_index"],
+                    "repeat_index": entry["repeat_index"],
+                    "seed": entry["seed"],
+                    "model": spec["spec"],
+                    "tag": entry["output_tag"],
+                    "panels": entry["panels"],
+                    "general": entry["general"],
+                    "data_version": data_version,
+                    "wall_seconds": elapsed,
+                    "output_dir": str(output_dir),
+                    "error": repr(error),
+                }
+            )
+            continue
         elapsed = print_timing(f"entry-{position}-{entry['output_tag']}", entry_start)
         document = evaluation_document(run_name, commit, digest, entry["seed"], spec, options, results)
         document["billed_seconds"] = math.ceil(elapsed)
@@ -1876,6 +1899,7 @@ def evaluate_grid(entries: list[dict[str, Any]], run_name: str, commit: str, dig
             stage_times["vllm_ready"] = print_timing("vllm-ready", server_start)
             entry_times = run_grid_entries(expanded, endpoint, grid_root, processed_dirs, run_name, commit, digest)
         billed = math.ceil(time.time() - start)
+        failed = [entry["tag"] for entry in entry_times if "error" in entry]
         document: dict[str, Any] = {
             "schema": 1,
             "kind": "evaluation-grid",
@@ -1883,6 +1907,7 @@ def evaluate_grid(entries: list[dict[str, Any]], run_name: str, commit: str, dig
             "commit": commit,
             "image_digest": digest,
             "entries": entry_times,
+            "failed_entries": failed,
             "stage_times": stage_times,
             "billed_seconds": billed,
         }
@@ -1897,10 +1922,13 @@ def evaluate_grid(entries: list[dict[str, Any]], run_name: str, commit: str, dig
                 "billed_seconds": billed,
                 "entries": entry_times,
                 "stage_times": stage_times,
-                "returncode": 0,
+                "failed_entries": failed,
+                "returncode": 1 if failed else 0,
             },
         )
         print(f"modal_billed_seconds={billed}", flush=True)
+        if failed:
+            raise RuntimeError(f"{len(failed)} grid entries failed; the others finished: {', '.join(failed)}")
         return document
     finally:
         volume.commit()

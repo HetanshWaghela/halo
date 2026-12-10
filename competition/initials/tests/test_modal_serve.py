@@ -789,6 +789,120 @@ class ModalServeTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "data-version"):
             modal_serve.parse_grid_document(document)
 
+    def test_grid_records_a_failed_entry_and_runs_the_rest(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            volume = root / "volume"
+            volume.mkdir()
+            document = {
+                "schema": 1,
+                "runs": [
+                    {"model": "base", "panels": ["dev"], "general": False, "repeats": 1, "draws": 8},
+                    {"model": "base", "panels": ["dev"], "general": False, "repeats": 1, "draws": 16},
+                ],
+            }
+            with mock.patch.object(modal_serve, "VOLUME_ROOT", volume):
+                expanded = modal_serve.expand_grid_entries(modal_serve.parse_grid_document(document))
+            calls = []
+
+            def fake_entry(spec, panels, endpoint, output_dir, options, seed, processed_dir, **kwargs):
+                calls.append(options.draws)
+                if len(calls) == 1:
+                    raise RuntimeError("first entry broke")
+                return {"panels": {}}
+
+            written = []
+            with (
+                mock.patch.object(modal_serve, "VOLUME_ROOT", volume),
+                mock.patch.object(modal_serve, "run_evaluation_entry", fake_entry),
+                mock.patch.object(modal_serve, "evaluation_document", lambda *args: {"ok": True}),
+                mock.patch.object(modal_serve, "write_evaluation_outputs", lambda out, doc: written.append(out)),
+            ):
+                entry_times = modal_serve.run_grid_entries(
+                    expanded, "http://unused", root / "grid", {"v1": root}, "fail-test", "c" * 40, "digest"
+                )
+            self.assertEqual([8, 16], calls)
+            self.assertEqual(2, len(entry_times))
+            self.assertIn("first entry broke", entry_times[0]["error"])
+            self.assertNotIn("error", entry_times[1])
+            self.assertEqual([Path(entry_times[1]["output_dir"])], written)
+
+    def test_new_final_grid_entry_kinds_run_against_mock_server(self):
+        port = self.start_mock_server()
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            volume = root / "volume"
+            volume.mkdir()
+            processed_v3 = self.write_processed_fixture(root, "processed-v3")
+            v3_model = "checkpoints/testcommit/initials-v3/checkpoint-3000"
+            adapter = volume / v3_model
+            adapter.mkdir(parents=True)
+            (adapter / "adapter_config.json").write_text(json.dumps({"r": 16}), encoding="utf-8")
+            common = {"general": False, "repeats": 1, "draws": 8, "temperature": 1.0, "top-p": 1.0}
+            document = {
+                "schema": 1,
+                "runs": [
+                    {"model": v3_model, "panels": ["dev"], **common, "decode": "free", "rank": "freq"},
+                    {
+                        "model": "base",
+                        "panels": ["dev"],
+                        **common,
+                        "decode": "filter",
+                        "rank": "seqlogprob",
+                        "prompt-variant": "instructed",
+                    },
+                    {
+                        "model": v3_model,
+                        "panels": ["dev"],
+                        **common,
+                        "decode": "filter",
+                        "rank": "seqlogprob",
+                        "repair-sim": "strategy1",
+                        "repair-max-steps": 3,
+                    },
+                ],
+            }
+            with mock.patch.object(modal_serve, "VOLUME_ROOT", volume):
+                expanded = modal_serve.expand_grid_entries(modal_serve.parse_grid_document(document))
+            grid_root = root / "grid"
+            grid_root.mkdir()
+            real_run_logged = modal_serve.run_logged
+
+            def local_run_logged(command, log_stem, cwd="/workspace"):
+                return real_run_logged([sys.executable, *command[1:]], log_stem, cwd=str(modal_serve.REPO_ROOT))
+
+            def local_subprocess_env():
+                env = os.environ.copy()
+                env["PYTHONPATH"] = str(modal_serve.REPO_ROOT)
+                return env
+
+            with (
+                mock.patch.object(modal_serve, "VOLUME_ROOT", volume),
+                mock.patch.object(modal_serve, "subprocess_env", local_subprocess_env),
+                mock.patch.object(modal_serve, "run_logged", local_run_logged),
+            ):
+                entry_times = modal_serve.run_grid_entries(
+                    expanded,
+                    f"http://127.0.0.1:{port}",
+                    grid_root,
+                    {"v1": processed_v3, "v3": processed_v3},
+                    "kinds-test",
+                    "c" * 40,
+                    "digest-test",
+                )
+            self.assertEqual(3, len(entry_times))
+            for entry in entry_times:
+                self.assertNotIn("error", entry, entry.get("error"))
+                summary = Path(entry["output_dir"]) / "evaluation-summary.json"
+                self.assertTrue(summary.is_file(), summary)
+                scored = list(Path(entry["output_dir"]).rglob("scored-items.jsonl"))
+                self.assertTrue(scored, entry["output_dir"])
+                self.assertTrue(all(path.stat().st_size > 0 for path in scored), scored)
+            with Handler.state.lock:
+                models = [payload["model"] for payload in Handler.state.requests]
+            self.assertIn("initials-v3-checkpoint-3000", models)
+            self.assertIn(modal_serve.BASE_MODEL, models)
+
     def test_mixed_grid_prepares_versions_once_and_scores_entries_with_mock_server(self):
         port = self.start_mock_server()
         with tempfile.TemporaryDirectory() as directory:
