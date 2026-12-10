@@ -218,7 +218,7 @@ def train(recipe: str, commit: str, digest: str, cooldown_recipe: str | None = N
     return rc
 
 
-@app.function(image=image, gpu="H100", volumes={"/mnt/halo": volume}, timeout=4 * 3600)
+@app.function(image=image, gpu="H100", volumes={"/mnt/halo": volume}, timeout=55 * 60)
 def klrescue(recipe: str, initial_adapter: str, commit: str, digest: str) -> int:
     start = time.time()
     for subdir in ("hf", "hf/datasets", "tmp", "checkpoints", "billing"):
