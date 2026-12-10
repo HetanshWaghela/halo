@@ -165,7 +165,9 @@ def candidate_rows(
 ) -> list[dict[str, Any]]:
     rows = []
     for index, candidate in enumerate(beam_candidates):
-        adapter_logprob = float(candidate.logprob)
+        model_logprob = getattr(candidate, "model_logprob", None)
+        adapter_logprob = float(candidate.logprob if model_logprob is None else model_logprob)
+        memory_credit = float(getattr(candidate, "memory_credit", 0.0))
         rank_score = adapter_logprob
         row: dict[str, Any] = {
             "text": candidate.text,
@@ -184,6 +186,11 @@ def candidate_rows(
             row["adapter_seqlogprob"] = adapter_logprob
             row["base_logprob"] = base_logprob
             row["base_prior_weight"] = base_prior
+        if memory_credit:
+            row["model_seqlogprob"] = adapter_logprob
+            row["memory_credit"] = memory_credit
+            row["memory_matches"] = list(getattr(candidate, "memory_matches", ()) or ())
+            rank_score += memory_credit
         row["seqlogprob"] = rank_score
         rows.append(row)
     rows.sort(key=lambda row: (-float(row["seqlogprob"]), int(row["first_draw"]), str(row["text"])))

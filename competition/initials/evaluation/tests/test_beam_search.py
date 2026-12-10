@@ -7,7 +7,14 @@ from transformers import GPT2Config, GPT2LMHeadModel
 from transformers.models.gemma4.configuration_gemma4 import Gemma4Config
 from transformers.models.gemma4.modeling_gemma4 import Gemma4ForConditionalGeneration
 
-from evaluation.beam_search import BeamCandidate, batched_sequence_logprobs, constrained_beam_search, sequence_logprob
+from evaluation.beam_search import (
+    BeamCandidate,
+    SearchWordBonus,
+    _memory_update,
+    batched_sequence_logprobs,
+    constrained_beam_search,
+    sequence_logprob,
+)
 from evaluation.letter_fsa import LetterFSA
 from evaluation.text_units import normalize_words
 
@@ -209,6 +216,55 @@ class BeamSearchTest(unittest.TestCase):
         self.assertGreater(len(result), 0)
         for row in result:
             self.assertAlmostEqual(sequence_logprob(model, self.prompt, row.token_ids), row.logprob, delta=1e-4)
+
+    def test_word_bonus_preserves_raw_score_and_credits_completed_memory_words(self) -> None:
+        bonus = SearchWordBonus(alpha_start=1, alpha_end=2, words=("cat",), credit=5.0, label="cat")
+        result = constrained_beam_search(
+            self.model,
+            self.tokenizer,
+            self.prompt,
+            "a c",
+            8,
+            6,
+            fsa=self.fsa,
+            word_bonuses=(bonus,),
+        )
+        self.assertGreater(len(result), 0)
+        first = result[0]
+        self.assertEqual(("cat",), first.memory_matches)
+        self.assertEqual(5.0, first.memory_credit)
+        self.assertAlmostEqual(
+            sequence_logprob(self.model, self.prompt, first.token_ids), first.model_logprob, delta=1e-4
+        )
+        self.assertAlmostEqual(first.model_logprob + 5.0, first.logprob, delta=1e-4)
+
+    def test_overlapping_memory_bonuses_prefer_the_longer_span_once(self) -> None:
+        start = self.fsa.start("a o g")
+        state = type(start)(program=start.program, index=len(start.program.kinds))
+        bonuses = (
+            SearchWordBonus(1, 2, ("olive",), 2.0, "Olive"),
+            SearchWordBonus(1, 3, ("olive", "garden"), 4.0, "Olive Garden"),
+        )
+        marks, credit = _memory_update("A Olive Garden", state, bonuses, frozenset())
+        self.assertEqual(4.0, credit)
+        self.assertEqual(frozenset({1}), marks)
+
+    def test_banned_normalized_sentences_never_reenter_finished_results(self) -> None:
+        baseline = constrained_beam_search(self.model, self.tokenizer, self.prompt, "a c", 8, 6, fsa=self.fsa)
+        banned = baseline[0].text
+        result = constrained_beam_search(
+            self.model,
+            self.tokenizer,
+            self.prompt,
+            "a c",
+            8,
+            6,
+            fsa=self.fsa,
+            banned_texts={banned.lower()},
+        )
+        self.assertGreater(len(result), 0)
+        self.assertNotIn(banned, [row.text for row in result])
+        self.assertNotIn(normalize_words(banned), {normalize_words(row.text) for row in result})
 
     def test_end_turn_token_is_scored_and_returned_once(self) -> None:
         result = constrained_beam_search(self.model, self.tokenizer, self.prompt, "a c", 8, 6, fsa=self.fsa)

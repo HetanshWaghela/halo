@@ -111,6 +111,7 @@ def load_rows(input_path: Path, answers_path: Path | None = None) -> list[dict[s
                 "noise": str(meta.get("noise", "unknown")),
                 "wording": str(meta.get("wording", "unknown")),
                 "near_duplicate": bool(meta.get("near_duplicate", False)),
+                "meta": dict(meta),
             }
         )
     return rows

@@ -501,6 +501,59 @@ class ModalServeTest(unittest.TestCase):
         self.assertIn("beam16", expanded[0]["output_tag"])
         self.assertIn("baseprior0.25", expanded[0]["output_tag"])
 
+    def test_grid_accepts_correction_and_memory_beam_options(self):
+        document = {
+            "schema": 1,
+            "runs": [
+                {
+                    "model": "base",
+                    "panels": ["dev", "name-rows"],
+                    "general": False,
+                    "decode": "beam",
+                    "rank": "seqlogprob",
+                    "correction-sim": "monotone",
+                    "correction-max-steps": 2,
+                    "memory": "both",
+                    "memory-bonus": 1.5,
+                }
+            ],
+        }
+        entries = modal_serve.parse_grid_document(document)
+        expanded = modal_serve.expand_grid_entries(entries)
+        options = expanded[0]["options"]
+        self.assertEqual("monotone", options["correction_sim"])
+        self.assertEqual(2, options["correction_max_steps"])
+        self.assertEqual("both", options["memory_mode"])
+        self.assertEqual(1.5, options["memory_bonus"])
+        self.assertIn("monotone2", expanded[0]["output_tag"])
+        self.assertIn("memory-both", expanded[0]["output_tag"])
+        self.assertIn("memorybonus1.5", expanded[0]["output_tag"])
+
+    def test_grid_rejects_correction_and_memory_outside_beam(self):
+        document = {
+            "schema": 1,
+            "runs": [
+                {
+                    "model": "base",
+                    "panels": ["dev"],
+                    "general": False,
+                    "decode": "filter",
+                    "correction-sim": "monotone",
+                }
+            ],
+        }
+        with self.assertRaisesRegex(ValueError, "correction_sim=monotone requires decode=beam"):
+            modal_serve.parse_grid_document(document)
+        document["runs"][0]["correction-sim"] = "none"
+        document["runs"][0]["memory"] = "prompt"
+        with self.assertRaisesRegex(ValueError, "memory modes require decode=beam"):
+            modal_serve.parse_grid_document(document)
+        document["runs"][0]["decode"] = "beam"
+        document["runs"][0]["rank"] = "seqlogprob"
+        document["runs"][0]["memory-bonus"] = -1
+        with self.assertRaisesRegex(ValueError, "memory_bonus"):
+            modal_serve.parse_grid_document(document)
+
     def test_grid_rejects_freq_ranking_for_beam_decode(self):
         document = {
             "schema": 1,

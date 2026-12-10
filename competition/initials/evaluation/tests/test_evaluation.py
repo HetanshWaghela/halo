@@ -8,7 +8,7 @@ from pathlib import Path
 from evaluation._compat import letters_for
 from evaluation.baselines.ngram import beam_search, load_model, save_model, train_from_sentences
 from evaluation.fresh import build_files
-from evaluation.interaction import static_interaction
+from evaluation.interaction import correction_interaction, static_interaction
 from evaluation.jsonl import read_jsonl
 from evaluation.mock_server import Handler, serve
 from evaluation.prepare import prepare
@@ -53,6 +53,26 @@ class EvaluationTest(unittest.TestCase):
         miss = static_interaction(target, letters, [])
         self.assertGreater(miss["actions"], hit["actions"])
         self.assertEqual(0, miss["suggestions_read"])
+
+    def test_correction_interaction_charges_initial_screen_correction_and_fallback(self) -> None:
+        target = "I need coffee."
+        letters = "i n c"
+        hit = correction_interaction(target, letters, {"success": True, "charged_actions": 2, "searches": 1})
+        self.assertEqual(6, hit["actions"])
+        self.assertEqual(2, hit["requests"])
+        miss = correction_interaction(
+            target,
+            letters,
+            {"success": False, "charged_actions": 2, "searches": 1, "final": {"best": "I need tea."}},
+        )
+        self.assertGreater(miss["actions"], hit["actions"])
+        self.assertGreater(miss["completion_keys"], 0)
+
+    def test_interaction_counts_multi_character_digit_slots_as_key_presses(self) -> None:
+        target = "Room 22 is ready."
+        letters = "r 22 i r"
+        hit = static_interaction(target, letters, [{"text": target}])
+        self.assertEqual(5, hit["letter_keys"])
 
     def test_trigram_beam_and_deterministic_save(self) -> None:
         model = train_from_sentences(

@@ -19,7 +19,8 @@ def contains_template_marker(text: str) -> bool:
     return any(marker in text for marker in TEMPLATE_MARKERS)
 
 
-def _clean_field(text: str) -> str:
+def clean_prompt_field(text: str) -> str:
+    """Collapse whitespace and neutralize template-like angle and square brackets."""
     text = " ".join(str(text).split())
     return text.replace("<", "‹").replace(">", "›").replace("[", "［").replace("]", "］")
 
@@ -33,10 +34,10 @@ def build_prompt(history: Sequence[tuple[str, str]], letters: str) -> str:
         for speaker, text in recent:
             if speaker not in {"A", "B"}:
                 raise ValueError(f"speaker must be A or B, got {speaker!r}")
-            lines.append(f"{speaker}: {_clean_field(text)}")
+            lines.append(f"{speaker}: {clean_prompt_field(text)}")
     else:
         lines.append("Conversation so far: (none)")
-    lines.extend(["", f"Letters: {_clean_field(letters)}"])
+    lines.extend(["", f"Letters: {clean_prompt_field(letters)}"])
     return "\n".join(lines)
 
 
@@ -55,4 +56,4 @@ def replace_prompt_letters(prompt: str, letters: str) -> str:
     if marker not in prompt:
         raise ValueError("prompt has no Letters line")
     prefix, _ = prompt.rsplit(marker, 1)
-    return prefix + marker + _clean_field(letters)
+    return prefix + marker + clean_prompt_field(letters)

@@ -221,9 +221,162 @@ class BeamRuntimeTest(unittest.TestCase):
                 )
             parsed = modal_serve.summarize_panel(panel, output / "summary.json")
             scored = (output / "scored-items.jsonl").read_text(encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "memory modes require"):
+                beam_runtime.evaluate_beam_panel(
+                    panel,
+                    root / "missing-memory-out",
+                    session,
+                    42,
+                    BeamOptions(memory_mode="prompt"),
+                    None,
+                    "",
+                    [],
+                    None,
+                    "v1",
+                    "m" * 64,
+                )
         self.assertEqual(1, parsed["input"]["rows"])
         self.assertEqual(1.0, parsed["metrics"]["new"]["exact_words@1"]["rate"])
         self.assertIn('"beam_width":32', scored)
+
+    def test_monotone_correction_reruns_search_with_raw_exact_slots_and_bans(self):
+        row = fixture_row()
+        row["target"] = "I need, coffee now."
+        row["letters"] = "i n , c n"
+        row["prompt"] = "Conversation so far:\nA: Hi.\n\nLetters: i n , c n"
+        target = row["target"]
+        initial_texts = [
+            "I want, tea tonight.",
+            "I want, coffee soon.",
+            "I need, tea tonight.",
+            target,
+        ]
+        calls = []
+        locks = []
+        bans = []
+
+        def custom_result(constraint_letters, hit):
+            result = fake_result(constraint_letters)
+            texts = [target] if hit else initial_texts
+            ranked = [
+                {"text": text, "rank": index, "votes": 1, "letter_fit": 0, "first_draw": index - 1}
+                for index, text in enumerate(texts, 1)
+            ]
+            result["ranked"] = ranked
+            result["candidates"] = [dict(entry) for entry in ranked]
+            return result
+
+        def fake_beam_request(
+            row,
+            prompt,
+            constraint_letters,
+            session,
+            options,
+            examples,
+            exact_slots=None,
+            banned_texts=None,
+            memory_entries=None,
+        ):
+            calls.append(constraint_letters)
+            locks.append(exact_slots)
+            bans.append(set(banned_texts or ()))
+            hit = exact_slots == {0, 3} and "ne" in constraint_letters
+            return custom_result(constraint_letters, hit)
+
+        session = type("Session", (), {"system": "test-system"})()
+        with patch.object(beam_runtime, "beam_request", fake_beam_request):
+            item = beam_runtime.generate_beam_item(
+                row,
+                session,
+                42,
+                BeamOptions(correction_sim="monotone", correction_max_steps=3),
+                [],
+            )
+        result = item["correction_sim"]
+        self.assertTrue(result["success"])
+        self.assertEqual([], result["regression_events"])
+        self.assertEqual([], result["locked_word_violations"])
+        self.assertEqual([], result["typed_letter_violations"])
+        self.assertEqual([], result["rejected_returns"])
+        self.assertIn({0, 3}, locks)
+        self.assertTrue(any(banned for banned in bans[1:]), bans)
+        self.assertNotIn(target, set().union(*bans[1:]) if len(bans) > 1 else set())
+        self.assertEqual("i ne , coffee n", result["steps"][0]["letters"])
+
+    def test_embedded_memory_rows_are_materialized_and_scoped_by_profile(self):
+        row = fixture_row()
+        row["target"] = "I want to Olive Garden."
+        row["letters"] = "i w t o g"
+        row["prompt"] = "Conversation so far: (none)\n\nLetters: i w t o g"
+        message_row = {
+            "id": row["id"],
+            "messages": [
+                {"role": "user", "content": row["prompt"]},
+                {"role": "assistant", "content": row["target"]},
+            ],
+            "meta": {
+                "letters": row["letters"],
+                "group": row["group"],
+                "wording": row["wording"],
+                "noise": row["noise"],
+                "memory": {
+                    "profile": "row-1",
+                    "entries": [{"text": "Olive Garden", "kind": "name", "role": "target"}],
+                },
+            },
+        }
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            input_path = root / "name-rows.jsonl"
+            write_jsonl(input_path, [message_row])
+            manifest = {
+                "splits": {
+                    "name-rows": {
+                        "path": "name-rows.jsonl",
+                        "sha256": modal_serve.sha256_file(input_path),
+                        "rows": 1,
+                    }
+                },
+                "artifacts": {},
+            }
+            (root / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+            panel = {
+                "panel": "name-rows",
+                "path": input_path,
+                "sha256": modal_serve.sha256_file(input_path),
+                "rows": 1,
+                "source": "test",
+                "version": "v1",
+            }
+            output = root / "out"
+            seen_memory = []
+
+            def fake_beam_request(
+                row, prompt, constraint_letters, session, options, examples, exact_slots=None, **kwargs
+            ):
+                seen_memory.append(kwargs.get("memory_entries"))
+                return fake_result(constraint_letters, initial_hit=True)
+
+            session = type("Session", (), {"system": "test-system"})()
+            with patch.object(beam_runtime, "beam_request", fake_beam_request):
+                beam_runtime.evaluate_beam_panel(
+                    panel,
+                    output,
+                    session,
+                    42,
+                    BeamOptions(memory_mode="both", memory_bonus=1.0),
+                    None,
+                    "",
+                    [],
+                    None,
+                    "v1",
+                    "m" * 64,
+                )
+            self.assertTrue((output / "memory-store.json").is_file())
+            self.assertEqual("Olive Garden", seen_memory[0][0]["text"])
+            summary = json.loads((output / "summary.json").read_text(encoding="utf-8"))
+        self.assertEqual("both", summary["memory"]["mode"])
+        self.assertTrue(summary["memory"]["store_sha256"])
 
 
 if __name__ == "__main__":

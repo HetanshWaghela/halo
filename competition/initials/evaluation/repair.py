@@ -57,6 +57,22 @@ def letters_with_spelled_words(letters: str, spelled: dict[int, str]) -> str:
     return " ".join(output)
 
 
+def alpha_slot_positions(letters: str) -> list[int]:
+    """Return raw letter-string token positions that correspond to alphabetic target runs."""
+    return [index for index, token in enumerate(letters.split()) if token.isalpha()]
+
+
+def exact_alpha_slots(letters: str, alpha_indices: set[int] | frozenset[int] | None) -> set[int]:
+    """Convert alphabetic-run lock positions to the raw token positions used by the automaton."""
+    positions = alpha_slot_positions(letters)
+    converted = set()
+    for index in sorted(alpha_indices or ()):
+        if index < 0 or index >= len(positions):
+            raise ValueError(f"alphabetic slot index {index} is outside the letter sequence")
+        converted.add(positions[index])
+    return converted
+
+
 def spelled_word_actions(word: str) -> int:
     return max(0, len(word) - 1)
 

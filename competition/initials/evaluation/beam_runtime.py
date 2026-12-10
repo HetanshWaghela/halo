@@ -12,11 +12,19 @@ from competition.initials.scripts.beam_eval import base_scores, candidate_rows, 
 
 from ._compat import replace_prompt_letters
 from .beam_search import constrained_beam_search
+from .corrections import simulate_monotone_correction, summarize_correction_items
 from .decoding import decode_counts, max_tokens_for_letters
 from .jsonl import sha256_file, sha256_text, write_json, write_jsonl
 from .letter_fsa import LetterFSA
+from .memory import MemoryStore, memory_prompt, row_memory_entries, search_word_bonuses, write_memory_evaluation_store
 from .panels import relabel_rows, training_texts_from_files
-from .repair import first_wrong_alpha_run, letters_with_spelled_words, simulate_strategy1, spelled_word_actions
+from .repair import (
+    exact_alpha_slots,
+    first_wrong_alpha_run,
+    letters_with_spelled_words,
+    simulate_strategy1,
+    spelled_word_actions,
+)
 from .rerank import pool_for_item, pool_summary
 from .run import (
     _agreement,
@@ -43,6 +51,11 @@ class BeamOptions:
     repair_words: int = 0
     repair_sim: str = "none"
     repair_max_steps: int = 0
+    correction_sim: str = "none"
+    correction_max_steps: int = 3
+    memory_mode: str = "none"
+    memory_bonus: float = 0.0
+    memory_store: str = ""
 
 
 class BeamSession:
@@ -98,10 +111,17 @@ def beam_request(
     options: BeamOptions,
     examples: list[dict[str, str]],
     exact_slots: set[int] | frozenset[int] | None = None,
+    banned_texts: set[str] | frozenset[str] | None = None,
+    memory_entries: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     started = time.monotonic()
+    if memory_entries and options.memory_mode in {"prompt", "both"}:
+        prompt = memory_prompt(prompt, memory_entries, constraint_letters)
     ids = beam_prompt_ids(session.tokenizer, prompt, options.prompt_variant, examples)
     max_tokens = max_tokens_for_letters(constraint_letters)
+    word_bonuses = ()
+    if memory_entries and options.memory_mode in {"bonus", "both"} and options.memory_bonus:
+        word_bonuses = search_word_bonuses(constraint_letters, memory_entries, float(options.memory_bonus))
     beam, stats = constrained_beam_search(
         session.model,
         session.tokenizer,
@@ -113,12 +133,15 @@ def beam_request(
         device=session.device,
         return_stats=True,
         exact_slots=exact_slots,
+        banned_texts=banned_texts,
+        word_bonuses=word_bonuses,
     )
     base_logprobs = None
     base_info: dict[str, Any] = {"requests": 0, "candidates": 0, "wall_seconds": 0.0}
     if options.base_prior:
         base_logprobs, base_info = base_scores(session.model, session.tokenizer, prompt, beam, session.device)
     candidates = candidate_rows(beam, base_logprobs, options.base_prior)
+    memory_match_count = sum(1 for row in candidates if row.get("memory_matches"))
     ranked = ranked_rows(candidates)
     pool = pool_for_item(candidates, row["target"], [], ranked)
     wall = time.monotonic() - started
@@ -145,12 +168,16 @@ def beam_request(
             "fallback_to_freq": False,
             "score_candidates": False,
             "base_prior_weight": options.base_prior,
+            "memory_mode": options.memory_mode,
+            "memory_bonus": options.memory_bonus,
+            "memory_candidates": memory_match_count,
         },
         "decode": {"mode": "beam", "letter_mismatches": 0, "filter_fallback": False},
         "request": {
             "requests": 0,
             "usage": {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0},
             "prompt_tokens_rendered": len(ids),
+            "effective_prompt_sha256": sha256_text(prompt),
         },
         "agreement": {"first_votes": 0, "draws": 0, "band": "fewer"},
         "payload_seed": 0,
@@ -198,8 +225,9 @@ def add_strategy1_repair_sim(
             calls[0] += 1
             cache_stats["misses"] += 1
             repair_prompt = replace_prompt_letters(row["prompt"], spelled_letters)
+            exact_slots = exact_alpha_slots(row["letters"], locked_slots)
             response = beam_request(
-                row, repair_prompt, spelled_letters, session, options, examples, exact_slots=locked_slots
+                row, repair_prompt, spelled_letters, session, options, examples, exact_slots=exact_slots
             )
             ranked_texts = [str(entry["text"]) for entry in response["ranked"]]
             response_cache[cache_key] = ranked_texts
@@ -223,14 +251,70 @@ def add_strategy1_repair_sim(
     }
 
 
+def add_monotone_correction_sim(
+    item: dict[str, Any],
+    row: dict[str, Any],
+    initial_ranked: list[dict[str, Any]],
+    session: BeamSession,
+    options: BeamOptions,
+    examples: list[dict[str, str]],
+    max_steps: int,
+    memory_entries: list[dict[str, Any]] | None = None,
+) -> None:
+    initial_texts = [str(entry["text"]) for entry in initial_ranked]
+    response_cache: dict[tuple[str, tuple[int, ...], tuple[str, ...]], list[str]] = {}
+    cache_stats = {"hits": 0, "misses": 0}
+
+    def query(
+        spelled_letters: str,
+        exact_alpha: set[int] | None = None,
+        rejected: set[str] | None = None,
+    ) -> list[str]:
+        exact_slots = exact_alpha_slots(row["letters"], exact_alpha)
+        banned = tuple(sorted(rejected or ()))
+        cache_key = (spelled_letters, tuple(sorted(exact_slots)), banned)
+        if cache_key in response_cache:
+            cache_stats["hits"] += 1
+            return list(response_cache[cache_key])
+        cache_stats["misses"] += 1
+        repair_prompt = replace_prompt_letters(row["prompt"], spelled_letters)
+        response = beam_request(
+            row,
+            repair_prompt,
+            spelled_letters,
+            session,
+            options,
+            examples,
+            exact_slots=exact_slots,
+            banned_texts=set(rejected or ()),
+            memory_entries=memory_entries,
+        )
+        ranked_texts = [str(entry["text"]) for entry in response["ranked"]]
+        response_cache[cache_key] = ranked_texts
+        return list(ranked_texts)
+
+    result = simulate_monotone_correction(
+        row["target"],
+        row["letters"],
+        initial_texts,
+        query,
+        max_steps,
+    )
+    result["shared_prompt_cache"] = cache_stats
+    result["searches"] = cache_stats["misses"]
+    item["correction_sim"] = result
+
+
 def generate_beam_item(
     row: dict[str, Any],
     session: BeamSession,
     seed: int,
     options: BeamOptions,
     examples: list[dict[str, str]],
+    memory_entries: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
-    result = beam_request(row, row["prompt"], row["letters"], session, options, examples)
+    memory_kwargs = {"memory_entries": memory_entries} if memory_entries is not None else {}
+    result = beam_request(row, row["prompt"], row["letters"], session, options, examples, **memory_kwargs)
     item: dict[str, Any] = {
         "id": row["id"],
         "system": session.system,
@@ -268,6 +352,17 @@ def generate_beam_item(
     }
     if options.repair_sim == "strategy1":
         add_strategy1_repair_sim(item, row, result["ranked"], session, options, examples, options.repair_max_steps)
+    if options.correction_sim == "monotone":
+        add_monotone_correction_sim(
+            item,
+            row,
+            result["ranked"],
+            session,
+            options,
+            examples,
+            options.correction_max_steps,
+            memory_entries=memory_entries,
+        )
     if options.repair_words:
         initial_ranked = result["ranked"]
         current_ranked = initial_ranked
@@ -287,8 +382,9 @@ def generate_beam_item(
             revealed[wrong.index] = wrong.word
             repair_letters = letters_with_spelled_words(row["letters"], revealed)
             repair_prompt = replace_prompt_letters(row["prompt"], repair_letters)
+            exact_slots = exact_alpha_slots(row["letters"], set(revealed))
             repaired = beam_request(
-                row, repair_prompt, repair_letters, session, options, examples, exact_slots=set(revealed)
+                row, repair_prompt, repair_letters, session, options, examples, exact_slots=exact_slots
             )
             current_ranked = repaired["ranked"]
             rounds.append(
@@ -411,6 +507,22 @@ def write_beam_panel_output(
         },
         "pool": pool_summary(items),
         "repair": repair_summary(items, rows, options.repair_words),
+        "correction": summarize_correction_items(items),
+        "memory": {
+            "mode": options.memory_mode,
+            "bonus": options.memory_bonus,
+            "rows_with_memory_candidates": sum(
+                bool(any(candidate.get("memory_matches") for candidate in item.get("candidates", [])))
+                for item in items
+            ),
+            "store_sha256": sha256_file(output_dir / "memory-store.json")
+            if (output_dir / "memory-store.json").is_file()
+            else (
+                sha256_file(Path(options.memory_store))
+                if options.memory_store and Path(options.memory_store).is_file()
+                else ""
+            ),
+        },
         "agreement": agreement_summary(items),
         "run": {"batch_size": 1, "workers": 1, "timeout": 0.0},
         "artifacts": {
@@ -451,10 +563,25 @@ def evaluate_beam_panel(
     if not rows:
         raise ValueError(f"no evaluation rows for {panel['panel']}")
     examples = load_instructed_examples() if options.prompt_variant == "instructed" else []
+    memory_store = None
+    if options.memory_mode != "none":
+        output_dir.mkdir(parents=True, exist_ok=True)
+        embedded = any(isinstance((row.get("meta") or {}).get("memory"), dict) for row in rows)
+        store_path = output_dir / "memory-store.json"
+        if embedded:
+            write_memory_evaluation_store(rows, store_path)
+        elif options.memory_store:
+            store_path = Path(options.memory_store)
+        else:
+            raise ValueError("memory modes require embedded row memory or a memory_store JSON file")
+        if not Path(store_path).is_file():
+            raise ValueError(f"memory store does not exist: {store_path}")
+        memory_store = MemoryStore(Path(store_path))
     items = []
     for position, row in enumerate(rows, 1):
         started = time.monotonic()
-        items.append(generate_beam_item(row, session, seed, options, examples))
+        memory_entries = row_memory_entries(memory_store, row) if memory_store is not None else None
+        items.append(generate_beam_item(row, session, seed, options, examples, memory_entries=memory_entries))
         print(
             f"beam_panel={panel['panel']} row={position}/{len(rows)} id={row['id']} "
             f"wall_seconds={time.monotonic() - started:.3f}",

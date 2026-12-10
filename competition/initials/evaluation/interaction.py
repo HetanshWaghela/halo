@@ -6,7 +6,9 @@ from pathlib import Path
 from typing import Any
 
 from ._compat import letters_for
+from .corrections import summarize_correction_items
 from .jsonl import read_jsonl, sha256_file, write_json, write_jsonl
+from .repair import initial_key_presses, manual_completion
 from .scoring import exact_at_k
 from .text_units import scan_keyboard_units
 
@@ -29,7 +31,7 @@ def static_interaction(target: str, letters: str, ranked: list[dict[str, Any]]) 
     the request are still spent, the displayed list has been read, and every unfinished character
     is completed in place.
     """
-    letter_keys = len(letters.split())
+    letter_keys = initial_key_presses(letters)
     hit_rank = None
     for index, row in enumerate(ranked[:VISIBLE_SUGGESTIONS], 1):
         if exact_at_k(target, [row], 1):
@@ -59,6 +61,40 @@ def static_interaction(target: str, letters: str, ranked: list[dict[str, Any]]) 
     }
 
 
+def correction_interaction(target: str, letters: str, correction: dict[str, Any]) -> dict[str, int | bool]:
+    """Charge the initial screen plus post-screen correction actions and any manual fallback."""
+    letter_keys = initial_key_presses(letters)
+    charged = int(correction.get("charged_actions", 0))
+    hit = bool(correction.get("success"))
+    if hit:
+        selection = 1 if charged == 0 else 0
+        return {
+            "hit": True,
+            "hit_rank": 1,
+            "actions": letter_keys + 1 + charged + selection,
+            "letter_keys": letter_keys,
+            "requests": 1 + int(correction.get("searches", 0)),
+            "selections": 1,
+            "completion_keys": 0,
+            "suggestions_read": VISIBLE_SUGGESTIONS,
+            "correction_actions": charged,
+        }
+    best = str((correction.get("final") or {}).get("best", ""))
+    completion = manual_completion(target, best)
+    completion_keys = int(completion["presses"])
+    return {
+        "hit": False,
+        "hit_rank": 0,
+        "actions": letter_keys + 1 + charged + completion_keys,
+        "letter_keys": letter_keys,
+        "requests": 1 + int(correction.get("searches", 0)),
+        "selections": 0,
+        "completion_keys": completion_keys,
+        "suggestions_read": VISIBLE_SUGGESTIONS,
+        "correction_actions": charged,
+    }
+
+
 def evaluate_interaction(items_path: Path, predictions_path: Path, output_dir: Path) -> dict[str, Any]:
     targets: dict[str, tuple[str, str]] = {}
     for row in read_jsonl(items_path):
@@ -73,7 +109,10 @@ def evaluate_interaction(items_path: Path, predictions_path: Path, output_dir: P
             raise ValueError(f"prediction id {row_id!r} is not in {items_path}")
         target, letters = targets[row_id]
         letters = str(prediction.get("letters") or letters or letters_for(target))
-        effort = static_interaction(target, letters, prediction.get("ranked", []))
+        if isinstance(prediction.get("correction_sim"), dict):
+            effort = correction_interaction(target, letters, prediction["correction_sim"])
+        else:
+            effort = static_interaction(target, letters, prediction.get("ranked", []))
         rows.append({**prediction, "effort": effort})
     output_dir.mkdir(parents=True, exist_ok=True)
     output_path = output_dir / "interaction-items.jsonl"
@@ -91,6 +130,7 @@ def evaluate_interaction(items_path: Path, predictions_path: Path, output_dir: P
         "suggestions_read": reads,
         "suggestions_read_per_sentence": reads / count if count else 0.0,
         "interaction_items_sha256": sha256_file(output_path),
+        "correction": summarize_correction_items(rows),
     }
     write_json(output_dir / "interaction-summary.json", summary)
     return summary

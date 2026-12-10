@@ -2,15 +2,28 @@
 
 try:
     from ..common.letters import letters_for, slots_match
-    from ..common.prompt import TASK_INSTRUCTION, build_instructed_messages, build_prompt, replace_prompt_letters
+    from ..common.prompt import (
+        TASK_INSTRUCTION,
+        build_instructed_messages,
+        build_prompt,
+        clean_prompt_field,
+        replace_prompt_letters,
+    )
 except (ImportError, ValueError):
     from common.letters import letters_for, slots_match
-    from common.prompt import TASK_INSTRUCTION, build_instructed_messages, build_prompt, replace_prompt_letters
+    from common.prompt import (
+        TASK_INSTRUCTION,
+        build_instructed_messages,
+        build_prompt,
+        clean_prompt_field,
+        replace_prompt_letters,
+    )
 
 __all__ = [
     "TASK_INSTRUCTION",
     "build_instructed_messages",
     "build_prompt",
+    "clean_prompt_field",
     "letters_for",
     "replace_prompt_letters",
     "slots_match",

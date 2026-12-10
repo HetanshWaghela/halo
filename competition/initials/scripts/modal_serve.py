@@ -29,6 +29,7 @@ if str(REPO_ROOT) not in sys.path:
 from competition.initials.evaluation.beam_runtime import BeamOptions, BeamSession, evaluate_beam_panel  # noqa: E402
 from competition.initials.evaluation.decoding import parse_decode_mode  # noqa: E402
 from competition.initials.evaluation.jsonl import read_jsonl, sha256_file, write_json, write_jsonl  # noqa: E402
+from competition.initials.evaluation.memory import MEMORY_MODES, build_name_rows  # noqa: E402
 from competition.initials.evaluation.panels import (  # noqa: E402
     build_turk_corrected_panel,
     tm1_cai_rows_from_files,
@@ -94,6 +95,7 @@ PANEL_KEYS = {
     "turk-corrected": "turk-corrected",
     "turk-noise": "turk-noise",
     "tm1-cai-noise": "tm1-cai-noise",
+    "name-rows": "name-rows",
     "tm3": "taskmaster3-test",
     "imagine-test": "imagine-test",
     "spanish": "spanish-original-test",
@@ -146,6 +148,11 @@ GRID_PASS_THROUGH = {
     "repair-max-steps": "repair_max_steps",
     "beam-width": "beam_width",
     "base-prior": "base_prior",
+    "correction-sim": "correction_sim",
+    "correction-max-steps": "correction_max_steps",
+    "memory": "memory_mode",
+    "memory-bonus": "memory_bonus",
+    "memory-store": "memory_store",
 }
 GRID_ENTRY_KEYS = {"model", "panels", "general", "repeats", "data-version", *GRID_PASS_THROUGH}
 
@@ -170,6 +177,11 @@ class EvaluationOptions:
     repair_max_steps: int = 0
     beam_width: int = 32
     base_prior: float = 0.0
+    correction_sim: str = "none"
+    correction_max_steps: int = 3
+    memory_mode: str = "none"
+    memory_bonus: float = 0.0
+    memory_store: str = ""
 
 
 def print_timing(stage: str, start: float) -> float:
@@ -226,6 +238,26 @@ def validate_evaluation_options(options: EvaluationOptions) -> EvaluationOptions
         raise ValueError("base_prior must be between 0 and 1")
     if options.decode == "beam" and options.rank != "seqlogprob":
         raise ValueError("decode=beam requires rank=seqlogprob because beam candidates are exact sequence scores")
+    if options.correction_sim not in {"none", "monotone"}:
+        raise ValueError("correction_sim must be none or monotone")
+    if (
+        not isinstance(options.correction_max_steps, int)
+        or isinstance(options.correction_max_steps, bool)
+        or options.correction_max_steps < 0
+    ):
+        raise ValueError("correction_max_steps must be a non-negative integer")
+    if options.correction_sim != "none" and options.decode != "beam":
+        raise ValueError("correction_sim=monotone requires decode=beam")
+    if options.memory_mode not in MEMORY_MODES:
+        raise ValueError("memory must be none, prompt, bonus or both")
+    if options.memory_mode != "none" and options.decode != "beam":
+        raise ValueError("memory modes require decode=beam")
+    if not isinstance(options.memory_bonus, int | float) or isinstance(options.memory_bonus, bool):
+        raise ValueError("memory_bonus must be a number")
+    if not math.isfinite(float(options.memory_bonus)) or float(options.memory_bonus) < 0:
+        raise ValueError("memory_bonus must be a finite non-negative number")
+    if not isinstance(options.memory_store, str):
+        raise ValueError("memory_store must be a string")
     if (
         not isinstance(options.repair_max_steps, int)
         or isinstance(options.repair_max_steps, bool)
@@ -275,6 +307,12 @@ def result_tag(spec: dict[str, Any], options: EvaluationOptions, seed: int = SEE
         parts.append(f"beam{options.beam_width}")
     if float(options.base_prior):
         parts.append(f"baseprior{number_tag(float(options.base_prior))}")
+    if options.correction_sim != "none":
+        parts.append(f"{options.correction_sim}{options.correction_max_steps}")
+    if options.memory_mode != "none":
+        parts.append(f"memory-{options.memory_mode}")
+    if float(options.memory_bonus):
+        parts.append(f"memorybonus{number_tag(float(options.memory_bonus))}")
     if seed != SEED:
         parts.append(f"seed{seed}")
     return clean_name("-".join(parts), "result tag")
@@ -1037,6 +1075,23 @@ def prepare_runtime_panels(panels: list[str], processed_dir: Path, data_version:
         noisy, stats = apply_paper_noise(rows, seed=42)
         info = _write_runtime_rows(inputs / "turk-noise.jsonl", noisy)
         write_json(inputs / "turk-noise.stats.json", {**info, **stats})
+    if "name-rows" in needed:
+        dev_rows = read_jsonl(
+            Path(str(panel_input("dev", processed_dir=processed_dir, data_version=data_version)["path"]))
+        )
+        tm1_rows = read_jsonl(
+            Path(str(panel_input("tm1", processed_dir=processed_dir, data_version=data_version)["path"]))
+        )
+        rows = build_name_rows(dev_rows, tm1_rows)
+        info = _write_runtime_rows(inputs / "name-rows.jsonl", rows)
+        write_json(
+            inputs / "name-rows.stats.json",
+            {
+                **info,
+                "selection": "new-wording rows whose target has a capitalised detail absent from the conversation",
+                "source_panels": ["dev", "tm1"],
+            },
+        )
 
 
 def prepare_evaluation_panels(panels: list[str], processed_dir: Path, log_dir: Path, data_version: str = "v1") -> None:
@@ -1071,7 +1126,7 @@ def panel_input(
         prepared = json.loads(prepared_path.read_text(encoding="utf-8"))
         info = prepared["splits"][PANEL_KEYS[panel]]
         path = Path(str(info["path"]))
-    elif panel in {"tm1-cai", "turk-corrected", "turk-noise", "tm1-cai-noise"}:
+    elif panel in {"tm1-cai", "turk-corrected", "turk-noise", "tm1-cai-noise", "name-rows"}:
         path = prepared_cache / "inputs" / f"{panel}.jsonl"
         with open(path, encoding="utf-8") as handle:
             row_count = sum(1 for _ in handle)
@@ -1596,6 +1651,11 @@ def evaluation_document(
         "score_candidates": options.score_candidates,
         "repair_sim": options.repair_sim,
         "repair_max_steps": options.repair_max_steps,
+        "correction_sim": options.correction_sim,
+        "correction_max_steps": options.correction_max_steps,
+        "memory_mode": options.memory_mode,
+        "memory_bonus": float(options.memory_bonus),
+        "memory_store": options.memory_store,
         "model": {
             "spec": spec["spec"],
             "kind": spec["kind"],
@@ -1763,6 +1823,11 @@ def beam_runtime_options(options: EvaluationOptions) -> BeamOptions:
         repair_words=options.repair_words,
         repair_sim=options.repair_sim,
         repair_max_steps=options.repair_max_steps,
+        correction_sim=options.correction_sim,
+        correction_max_steps=options.correction_max_steps,
+        memory_mode=options.memory_mode,
+        memory_bonus=float(options.memory_bonus),
+        memory_store=options.memory_store,
     )
 
 

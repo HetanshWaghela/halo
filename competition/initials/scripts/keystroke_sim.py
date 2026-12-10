@@ -8,10 +8,12 @@ from pathlib import Path
 from typing import Any
 
 try:
+    from competition.initials.evaluation.corrections import summarize_correction_items
     from competition.initials.evaluation.jsonl import read_jsonl, sha256_file, write_json, write_jsonl
     from competition.initials.evaluation.repair import FALLBACK_RULE
     from competition.initials.evaluation.text_units import scan_keyboard_units
 except ModuleNotFoundError:
+    from evaluation.corrections import summarize_correction_items
     from evaluation.jsonl import read_jsonl, sha256_file, write_json, write_jsonl
     from evaluation.repair import FALLBACK_RULE
     from evaluation.text_units import scan_keyboard_units
@@ -195,9 +197,11 @@ def evaluate(args: argparse.Namespace) -> dict[str, Any]:
             "target_characters": "Unicode code points in the target sentence, including spaces and punctuation",
             "strategy1": "typed abbreviation characters plus one key press per appended letter; one selection action on a hit",
             "strategy1_fallback": FALLBACK_RULE,
+            "monotone_correction": "one action for choosing a working frame, one per typed correction character, one for final selection; a literal one-word edit is one action plus replacement characters after the initial",
             "word_keyboard": "typed letters plus one tap for an accepted completion; a tap inserts the word and following space",
         },
         "strategy1": {key: summarize_strategy_run(items, key) for key in ("top3", "top5")},
+        "monotone_correction": summarize_correction_items(items),
         "unigram_word_keyboard": {
             "items": len(keyboard_items),
             "suggestions": args.suggestions,
@@ -218,6 +222,12 @@ def evaluate(args: argparse.Namespace) -> dict[str, Any]:
             f"{key} success={data['successful']}/{data['items']} "
             f"ksr_success={mean['mean']:.4f} ci95=[{mean['ci95_low']:.4f},{mean['ci95_high']:.4f}] "
             f"ksr_all_fallback={all_mean['mean']:.4f}"
+        )
+    correction = summary["monotone_correction"]
+    if correction["items"]:
+        print(
+            f"monotone correction success={correction['successful']}/{correction['items']} "
+            f"regression_share={correction['regression_action_share']:.4f}"
         )
     keyboard = summary["unigram_word_keyboard"]["mean_keystroke_saving"]
     print(f"unigram_keyboard ksr={keyboard['mean']:.4f} ci95=[{keyboard['ci95_low']:.4f},{keyboard['ci95_high']:.4f}]")

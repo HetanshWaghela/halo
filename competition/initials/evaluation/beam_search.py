@@ -10,6 +10,7 @@ from typing import Any
 import torch
 
 from .letter_fsa import LetterFSA, LetterState
+from .repair import alpha_runs
 from .text_units import normalize_words
 
 
@@ -20,6 +21,20 @@ class BeamCandidate:
     text: str
     token_ids: tuple[int, ...]
     logprob: float
+    model_logprob: float | None = None
+    memory_credit: float = 0.0
+    memory_matches: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class SearchWordBonus:
+    """A bonus earned when one exact word span completes during constrained search."""
+
+    alpha_start: int
+    alpha_end: int
+    words: tuple[str, ...]
+    credit: float
+    label: str = ""
 
 
 @dataclass
@@ -27,6 +42,9 @@ class _Beam:
     token_ids: tuple[int, ...]
     logprob: float
     state: LetterState
+    surface: str = ""
+    memory_credit: float = 0.0
+    memory_marks: frozenset[int] = frozenset()
 
 
 @dataclass
@@ -36,6 +54,9 @@ class _Expansion:
     token_ids: tuple[int, ...]
     logprob: float
     state: LetterState
+    surface: str = ""
+    memory_credit: float = 0.0
+    memory_marks: frozenset[int] = frozenset()
 
 
 def _model_device(model: Any) -> torch.device:
@@ -137,8 +158,9 @@ def _finish_candidates(
     tokenizer: Any,
     end_token_id: int,
     beam_width: int,
+    word_bonuses: tuple[SearchWordBonus, ...] = (),
 ) -> list[BeamCandidate]:
-    ordered = sorted(finished, key=lambda row: (-row.logprob, row.token_ids))
+    ordered = sorted(finished, key=lambda row: (-(row.logprob + row.memory_credit), row.token_ids))
     best: dict[str, BeamCandidate] = {}
     for row in ordered:
         text = _decode_completion(tokenizer, row.token_ids, end_token_id)
@@ -147,10 +169,71 @@ def _finish_candidates(
         key = normalize_words(text)
         if key in best:
             continue
-        best[key] = BeamCandidate(text=text, token_ids=row.token_ids, logprob=float(row.logprob))
+        matches = tuple(word_bonuses[index].label for index in sorted(row.memory_marks) if word_bonuses[index].label)
+        best[key] = BeamCandidate(
+            text=text,
+            token_ids=row.token_ids,
+            logprob=float(row.logprob + row.memory_credit),
+            model_logprob=float(row.logprob),
+            memory_credit=float(row.memory_credit),
+            memory_matches=matches,
+        )
         if len(best) >= beam_width:
             break
     return list(best.values())
+
+
+def _completed_alpha_count(state: LetterState) -> int:
+    return sum(1 for index, kind in enumerate(state.program.kinds[: state.index]) if kind == "alpha")
+
+
+def _memory_update(
+    text: str,
+    state: LetterState,
+    word_bonuses: tuple[SearchWordBonus, ...],
+    marks: frozenset[int],
+) -> tuple[frozenset[int], float]:
+    if not word_bonuses:
+        return marks, 0.0
+    completed = _completed_alpha_count(state)
+    if not any(bonus.alpha_end <= completed for bonus in word_bonuses):
+        return marks, 0.0
+    runs = alpha_runs(text)
+    updated = set(marks)
+    occupied = {
+        alpha_index
+        for marked in updated
+        for alpha_index in range(word_bonuses[marked].alpha_start, word_bonuses[marked].alpha_end)
+    }
+    credit = 0.0
+    ordered = sorted(
+        enumerate(word_bonuses),
+        key=lambda row: (-len(row[1].words), -row[1].credit, row[0]),
+    )
+    for index, bonus in ordered:
+        positions = set(range(bonus.alpha_start, bonus.alpha_end))
+        if index in updated or bonus.alpha_end > completed or bonus.alpha_end > len(runs) or positions & occupied:
+            continue
+        segment = runs[bonus.alpha_start : bonus.alpha_end]
+        if [word.casefold() for word in segment] == [word.casefold() for word in bonus.words]:
+            updated.add(index)
+            occupied.update(positions)
+            credit += bonus.credit
+    return frozenset(updated), credit
+
+
+def _token_memory_update(
+    beam: _Beam,
+    fsa: LetterFSA,
+    token_id: int,
+    state: LetterState,
+    word_bonuses: tuple[SearchWordBonus, ...],
+) -> tuple[str, frozenset[int], float]:
+    surface = beam.surface + fsa.pieces.texts[token_id]
+    if not word_bonuses:
+        return surface, beam.memory_marks, 0.0
+    marks, gain = _memory_update(surface, state, word_bonuses, beam.memory_marks)
+    return surface, marks, gain
 
 
 def _next_nonfinal_valid(
@@ -182,8 +265,9 @@ def _select_expansions(
     logprobs: torch.Tensor,
     fsa: LetterFSA,
     beam_width: int,
+    word_bonuses: tuple[SearchWordBonus, ...] = (),
 ) -> tuple[list[_Expansion], int]:
-    """Select the top unfinished expansions by exact cumulative log-probability.
+    """Select the top unfinished expansions by exact model score plus declared memory credit.
 
     This is a lazy k-way merge over each parent's descending raw-token scores. It avoids
     collecting beam_width tokens from every parent when only a few can enter the global beam.
@@ -198,7 +282,7 @@ def _select_expansions(
         values_rows = top_values.detach().cpu().tolist()
         ids_rows = top_ids.detach().cpu().tolist()
         positions = [0] * len(active)
-        heap: list[tuple[float, int, int, int, LetterState, float]] = []
+        heap: list[tuple[float, int, int, int, LetterState, float, str, frozenset[int], float]] = []
         serial = 0
         incomplete = False
 
@@ -212,7 +296,12 @@ def _select_expansions(
                 continue
             token_id, value, next_state = row
             beam = active[parent]
-            heapq.heappush(heap, (-(beam.logprob + value), parent, token_id, serial, next_state, value))
+            surface, memory_marks, memory_gain = _token_memory_update(beam, fsa, token_id, next_state, word_bonuses)
+            score = beam.logprob + beam.memory_credit + memory_gain + value
+            heapq.heappush(
+                heap,
+                (-score, parent, token_id, serial, next_state, value, surface, memory_marks, memory_gain),
+            )
             serial += 1
         if incomplete:
             width = min(vocab_size, width * 4)
@@ -220,25 +309,51 @@ def _select_expansions(
 
         selected: list[_Expansion] = []
         while heap and len(selected) < beam_width:
-            negative_score, parent, token_id, _, next_state, value = heapq.heappop(heap)
+            (
+                _negative_score,
+                parent,
+                token_id,
+                _serial,
+                next_state,
+                value,
+                surface,
+                memory_marks,
+                memory_gain,
+            ) = heapq.heappop(heap)
             beam = active[parent]
-            score = -negative_score
             selected.append(
                 _Expansion(
                     parent=parent,
                     token_id=token_id,
                     token_ids=(*beam.token_ids, token_id),
-                    logprob=score,
+                    logprob=beam.logprob + value,
                     state=next_state,
+                    surface=surface,
+                    memory_credit=beam.memory_credit + memory_gain,
+                    memory_marks=memory_marks,
                 )
             )
             row, scans = _next_nonfinal_valid(active, ids_rows, values_rows, positions, parent, fsa)
             total_scans += scans
             if row is not None:
                 next_token, next_value, following_state = row
+                next_surface, next_marks, next_gain = _token_memory_update(
+                    beam, fsa, next_token, following_state, word_bonuses
+                )
+                next_score = beam.logprob + beam.memory_credit + next_gain + next_value
                 heapq.heappush(
                     heap,
-                    (-(beam.logprob + next_value), parent, next_token, serial, following_state, next_value),
+                    (
+                        -next_score,
+                        parent,
+                        next_token,
+                        serial,
+                        following_state,
+                        next_value,
+                        next_surface,
+                        next_marks,
+                        next_gain,
+                    ),
                 )
                 serial += 1
             elif width < vocab_size and len(selected) < beam_width:
@@ -260,6 +375,8 @@ def constrained_beam_search(
     device: torch.device | str | None = None,
     return_stats: bool = False,
     exact_slots: set[int] | frozenset[int] | None = None,
+    banned_texts: set[str] | frozenset[str] | None = None,
+    word_bonuses: tuple[SearchWordBonus, ...] = (),
 ) -> list[BeamCandidate] | tuple[list[BeamCandidate], dict[str, int]]:
     """Search letter-valid completions without renormalizing model probabilities.
 
@@ -267,6 +384,8 @@ def constrained_beam_search(
     order and non-automaton tokens are skipped. Selection therefore uses the
     model's own distribution while never turning the constraint mask into a new
     distribution. The end-of-turn token is part of each returned sequence score.
+    ``word_bonuses`` add declared memory credit to search order; the raw model
+    score remains available as ``model_logprob``.
 
     The search keeps at most ``beam_width`` unfinished prefixes per step and up
     to ``beam_width`` finished, normalized-text-deduplicated completions.
@@ -278,6 +397,7 @@ def constrained_beam_search(
     if not prompt_ids:
         raise ValueError("prompt_ids must not be empty")
     fsa = (fsa or LetterFSA(tokenizer)).fork()
+    banned = {normalize_words(text) for text in (banned_texts or set())}
     device = torch.device(device) if device is not None else _model_device(model)
     prompt = [int(token) for token in prompt_ids]
     stats = {
@@ -306,18 +426,25 @@ def constrained_beam_search(
                 end_state = fsa.advance(beam.state, fsa.end_token_id)
                 if end_state is not None and fsa.accepting(end_state):
                     token_ids = (*beam.token_ids, fsa.end_token_id)
+                    surface = beam.surface
+                    memory_marks, memory_gain = _memory_update(surface, end_state, word_bonuses, beam.memory_marks)
                     row = _Expansion(
                         parent=parent,
                         token_id=fsa.end_token_id,
                         token_ids=token_ids,
                         logprob=beam.logprob + float(end_values[parent]),
                         state=end_state,
+                        memory_credit=beam.memory_credit + memory_gain,
+                        memory_marks=memory_marks,
                     )
+                    key = normalize_words(_decode_completion(tokenizer, token_ids, fsa.end_token_id))
+                    if key in banned:
+                        continue
                     finished.append(row)
-                    key = normalize_words(_decode_completion(tokenizer, row.token_ids, fsa.end_token_id))
-                    finished_best[key] = max(row.logprob, finished_best.get(key, float("-inf")))
+                    finished_score = row.logprob + row.memory_credit
+                    finished_best[key] = max(finished_score, finished_best.get(key, float("-inf")))
 
-            expansions, scans = _select_expansions(active, logprobs, fsa, beam_width)
+            expansions, scans = _select_expansions(active, logprobs, fsa, beam_width, word_bonuses)
             stats["candidate_token_visits"] += scans
             selected = expansions
             stats["steps"] += 1
@@ -331,17 +458,27 @@ def constrained_beam_search(
                     raise RuntimeError("model stopped returning past_key_values during search")
                 logprobs = _raw_logprobs(outputs.logits[:, -1, :])
                 stats["forward_tokens"] += len(selected)
-                active = [_Beam(token_ids=row.token_ids, logprob=row.logprob, state=row.state) for row in selected]
+                active = [
+                    _Beam(
+                        token_ids=row.token_ids,
+                        logprob=row.logprob,
+                        state=row.state,
+                        surface=row.surface,
+                        memory_credit=row.memory_credit,
+                        memory_marks=row.memory_marks,
+                    )
+                    for row in selected
+                ]
             else:
                 active = []
 
             if len(finished_best) >= beam_width:
                 cutoff = sorted(finished_best.values(), reverse=True)[beam_width - 1]
-                if not active or max(beam.logprob for beam in active) < cutoff:
+                if not active or max(beam.logprob + beam.memory_credit for beam in active) < cutoff:
                     break
 
         stats["finished"] = len(finished)
-        result = _finish_candidates(finished, tokenizer, fsa.end_token_id, beam_width)
+        result = _finish_candidates(finished, tokenizer, fsa.end_token_id, beam_width, word_bonuses)
     if return_stats:
         return result, stats
     return result
