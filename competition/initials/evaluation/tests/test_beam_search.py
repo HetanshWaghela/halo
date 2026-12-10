@@ -231,7 +231,9 @@ class BeamSearchTest(unittest.TestCase):
         for offset, token_id in enumerate(row.token_ids):
             position = len(self.prompt) + offset - 1
             allowed = torch.tensor(self.fsa.allowed(state), dtype=torch.long)
-            normalized += float((logprobs[position, token_id] - torch.logsumexp(logprobs[position, allowed], dim=0)).item())
+            normalized += float(
+                (logprobs[position, token_id] - torch.logsumexp(logprobs[position, allowed], dim=0)).item()
+            )
             state = self.fsa.advance(state, token_id)
         self.assertTrue(self.fsa.accepting(state))
         self.assertAlmostEqual(sequence_logprob(self.model, self.prompt, row.token_ids), row.logprob, delta=1e-4)
