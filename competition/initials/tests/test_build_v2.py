@@ -1,15 +1,20 @@
+import tempfile
 import unittest
 from collections import Counter
+from pathlib import Path
 from unittest.mock import patch
 
 from competition.initials.data.build_v2 import (
     V2Seed,
     apply_first_sentence_targets,
+    build_v2,
     cap_agent_rows,
+    capped_length_allocations,
     emitted_panel_contamination_checks,
     ensure_v2_sources,
     exact_overlap_bucket_counts,
     form_for_row,
+    is_long_target,
     proportional_quotas,
     redacted_multidogo_rows,
     redaction_reason,
@@ -61,6 +66,45 @@ class BuildV2Test(unittest.TestCase):
         self.assertIsNone(v2_drop_reason(row("g-t00", "Sure.")))
         self.assertEqual(v2_drop_reason(row("g-t00", "Uh", (("A", "Can you?"),))), "one_word_target")
         self.assertEqual(v2_drop_reason(row("g-t00", "Pardon?")), "one_word_target")
+
+    def test_first_sentence_preservation_keeps_long_targets_whole(self):
+        long_text = "One long sentence here. " + " ".join(f"word{i}" for i in range(12)) + "."
+        long_row = row("g-t00", long_text)
+        short_row = row("g-t01", "One sentence. Another sentence.")
+        changed = apply_first_sentence_targets([long_row, short_row], 42, 1.0, preserve_min_words=13)
+        self.assertEqual(long_text, changed[0].target)
+        self.assertEqual("whole_turn", changed[0].target_form)
+        self.assertEqual("One sentence.", changed[1].target)
+        self.assertTrue(is_long_target(changed[0]))
+
+    def test_capped_length_allocations_redistribute_to_available_sources(self):
+        allocation = capped_length_allocations({"a": 50, "b": 50}, {"a": 2, "b": 100}, 20)
+        self.assertEqual({"a": 2, "b": 18}, allocation)
+        with self.assertRaisesRegex(ValueError, "not enough rows"):
+            capped_length_allocations({"a": 1}, {"a": 2}, 3)
+
+    def test_long_target_curriculum_selects_requested_share(self):
+        rows = []
+        for index in range(50):
+            rows.append(row(f"g-t{index:02d}", f"long target {index} " + " ".join(f"w{i}" for i in range(10))))
+        for index in range(50, 100):
+            rows.append(row(f"g-t{index:02d}", f"short target {index}."))
+        selected, stats = select_mixture({"test": rows}, {"test": 20}, 42, 20, ["test"], long_target_share=0.30)
+        self.assertEqual(20, len(selected))
+        self.assertEqual(6, sum(1 for item in selected if is_long_target(item)))
+        curriculum = stats["long_target_curriculum"]
+        self.assertEqual(6, curriculum["selected_rows"])
+        self.assertEqual(0.30, curriculum["selected_share"])
+        self.assertEqual({"test": 6}, curriculum["selected_by_source"])
+
+    def test_restoration_flag_combinations_are_validated_before_source_reads(self):
+        with tempfile.TemporaryDirectory() as directory:
+            with self.assertRaisesRegex(ValueError, "requires data_version 3"):
+                build_v2(Path(directory), Path(directory) / "out", data_version=2, restore_long_targets=True)
+            with self.assertRaisesRegex(ValueError, "long_target_share requires"):
+                build_v2(Path(directory), Path(directory) / "out", data_version=3, long_target_share=0.28)
+            with self.assertRaisesRegex(ValueError, "restore_social_long_targets requires"):
+                build_v2(Path(directory), Path(directory) / "out", data_version=3, restore_social_long_targets=True)
 
     def test_agent_cap_uses_stable_hash(self):
         rows = [row(f"g-t{i:02d}", f"User row {i}.", role="user") for i in range(10)]

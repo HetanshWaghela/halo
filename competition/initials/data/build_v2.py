@@ -91,6 +91,7 @@ from competition.initials.evaluation.panels import (
 SEED = 42
 FIRST_LETTER_ROWS = 200_000
 FIRST_SENTENCE_SHARE = 0.70
+LONG_TARGET_MIN_WORDS = 13
 AGENT_CAP = 0.35
 SHORT_REPEAT_CAP = 15
 SERVICE_SOURCES = {"taskmaster2", "multiwoz22", "sgd", "multidogo", "abcd", "star"}
@@ -207,11 +208,14 @@ def collect_v2_rows(
     return rows
 
 
-def apply_first_sentence_targets(rows: list[V2Seed], seed: int, share: float) -> list[V2Seed]:
+def apply_first_sentence_targets(
+    rows: list[V2Seed], seed: int, share: float, preserve_min_words: int | None = None
+) -> list[V2Seed]:
     output = []
     for row in rows:
         use_first = stable_int(seed, "first-sentence", row.key, row.source) % 10_000 < int(share * 10_000)
-        if not use_first:
+        preserve = preserve_min_words is not None and word_count(row.target) >= preserve_min_words
+        if not use_first or preserve:
             output.append(row)
             continue
         target = first_sentence(row.target)
@@ -315,6 +319,38 @@ def normalized_cap(target: str, short_repeat_cap: int = SHORT_REPEAT_CAP) -> int
     return short_repeat_cap if word_count(target) <= 4 else 5
 
 
+def is_long_target(row: V2Seed) -> bool:
+    return word_count(row.target) >= LONG_TARGET_MIN_WORDS
+
+
+def capped_length_allocations(weights: dict[str, int], capacities: dict[str, int], total: int) -> dict[str, int]:
+    if total < 0:
+        raise ValueError("length allocation total must not be negative")
+    if total > sum(max(0, value) for value in capacities.values()):
+        raise ValueError("not enough rows in the requested length bucket")
+    allocation = {source: 0 for source in weights}
+    remaining = total
+    active = {source for source, weight in weights.items() if weight > 0 and capacities.get(source, 0) > 0}
+    while remaining:
+        active = {source for source in active if allocation.get(source, 0) < capacities.get(source, 0)}
+        if not active:
+            raise ValueError("not enough rows in the requested length bucket")
+        shares = proportional_quotas({source: weights[source] for source in active}, remaining)
+        progressed = False
+        for source in sorted(active):
+            space = capacities[source] - allocation.get(source, 0)
+            take = min(space, shares[source])
+            if take:
+                allocation[source] = allocation.get(source, 0) + take
+                remaining -= take
+                progressed = True
+        if not progressed:
+            source = sorted(active, key=lambda name: (-weights[name], name))[0]
+            allocation[source] = allocation.get(source, 0) + 1
+            remaining -= 1
+    return allocation
+
+
 def select_mixture(
     pools: dict[str, list[V2Seed]],
     quotas: dict[str, int],
@@ -322,7 +358,10 @@ def select_mixture(
     total_rows: int,
     flexible_sources: list[str],
     short_repeat_cap: int = SHORT_REPEAT_CAP,
+    long_target_share: float | None = None,
 ) -> tuple[list[V2Seed], dict]:
+    if long_target_share is not None and not 0.0 < long_target_share < 1.0:
+        raise ValueError("long target share must be between 0 and 1")
     selected: dict[str, list[V2Seed]] = {source: [] for source in pools}
     overflow: dict[str, list[V2Seed]] = {source: [] for source in pools}
     seen_pairs = set()
@@ -344,9 +383,8 @@ def select_mixture(
         target_counts[normalized] += 1
         return True
 
-    for source in sorted(pools):
-        quota = quotas.get(source, 0)
-        ordered = sorted(
+    def ordered_rows(source: str) -> list[V2Seed]:
+        return sorted(
             pools[source],
             key=lambda row: (
                 0 if word_count(row.target) == 1 else 1,
@@ -354,13 +392,61 @@ def select_mixture(
                 row.key,
             ),
         )
+
+    long_target_rows = 0
+    long_quotas: dict[str, int] = {}
+    if long_target_share is not None:
+        long_target_rows = int(round(total_rows * long_target_share))
+        weights = {source: min(quotas.get(source, 0), len(rows)) for source, rows in pools.items()}
+        capacities = {source: sum(1 for row in rows if is_long_target(row)) for source, rows in pools.items()}
+        long_quotas = capped_length_allocations(weights, capacities, long_target_rows)
+
+    def try_select(row: V2Seed, source: str, quota: int, selected_ids: set[int], rejected_ids: set[int]) -> bool:
+        if len(selected[source]) >= quota:
+            return False
+        if not admissible(row):
+            rejected_ids.add(id(row))
+            return False
+        selected[source].append(row)
+        selected_ids.add(id(row))
+        return True
+
+    for source in sorted(pools):
+        quota = quotas.get(source, 0)
+        ordered = ordered_rows(source)
+        if long_target_share is None:
+            for row in ordered:
+                if len(selected[source]) >= quota:
+                    overflow[source].append(row)
+                    continue
+                if admissible(row):
+                    selected[source].append(row)
+            continue
+
+        selected_ids = set()
+        rejected_ids = set()
+        long_selected = 0
+        for row in ordered:
+            if (
+                is_long_target(row)
+                and long_selected < long_quotas.get(source, 0)
+                and try_select(row, source, quota, selected_ids, rejected_ids)
+            ):
+                long_selected += 1
+        for row in ordered:
+            if not is_long_target(row):
+                try_select(row, source, quota, selected_ids, rejected_ids)
         for row in ordered:
             if len(selected[source]) >= quota:
-                overflow[source].append(row)
+                break
+            if id(row) in selected_ids or id(row) in rejected_ids:
                 continue
-            if admissible(row):
-                selected[source].append(row)
+            if try_select(row, source, quota, selected_ids, rejected_ids) and is_long_target(row):
+                long_selected += 1
+        overflow[source] = [row for row in ordered if id(row) not in selected_ids and id(row) not in rejected_ids]
 
+    selected_long_rows = sum(1 for rows in selected.values() for row in rows if is_long_target(row))
+    long_deficit = max(0, long_target_rows - selected_long_rows)
     deficit = total_rows - sum(len(rows) for rows in selected.values())
     redistribution = 0
     positions = dict.fromkeys(flexible_sources, 0)
@@ -373,16 +459,22 @@ def select_mixture(
             while positions[source] < len(rows):
                 row = rows[positions[source]]
                 positions[source] += 1
+                if long_deficit and not is_long_target(row):
+                    continue
                 if admissible(row):
                     selected[source].append(row)
                     redistribution += 1
                     deficit -= 1
+                    if is_long_target(row):
+                        selected_long_rows += 1
+                        long_deficit = max(0, long_deficit - 1)
                     progressed = True
                     break
         if not progressed:
             break
 
     final_rows = [row for source in sorted(selected) for row in selected[source]]
+    selected_long_rows = sum(1 for row in final_rows if is_long_target(row))
     stats = {
         "target_rows": total_rows,
         "selected_rows": len(final_rows),
@@ -394,6 +486,18 @@ def select_mixture(
         "pool_rows_by_source": {source: len(pools[source]) for source in sorted(pools)},
         "unique_normalized_targets": len(target_counts),
     }
+    if long_target_share is not None:
+        stats["long_target_curriculum"] = {
+            "minimum_words": LONG_TARGET_MIN_WORDS,
+            "requested_share": long_target_share,
+            "requested_rows": long_target_rows,
+            "selected_rows": selected_long_rows,
+            "selected_share": selected_long_rows / len(final_rows) if final_rows else 0.0,
+            "source_quotas": {source: long_quotas.get(source, 0) for source in sorted(pools)},
+            "selected_by_source": {
+                source: sum(1 for row in selected[source] if is_long_target(row)) for source in sorted(selected)
+            },
+        }
     return final_rows, stats
 
 
@@ -723,9 +827,18 @@ def build_v2(
     include_star: bool = True,
     short_repeat_cap: int = SHORT_REPEAT_CAP,
     data_version: int = 2,
+    restore_long_targets: bool = False,
+    long_target_share: float | None = None,
+    restore_social_long_targets: bool = False,
 ) -> dict:
     if data_version not in {2, 3}:
         raise ValueError("data_version must be 2 or 3")
+    if restore_long_targets and data_version != 3:
+        raise ValueError("long target restoration requires data_version 3")
+    if long_target_share is not None and not restore_long_targets:
+        raise ValueError("long_target_share requires restore_long_targets")
+    if restore_social_long_targets and not restore_long_targets:
+        raise ValueError("restore_social_long_targets requires restore_long_targets")
     shares = dict(DEFAULT_FORM_SHARES if form_shares is None else form_shares)
     if abs(sum(shares.values()) - 1.0) > 1e-9:
         raise ValueError("input form shares must sum to 1")
@@ -751,6 +864,7 @@ def build_v2(
         raise RuntimeError("replay quality filter would remove rows; refusing to alter the pinned replay")
 
     counters: defaultdict[str, int] = defaultdict(int)
+    social_max_original_words = None if restore_social_long_targets else 10
     tm2_license = source_license(lock, "taskmaster2")
     scenario_counts, movie_dialogues = count_tm2_scenarios(raw_dir, tm2_license)
     dev_scenarios = choose_dev_scenarios(scenario_counts, seed)
@@ -852,7 +966,7 @@ def build_v2(
         iter_personachat(raw_dir / "personachat" / "personachat.tgz", source_license(lock, "personachat")),
         PREFIXES["personachat"],
         counters,
-        max_original_words=10,
+        max_original_words=social_max_original_words,
     )
     pools["soda"] = collect_v2_rows(
         iter_soda(
@@ -860,7 +974,7 @@ def build_v2(
         ),
         PREFIXES["soda"],
         counters,
-        max_original_words=10,
+        max_original_words=social_max_original_words,
     )
     aac_license = source_license(lock, "vertanen-aac")
     aac_root = raw_dir / "vertanen-aac"
@@ -889,13 +1003,13 @@ def build_v2(
             iter_empathetic(raw_dir / "empatheticdialogues" / "ed.tgz", source_license(lock, "empatheticdialogues")),
             PREFIXES["empatheticdialogues"],
             counters,
-            max_original_words=10,
+            max_original_words=social_max_original_words,
         )
     pools["blendedskilltalk"] = collect_v2_rows(
         iter_blended_skill_talk(raw_dir / "blendedskilltalk" / "bst.tgz", source_license(lock, "blendedskilltalk")),
         PREFIXES["blendedskilltalk"],
         counters,
-        max_original_words=10,
+        max_original_words=social_max_original_words,
     )
     if include_multidogo:
         pools["multidogo"] = collect_v2_rows(
@@ -926,7 +1040,12 @@ def build_v2(
     repairs_by_source = {}
     repair_examples_by_source = {}
     for source, rows in sorted(pools.items()):
-        rows = apply_first_sentence_targets(rows, seed, FIRST_SENTENCE_SHARE)
+        rows = apply_first_sentence_targets(
+            rows,
+            seed,
+            FIRST_SENTENCE_SHARE,
+            preserve_min_words=LONG_TARGET_MIN_WORDS if restore_long_targets else None,
+        )
         if data_version == 3:
             rows, repair_counts, repair_examples = repair_v3_rows(rows)
             repairs_by_source[source] = repair_counts
@@ -985,7 +1104,7 @@ def build_v2(
             ]
             rows, redaction_counts = redacted_multidogo_rows(rows)
             quality.update(dict(sorted(redaction_counts.items())))
-        if source == "sgd":
+        if source == "sgd" and not restore_long_targets:
             short = [row for row in rows if word_count(row.target) <= 12]
             rows = short if len(short) >= 45_000 else rows
         pools[source] = rows
@@ -1041,7 +1160,13 @@ def build_v2(
     quotas = {**fixed_quotas, **service_quotas}
     flexible = sorted(service_quotas)
     mixture, mixture_stats = select_mixture(
-        pools, quotas, seed, FIRST_LETTER_ROWS, flexible, short_repeat_cap=short_repeat_cap
+        pools,
+        quotas,
+        seed,
+        FIRST_LETTER_ROWS,
+        flexible,
+        short_repeat_cap=short_repeat_cap,
+        long_target_share=long_target_share,
     )
     mixture_stats["service_budget"] = service_budget
     mixture_stats["service_quota_weights"] = dict(sorted(active_service_weights.items()))
@@ -1240,6 +1365,9 @@ def build_v2(
         "include_multidogo": include_multidogo,
         "include_abcd": include_abcd,
         "include_star": include_star,
+        "restore_long_targets": restore_long_targets,
+        "restore_social_long_targets": restore_social_long_targets,
+        "long_target_share": long_target_share,
         "source_files_verified": checked,
         "input_form_shares": shares,
         "input_form_counts": dict(sorted(form_counts.items())),
@@ -1298,6 +1426,22 @@ def main() -> None:
     parser.add_argument("--seed", type=int, default=SEED)
     parser.add_argument("--input-form-shares", type=parse_share, default=None)
     parser.add_argument("--data-version", type=int, choices=(2, 3), default=2)
+    parser.add_argument(
+        "--restore-long-targets",
+        action="store_true",
+        help="preserve targets of at least 13 words instead of shortening them to their first sentence",
+    )
+    parser.add_argument(
+        "--long-target-share",
+        type=float,
+        default=None,
+        help="steer this row share of the v3 training mixture to targets of at least 13 words",
+    )
+    parser.add_argument(
+        "--restore-social-long-targets",
+        action="store_true",
+        help="also lift the 10-word PersonaChat, SODA and Blended Skill Talk source caps",
+    )
     args = parser.parse_args()
     manifest = build_v2(
         args.cache,
@@ -1311,6 +1455,9 @@ def main() -> None:
         include_star=args.include_star,
         short_repeat_cap=args.short_repeat_cap,
         data_version=args.data_version,
+        restore_long_targets=args.restore_long_targets,
+        long_target_share=args.long_target_share,
+        restore_social_long_targets=args.restore_social_long_targets,
     )
     print(f"rows train {manifest['mixture']['selected_rows']}")
     for source, count in sorted(manifest["rows_by_source"].items()):
