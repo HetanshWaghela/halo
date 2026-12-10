@@ -90,6 +90,15 @@ class ModalServeTest(unittest.TestCase):
         self.assertEqual([f"{name}={path}" for name, path in adapters], modules)
         self.assertEqual("2", command[command.index("--max-loras") + 1])
 
+    def test_beam_dependencies_install_into_an_isolated_pythonpath_directory(self):
+        command = modal_serve.beam_python_install_command(Path(modal_serve.BEAM_DEPS_DIR))
+        self.assertIn("--no-deps", command)
+        self.assertIn("--only-binary=:all:", command)
+        self.assertEqual(modal_serve.BEAM_DEPS_DIR, command[command.index("--target") + 1])
+        self.assertEqual(list(modal_serve.BEAM_PYTHON_REQUIREMENTS), command[-2:])
+        self.assertIn(modal_serve.BEAM_DEPS_DIR, modal_serve.ENV["PYTHONPATH"])
+        self.assertNotIn(modal_serve.BEAM_DEPS_DIR, modal_serve.SERVE_PYTHONPATH)
+
     def test_parse_panels(self):
         self.assertEqual(["dev", "tm1", "spanish"], modal_serve.parse_panels("dev,tm1,spanish"))
         self.assertEqual([], modal_serve.parse_panels([]))

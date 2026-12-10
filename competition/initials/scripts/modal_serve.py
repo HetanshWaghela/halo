@@ -50,8 +50,10 @@ SERVE_PYTHONPATH = "/workspace:/opt/vllm_patches:/opt/nccl_compat"
 # Halo's training image ships Modal's client libraries; this one does not, so they go in a separate folder that only
 # Modal's own runtime sees. The vLLM subprocess gets SERVE_PYTHONPATH without it, so nothing shadows vLLM's packages.
 MODAL_CLIENT_DIR = "/opt/modal-client"
+BEAM_DEPS_DIR = "/opt/beam-deps"
+BEAM_PYTHON_REQUIREMENTS = ("accelerate==1.11.0", "peft==0.22.0")
 ENV = {
-    "PYTHONPATH": f"{SERVE_PYTHONPATH}:{MODAL_CLIENT_DIR}",
+    "PYTHONPATH": f"{SERVE_PYTHONPATH}:{MODAL_CLIENT_DIR}:{BEAM_DEPS_DIR}",
     "HF_HOME": "/mnt/halo/hf",
     "TMPDIR": "/mnt/halo/tmp",
 }
@@ -762,6 +764,21 @@ def subprocess_env() -> dict[str, str]:
         pythonpath += f":{DATA_PYTHON_DEPS}"
     env["PYTHONPATH"] = pythonpath
     return env
+
+
+def beam_python_install_command(target: Path) -> list[str]:
+    return [
+        "python",
+        "-m",
+        "pip",
+        "install",
+        "--no-cache-dir",
+        "--only-binary=:all:",
+        "--no-deps",
+        "--target",
+        str(target),
+        *BEAM_PYTHON_REQUIREMENTS,
+    ]
 
 
 def data_python_install_command(target: Path) -> list[str]:
@@ -1890,6 +1907,7 @@ image = (
             "RUN python -m pip --version || python -m ensurepip --upgrade"
             " || (curl -fsSL https://bootstrap.pypa.io/get-pip.py | python - --break-system-packages)",
             f"RUN python -m pip install --no-cache-dir --target {MODAL_CLIENT_DIR} modal=={modal.__version__}",
+            "RUN " + " ".join(beam_python_install_command(Path(BEAM_DEPS_DIR))),
         ],
     )
     .entrypoint([])
