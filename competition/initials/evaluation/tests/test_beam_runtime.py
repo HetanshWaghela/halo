@@ -8,6 +8,8 @@ import evaluation.beam_runtime as beam_runtime
 from competition.initials.evaluation.beam_runtime import BeamOptions
 from competition.initials.evaluation.jsonl import write_jsonl
 from competition.initials.scripts import modal_serve
+from evaluation.beam_search import sequence_logprob
+from evaluation.tests.test_beam_search import TinyTokenizer, tiny_model
 
 
 def fixture_row() -> dict:
@@ -95,6 +97,37 @@ def fake_result(constraint_letters: str, initial_hit: bool = False) -> dict:
 
 
 class BeamRuntimeTest(unittest.TestCase):
+    def test_beam_request_runs_the_real_search_on_a_tiny_model(self):
+        class PromptTinyTokenizer(TinyTokenizer):
+            def apply_chat_template(self, messages, tokenize=False, add_generation_prompt=True, enable_thinking=False):
+                return str(messages[-1]["content"])
+
+            def encode(self, text, add_special_tokens=False):
+                return [2]
+
+        tokenizer = PromptTinyTokenizer()
+        model = tiny_model(tokenizer)
+        session = beam_runtime.BeamSession(tokenizer, model, beam_runtime.torch.device("cpu"), "tiny")
+        row = fixture_row()
+        row["letters"] = "a c"
+        result = beam_runtime.beam_request(
+            row,
+            "Conversation so far: (none)\n\nLetters: a c",
+            "a c",
+            session,
+            BeamOptions(beam_width=4),
+            [],
+        )
+        self.assertGreater(len(result["candidates"]), 0)
+        first = result["candidates"][0]
+        self.assertEqual("beam", result["decode"]["mode"])
+        self.assertEqual(4, result["beam"]["beam_width"])
+        self.assertAlmostEqual(
+            sequence_logprob(model, [2], first["beam_token_ids"]),
+            first["adapter_seqlogprob"] if "adapter_seqlogprob" in first else first["seqlogprob"],
+            delta=1e-4,
+        )
+
     def test_word_repair_reruns_search_under_the_full_word_constraint(self):
         row = fixture_row()
         calls = []
