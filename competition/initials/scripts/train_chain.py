@@ -421,15 +421,20 @@ def newest_complete_adapter(output_dir: Path) -> Path:
     if output_dir.is_dir():
         for path in output_dir.iterdir():
             match = CHECKPOINT_RE.fullmatch(path.name)
-            if not match or not path.is_dir():
-                continue
-            complete = (path / "trainer_state.json").is_file()
-            has_weights = any((path / name).is_file() for name in ADAPTER_WEIGHT_NAMES)
-            has_config = (path / "adapter_config.json").is_file()
-            if complete and has_weights and has_config:
+            if match and path.is_dir():
                 checkpoints.append((int(match.group(1)), path))
     if checkpoints:
-        return sorted(checkpoints)[-1][1]
+        _step, newest = sorted(checkpoints)[-1]
+        missing = []
+        if not (newest / "trainer_state.json").is_file():
+            missing.append("trainer_state.json")
+        if not any((newest / name).is_file() for name in ADAPTER_WEIGHT_NAMES):
+            missing.append("adapter weights")
+        if not (newest / "adapter_config.json").is_file():
+            missing.append("adapter_config.json")
+        if missing:
+            raise ChainError(f"newest checkpoint is incomplete: {newest} (missing {', '.join(missing)})")
+        return newest
     if (output_dir / "adapter_config.json").is_file() and any((output_dir / name).is_file() for name in ADAPTER_WEIGHT_NAMES):
         return output_dir
     raise ChainError(f"no complete adapter checkpoint found under {output_dir}")
@@ -519,6 +524,8 @@ def training_env(root: Path) -> dict[str, str]:
 
 
 def ensure_fresh_output(path: Path) -> None:
+    if path.exists() and not path.is_dir():
+        raise ChainError(f"output path exists and is not a directory: {path}")
     if path.exists() and any(path.iterdir()):
         raise ChainError(f"output directory is not fresh (it already has files): {path}")
     path.mkdir(parents=True, exist_ok=True)

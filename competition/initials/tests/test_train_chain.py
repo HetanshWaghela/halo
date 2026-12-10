@@ -10,6 +10,7 @@ import yaml
 from competition.initials.scripts.train_chain import (
     ChainError,
     compare_adapter_metadata,
+    newest_complete_adapter,
     ordered_manifest,
     parse_args,
     read_adapter_metadata,
@@ -459,6 +460,14 @@ class TrainChainTest(unittest.TestCase):
             problems = compare_adapter_metadata(reference, candidate)
             self.assertTrue(any("scaling differs" in problem for problem in problems))
             self.assertTrue(any("tensor shapes differ" in problem for problem in problems))
+
+    def test_incomplete_newest_checkpoint_is_not_silently_skipped(self):
+        with temporary_directory() as directory:
+            root = Path(directory)
+            write_adapter(root / "output" / "checkpoint-3", step=3)
+            (root / "output" / "checkpoint-4").mkdir(parents=True)
+            with self.assertRaisesRegex(ChainError, "newest checkpoint is incomplete"):
+                newest_complete_adapter(root / "output")
 
     def test_nonfresh_output_directory_is_refused(self):
         with temporary_directory() as directory:
