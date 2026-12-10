@@ -87,6 +87,7 @@ class SlipLetterFSATest(unittest.TestCase):
         self.assertFalse(slip_supported("can i", {0}))
         self.assertFalse(slip_supported("ca i"))
         self.assertTrue(slip_supported("a 20 c"))
+        self.assertTrue(slip_supported("e\u0301 i"))
 
 
 class SlipMergeTest(unittest.TestCase):

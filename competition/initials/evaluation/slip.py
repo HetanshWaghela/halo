@@ -58,7 +58,9 @@ def _is_mark(char: str) -> bool:
 
 
 def _spelled_alpha_slot(symbol: str) -> bool:
-    return len(symbol) > 1 and _is_letter(symbol[0]) and all(_is_letter(char) or _is_mark(char) for char in symbol)
+    if len(symbol) == 1 or not _is_letter(symbol[0]) or not all(_is_letter(char) or _is_mark(char) for char in symbol):
+        return False
+    return sum(1 for char in symbol if _is_letter(char)) > 1
 
 
 def _single_letter(symbol: str) -> bool:
