@@ -26,6 +26,7 @@ from competition.initials.data.dialogues import (
     iter_taskmaster_file,
 )
 from competition.initials.data.distill_split import SPLIT_SEED, SPLIT_SIZES, stratified_split
+from competition.initials.data.exclusions import filter_rows_by_dialogue_exclusions, load_dialogue_exclusions
 from competition.initials.data.general import general_rows_for_cache
 from competition.initials.data.noise import apply_error_rate, apply_noise, stable_int, stable_rng, stable_shuffle
 from competition.initials.evaluation.jsonl import write_jsonl
@@ -782,6 +783,7 @@ def build(
     output_dir: Path | None = None,
     generated_url: str | None = None,
     generated_sha256: str | None = None,
+    exclude_dialogues: Path | None = None,
 ) -> dict:
     lock_path = Path(__file__).with_name("sources.lock")
     lock = json.loads(lock_path.read_text(encoding="utf-8"))
@@ -830,6 +832,11 @@ def build(
         )
     )
 
+    exclusions = load_dialogue_exclusions(exclude_dialogues) if exclude_dialogues is not None else set()
+    human_exclusion_counts: Counter = Counter()
+    if exclusions:
+        human_rows, human_exclusion_counts = filter_rows_by_dialogue_exclusions(human_rows, exclusions)
+
     human_length_before = length_percentiles(human_rows)
     human_rows_before_quality_filter = len(human_rows)
     human_unfiltered_rows = human_rows
@@ -848,6 +855,19 @@ def build(
         counters,
         include_empty=True,
     )
+    soda_exclusion_counts: Counter = Counter()
+    if exclusions:
+        soda_candidates, soda_exclusion_counts = filter_rows_by_dialogue_exclusions(soda_candidates, exclusions)
+    exclusion_stats = None
+    if exclusions:
+        exclusion_stats = {
+            "exclusion_keys": len(exclusions),
+            "dialogues_matched": int(human_exclusion_counts["dialogues_matched"])
+            + int(soda_exclusion_counts["dialogues_matched"]),
+            "rows_dropped": int(human_exclusion_counts["rows_dropped"]) + int(soda_exclusion_counts["rows_dropped"]),
+            "human_rows_dropped": int(human_exclusion_counts["rows_dropped"]),
+            "soda_rows_dropped": int(soda_exclusion_counts["rows_dropped"]),
+        }
     soda_length_before = length_percentiles(soda_candidates)
     soda_candidates_before_quality_filter = len(soda_candidates)
     soda_unfiltered_rows = soda_candidates
@@ -1111,6 +1131,7 @@ def build(
             "taskmaster3_rows_minimum": TM3_TARGET_ROWS,
         },
         "artifacts": {"dropped_examples": drop_examples_info},
+        "dialogue_exclusions": exclusion_stats,
         "splits": split_entries,
     }
     manifest["generated"] = {"url": generated_source_url, "sha256": generated_source_sha256}
@@ -1134,6 +1155,7 @@ def main() -> None:
     )
     parser.add_argument("--generated-url", help="override URL of pinned generated replay rows")
     parser.add_argument("--generated-sha256", help="SHA-256 of the file at --generated-url")
+    parser.add_argument("--exclude-dialogues", type=Path, default=None)
     args = parser.parse_args()
     manifest = build(
         args.cache,
@@ -1143,6 +1165,7 @@ def main() -> None:
         args.output,
         args.generated_url,
         args.generated_sha256,
+        exclude_dialogues=args.exclude_dialogues,
     )
     counts = manifest["counts"]["rows_by_source_split"]
     for source in sorted(counts):
