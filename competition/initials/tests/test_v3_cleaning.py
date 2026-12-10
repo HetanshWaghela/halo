@@ -59,7 +59,7 @@ class V3CleaningTest(unittest.TestCase):
             with self.subTest(text=text):
                 self.assertEqual(repair_text(text)[0], text)
         self.assertEqual(repair_text("x the the end")[0], "x the end")
-        self.assertEqual(repair_text("it it, yes")[0], "it, yes")
+        self.assertEqual(repair_text("it it, yes")[0], "it it, yes")
 
     def test_repeated_word_repair_never_applies_to_aac_sources(self):
         aac = row("the the end", source="aac-turk")
@@ -82,6 +82,39 @@ class V3CleaningTest(unittest.TestCase):
             with self.subTest(text=text):
                 self.assertEqual(repair_text(text)[0], text)
 
+    def test_review_repair_examples_do_not_damage_good_text(self):
+        unchanged = (
+            "well i'm locked out of my account :(",
+            "I'll cross my fingers for you! :)",
+            "That's expensive :(",
+            "smile :D or tongue :P or wink ;) or nose :-)",
+            "use it it says invalid",
+            "My my.",
+            "My My, Hey Hey by Neil Young.",
+            "a A.M. flight",
+            "at AT&T Park Stadium",
+            "on the :09",
+            "on the :08",
+            "on the :16",
+            "on the :50's",
+            "India.Arie",
+            '"opentable.com"',
+        )
+        for text in unchanged:
+            with self.subTest(text=text):
+                self.assertEqual(repair_text(text)[0], text)
+
+    def test_repeat_collapse_requires_exact_lowercase_surfaces_and_open_context(self):
+        self.assertEqual(repair_text("x the the end")[0], "x the end")
+        for text in ("The the end", "the the.", "a A.M. flight", "at at&T Park"):
+            with self.subTest(text=text):
+                self.assertEqual(repair_text(text)[0], text)
+
+    def test_invisible_format_characters_are_stripped(self):
+        repaired, operations = repair_text("zero​width‌joiner‍﻿word⁠joiner")
+        self.assertEqual(repaired, "zerowidthjoinerwordjoiner")
+        self.assertIn("invisible_format_characters_stripped", operations)
+
     def test_label_and_backslash_repairs(self):
         self.assertEqual(repair_text("Name : Bob Carroll")[0], "Bob Carroll")
         self.assertEqual(repair_text("Address: 10 Main Street")[0], "10 Main Street")
@@ -103,6 +136,202 @@ class V3CleaningTest(unittest.TestCase):
         for target, history, reason in cases:
             with self.subTest(reason=reason):
                 self.assertIn(reason, v3_drop_reasons(row(target, history), {}))
+
+    def test_credential_and_personal_contact_drops(self):
+        cases = (
+            ("0314", (("A", "Right, and your PIN as well please."),), "star", "pin_value"),
+            ("My pin is 3100", (), "star", "pin_value"),
+            ("I have my pin that is 306871", (), "abcd", "pin_value"),
+            (
+                "It's 447077",
+                (("A", "Do you have your Pin Number?"), ("B", "That would be fine"), ("A", "I do")),
+                "abcd",
+                "pin_value",
+            ),
+            ("Your new password is: zm1wk7sql4d", (), "abcd", "password_or_username_value"),
+            ("password CIvOwNBY", (), "abcd", "password_or_username_value"),
+            (
+                "Sorry typo 7xa5GrqU",
+                (
+                    ("A", "Do you have your password or PIN number?"),
+                    ("B", "Am I supposed to share my Pin or password?"),
+                    ("A", "Yes, that is the only other method of verification I have."),
+                ),
+                "abcd",
+                "password_or_username_value",
+            ),
+            ("e4jbs9ngbtc", (("A", "Here is your new password:"),), "abcd", "password_or_username_value"),
+            (
+                "the user name is nb676408 the password is YnKGQUrZ",
+                (),
+                "abcd",
+                "password_or_username_value",
+            ),
+            (
+                "normanb4",
+                (("A", "Do you recall your username, by any chance?"),),
+                "abcd",
+                "password_or_username_value",
+            ),
+            ("asanders295", (("B", "My username is"),), "abcd", "password_or_username_value"),
+            ("normanb8", (("B", "but my username is"),), "abcd", "password_or_username_value"),
+            ("Security Answer: Alexander", (), "abcd", "security_question_answer"),
+            ("I don't have a pin, but my security answer is: Singh", (), "abcd", "security_question_answer"),
+            ("no but my security word is Ahmed", (), "abcd", "security_question_answer"),
+            ("Wong", (("A", "What was your mother's maiden name?"),), "star", "security_question_answer"),
+            ("85731890", (("A", "Can you tell me your account number, please?"),), "star", "account_number"),
+            ("zipcode is 20516 and phone is 507 304 8431", (), "abcd", "personal_phone_number"),
+            ("call 507-304-8431", (), "star", "personal_phone_number"),
+            ("My address is 8993 Woodshore St  San Mateo, TX 4495.", (), "abcd", "street_address"),
+        )
+        for target, history, source, reason in cases:
+            with self.subTest(reason=reason, target=target):
+                self.assertIn(reason, v3_drop_reasons(row(target, history, source=source), {}))
+
+    def test_review_credential_examples(self):
+        star_pin = row(
+            "My pin is 3100",
+            (
+                ("B", "my account number is 93418043810"),
+                ("B", "my mother's maiden name is Sanchez"),
+            ),
+            source="star",
+        )
+        star_reasons = v3_drop_reasons(star_pin, {})
+        self.assertIn("pin_value", star_reasons)
+        self.assertIn("account_number", star_reasons)
+        self.assertIn("security_question_answer", star_reasons)
+
+        abcd = row(
+            "Thanks for your help.",
+            (
+                ("B", "my username is sanyaafzal293"),
+                ("B", "Security Answer: Livingston"),
+                ("A", "Your new password is xqiczstvwp"),
+            ),
+            source="abcd",
+        )
+        abcd_reasons = v3_drop_reasons(abcd, {})
+        self.assertIn("password_or_username_value", abcd_reasons)
+        self.assertIn("security_question_answer", abcd_reasons)
+
+        star_context = row(
+            "Your current balance is 100 in credit.",
+            (
+                ("B", "my pin is 7402"),
+                ("B", "my account number is 84318931431"),
+            ),
+            source="star",
+        )
+        context_reasons = v3_drop_reasons(star_context, {})
+        self.assertIn("pin_value", context_reasons)
+        self.assertIn("account_number", context_reasons)
+
+    def test_credential_rules_avoid_non_secret_lookalikes(self):
+        self.assertNotIn(
+            "pin_value",
+            v3_drop_reasons(
+                row(
+                    "zip code: 46348 I do not have my PIN number",
+                    (("A", "To verify you, I need your zip code and PIN number please."),),
+                    source="abcd",
+                ),
+                {},
+            ),
+        )
+        self.assertNotIn(
+            "account_number",
+            v3_drop_reasons(
+                row(
+                    "Account ID: DGW3IFEAOK Order ID: 4060604937",
+                    (("A", "Can I get your Account ID and the Order ID also please?"),),
+                    source="abcd",
+                ),
+                {},
+            ),
+        )
+        self.assertEqual(
+            [], v3_drop_reasons(row("I can't remember", (("A", "What was your mother's maiden name?"),)), {})
+        )
+        self.assertNotIn(
+            "account_number",
+            v3_drop_reasons(
+                row(
+                    "my account id is LIGYJLVWSA and my 0859913990 order id is",
+                    (("A", "To verify your identity, can I please get your account ID and order ID?"),),
+                    source="abcd",
+                ),
+                {},
+            ),
+        )
+        self.assertNotIn(
+            "pin_value",
+            v3_drop_reasons(
+                row("(738) 616-2645", (("A", "I will need your telephone and pin"),), source="abcd"),
+                {},
+            ),
+        )
+        self.assertNotIn(
+            "pin_value",
+            v3_drop_reasons(row("I don't have my PIN, but my birthday is 15/09/1940.", (), source="star"), {}),
+        )
+        self.assertEqual(
+            [],
+            v3_drop_reasons(
+                row(
+                    "Thank you and goodbye.",
+                    (
+                        (
+                            "A",
+                            "Are you still bothering me about my mother's maiden name? I won't give you that information.",
+                        ),
+                        ("B", "I definitely will not be giving you any account numbers."),
+                    ),
+                    source="star",
+                ),
+                {},
+            ),
+        )
+        self.assertNotIn(
+            "security_question_answer",
+            v3_drop_reasons(
+                row(
+                    "Mother's maiden name",
+                    (("A", "Well, do you have the answer to the security question?"),),
+                    source="abcd",
+                ),
+                {},
+            ),
+        )
+        self.assertNotIn(
+            "security_question_answer",
+            v3_drop_reasons(
+                row(
+                    "No, they are into gaming.",
+                    (("A", "Ironically one of my best friends also has a pet named alfred."),),
+                    source="personachat",
+                ),
+                {},
+            ),
+        )
+        for source in ("multiwoz22", "taskmaster2"):
+            with self.subTest(source=source):
+                self.assertNotIn(
+                    "personal_phone_number",
+                    v3_drop_reasons(row("The restaurant number is 507 304 8431", source=source), {}),
+                )
+
+    def test_minor_drop_repairs(self):
+        self.assertNotIn(
+            "repeated_adjacent_context_turn",
+            v3_drop_reasons(row("Sure.", (("A", "Hello"), ("B", "Hello"))), {}),
+        )
+        self.assertNotIn(
+            "repeated_adjacent_context_turn",
+            v3_drop_reasons(row("Sure.", (("A", "ok"), ("B", "ok"))), {}),
+        )
+        self.assertNotIn("unmatched_double_quote", v3_drop_reasons(row('It is 36" tall'), {}))
+        self.assertIn("lone_caret_turn", v3_drop_reasons(row("Sure.", (("A", "^"),)), {}))
 
     def test_context_profanity_is_limited_to_strong_terms_and_slurs(self):
         for text in ("what the hell", "damn it", "this is crap", "oh god", "my shitzu is cute"):
@@ -137,7 +366,7 @@ class V3CleaningTest(unittest.TestCase):
         aac_typo = row("corect", source="aac-imagine")
         lookup = likely_typo_index({"taskmaster2": [*frequent, typo], "aac-imagine": [aac_typo]})
         self.assertIn("correct", lookup["corect"])
-        kept, counts, _examples, dropped = filter_v3_rows([typo, aac_typo], lookup)
+        kept, counts, _examples, dropped, _dropped_with_reasons = filter_v3_rows([typo, aac_typo], lookup)
         self.assertEqual([aac_typo], kept)
         self.assertEqual([typo], dropped)
         self.assertEqual(1, counts["likely_target_typo_rows_dropped"])

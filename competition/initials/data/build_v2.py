@@ -784,11 +784,13 @@ def build_v2(
 
     typo_lookup = likely_typo_index(prepared_pools) if data_version == 3 and V3_TYPO_FILTER else {}
     typo_dropped_rows = []
+    v3_dropped_rows = []
     for source, rows in sorted(prepared_pools.items()):
         quality, examples = prepared_quality[source]
         if data_version == 3:
-            rows, v3_counts, v3_examples, source_typo_drops = filter_v3_rows(rows, typo_lookup)
+            rows, v3_counts, v3_examples, source_typo_drops, source_v3_drops = filter_v3_rows(rows, typo_lookup)
             typo_dropped_rows.extend(source_typo_drops)
+            v3_dropped_rows.extend(source_v3_drops)
             quality["v3_repairs"] = repairs_by_source[source]
             quality["v3_drops"] = v3_counts
             examples = {
@@ -1025,6 +1027,31 @@ def build_v2(
     drop_info = write_json_document(processed / "dropped-examples.json", quality_examples)
     artifacts = {"dropped_examples": drop_info, "audit_200": audit_info}
     if data_version == 3:
+        rows_by_reason: defaultdict[str, list] = defaultdict(list)
+        for row, reasons in v3_dropped_rows:
+            for reason in reasons:
+                rows_by_reason[reason].append(row)
+        drop_rule_samples = {}
+        for reason, reason_rows in sorted(rows_by_reason.items()):
+            sampled = stable_shuffle(seed, reason_rows, "v3-drop-rule-sample", reason)[:30]
+            drop_rule_samples[reason] = {
+                "rows_dropped": len(reason_rows),
+                "examples": [
+                    {
+                        "source": row.source,
+                        "group": row.group,
+                        "turn_index": row.turn_index,
+                        "target": row.target,
+                        "history": [text for _, text in row.history],
+                    }
+                    for row in sampled
+                ],
+            }
+        drop_sample_info = write_json_document(
+            processed / "v3-drop-rule-samples.json",
+            {"sample_rows_per_rule": 30, "rules": drop_rule_samples},
+        )
+        artifacts["drop_rule_samples"] = drop_sample_info
         typo_examples = []
         for row in stable_shuffle(seed, typo_dropped_rows, "v3-typo-examples")[:40]:
             hits = {
