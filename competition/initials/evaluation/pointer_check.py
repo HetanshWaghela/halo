@@ -52,7 +52,8 @@ def main() -> int:
             "rows": str(fit_rows_path) if fit_rows_path else None,
             "target_source": "rows-file" if fit_rows_path else "stored-target-candidates",
             "target_rows": len(fit_targets),
-            "pointer": _pointer_report(pointer_accuracy(fit_items, fit_targets)),
+            "pointer_strict": _pointer_report(pointer_accuracy(fit_items, fit_targets)),
+            "pointer_all": _pointer_report(pointer_accuracy(fit_items, fit_targets, strict_only=False)),
         },
         "panels": {},
         "calibration": {},
@@ -62,6 +63,7 @@ def main() -> int:
         items = read_jsonl(items_path)
         targets = _targets(items, rows_path)
         strict_pointer = pointer_accuracy(items, targets)
+        all_pointer = pointer_accuracy(items, targets, strict_only=False)
         selected, outcomes = select_items(items, strict_only=True)
         calibration = calibration_summary(fit_selected, fit_outcomes, selected, outcomes)
         fit_temperature = calibration["temperature"]
@@ -70,18 +72,21 @@ def main() -> int:
             "rows": str(rows_path) if rows_path else None,
             "target_source": "rows-file" if rows_path else "stored-target-candidates",
             "target_rows": len(targets),
-            "pointer": _pointer_report(strict_pointer),
+            "pointer_strict": _pointer_report(strict_pointer),
+            "pointer_all": _pointer_report(all_pointer),
             "calibration": calibration,
         }
     report["calibration"] = {"temperature": fit_temperature, "unit": "log-probability scaling"}
     args.output.parent.mkdir(parents=True, exist_ok=True)
     write_json(args.output, report)
     for name, panel in report["panels"].items():
-        pointer = panel["pointer"]
+        strict_pointer = panel["pointer_strict"]
+        all_pointer = panel["pointer_all"]
         calibration = panel["calibration"]
         print(
-            f"{name} pointer {pointer['hits']}/{pointer['rows']} ({100 * pointer['rate']:.1f}%; "
-            f"unique {pointer['unique_hits']}/{pointer['rows']}, {100 * pointer['unique_rate']:.1f}%)"
+            f"{name} pointer strict {strict_pointer['hits']}/{strict_pointer['rows']} "
+            f"({100 * strict_pointer['rate']:.1f}%), all {all_pointer['hits']}/{all_pointer['rows']} "
+            f"({100 * all_pointer['rate']:.1f}%)"
         )
         print(
             f"{name} top3 calibration predicted={100 * calibration['eval_predicted']:.1f}% "

@@ -30,6 +30,20 @@ class PointerTest(unittest.TestCase):
         self.assertEqual((1, 1, 0, 1), (result.rows, result.hits, result.unique_hits, result.tied_rows))
         self.assertEqual(1.0, result.rate)
 
+    def test_pointer_strict_filter_excludes_near_duplicates(self):
+        item = {
+            "id": "row",
+            "wording": "new",
+            "near_duplicate": True,
+            "scores": {"exact_words@3": False},
+            "ranked": [{"text": "I want coffee"}],
+            "candidates": [{"text": "I want coffee"}, {"text": "I need coffee"}],
+        }
+        strict = pointer_accuracy([item], {"row": "I need coffee"})
+        all_rows = pointer_accuracy([item], {"row": "I need coffee"}, strict_only=False)
+        self.assertEqual(0, strict.rows)
+        self.assertEqual(1, all_rows.rows)
+
     def test_one_word_difference_requires_a_single_substitution(self):
         self.assertEqual(1, one_word_difference("I need coffee", "I want coffee"))
         self.assertIsNone(one_word_difference("I need coffee", "I want tea"))
