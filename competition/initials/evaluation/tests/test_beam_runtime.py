@@ -1,0 +1,194 @@
+import json
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+import evaluation.beam_runtime as beam_runtime
+from competition.initials.evaluation.beam_runtime import BeamOptions
+from competition.initials.evaluation.jsonl import write_jsonl
+from competition.initials.scripts import modal_serve
+
+
+def fixture_row() -> dict:
+    return {
+        "id": "row-1",
+        "prompt": "Conversation so far:\nA: Hi.\n\nLetters: i n c",
+        "target": "I need coffee.",
+        "letters": "i n c",
+        "group": "row-1",
+        "source": "test",
+        "split": "test",
+        "noise": "clean",
+        "wording": "new",
+        "near_duplicate": False,
+    }
+
+
+def fake_result(constraint_letters: str, initial_hit: bool = False) -> dict:
+    hit = "need" in constraint_letters or (initial_hit and constraint_letters == "i n c")
+    fillers = [
+        {"text": "I want coffee.", "rank": 2, "votes": 1, "letter_fit": 0, "first_draw": 1},
+        {"text": "I need tea.", "rank": 3, "votes": 1, "letter_fit": 0, "first_draw": 2},
+        {"text": "I want tea.", "rank": 4, "votes": 1, "letter_fit": 0, "first_draw": 3},
+        {"text": "I need water.", "rank": 5, "votes": 1, "letter_fit": 0, "first_draw": 4},
+    ]
+    target_row = {"text": "I need coffee.", "rank": 1, "votes": 1, "letter_fit": 0, "first_draw": 0}
+    ranked = [target_row, *fillers] if hit else [*fillers, target_row]
+    for index, row in enumerate(ranked, 1):
+        row["rank"] = index
+    candidates = [dict(row) for row in ranked]
+    return {
+        "draws": [],
+        "ranked": ranked,
+        "candidates": candidates,
+        "target_index": 0 if hit else -1,
+        "pool": {
+            "target_index": 0 if hit else -1,
+            "target_in_pool": hit,
+            "target_in_top3": hit,
+            "target_in_pool_not_top3": False,
+            "unique_candidates": len(candidates),
+            "letter_valid_samples": len(candidates),
+            "letter_mismatch_samples": 0,
+            "samples": 0,
+        },
+        "scoring": {
+            "model": "test-system",
+            "requests": 0,
+            "batches": 0,
+            "candidates": len(candidates),
+            "prompt_tokens": 2,
+            "completion_tokens": 8,
+            "total_tokens": 10,
+            "wall_seconds": 0.01,
+        },
+        "base_scoring": {"requests": 0, "candidates": 0, "wall_seconds": 0.0},
+        "rank": {
+            "mode": "seqlogprob",
+            "mix_weight": 1.0,
+            "fallback_to_freq": False,
+            "score_candidates": False,
+            "base_prior_weight": 0.0,
+        },
+        "decode": {"mode": "beam", "letter_mismatches": 0, "filter_fallback": False},
+        "request": {
+            "requests": 0,
+            "usage": {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0},
+            "prompt_tokens_rendered": 2,
+        },
+        "agreement": {"first_votes": 0, "draws": 0, "band": "fewer"},
+        "payload_seed": 0,
+        "max_tokens": 40,
+        "beam": {
+            "beam_width": 32,
+            "max_new_tokens": 40,
+            "steps": 3,
+            "finished_sequences": 2,
+            "returned_candidates": 2,
+            "tokens_processed": 10,
+            "prompt_tokens": 2,
+            "candidate_token_visits": 30,
+            "wall_seconds": 0.01,
+        },
+    }
+
+
+class BeamRuntimeTest(unittest.TestCase):
+    def test_word_repair_reruns_search_under_the_full_word_constraint(self):
+        row = fixture_row()
+        calls = []
+
+        def fake_beam_request(row, prompt, constraint_letters, session, options, examples):
+            calls.append(constraint_letters)
+            return fake_result(constraint_letters)
+
+        session = type("Session", (), {"system": "test-system"})()
+        with patch.object(beam_runtime, "beam_request", fake_beam_request):
+            item = beam_runtime.generate_beam_item(row, session, 42, BeamOptions(repair_words=1), [])
+        self.assertEqual(["i n c", "i need c"], calls)
+        self.assertEqual("need", item["repair"]["rounds"][0]["word"])
+        self.assertEqual("I need coffee.", item["ranked"][0]["text"])
+        self.assertTrue(item["scores"]["exact_words@1"])
+
+    def test_strategy1_repair_uses_live_exact_search_constraints(self):
+        row = fixture_row()
+        calls = []
+
+        def fake_beam_request(row, prompt, constraint_letters, session, options, examples):
+            calls.append(constraint_letters)
+            return fake_result(constraint_letters)
+
+        session = type("Session", (), {"system": "test-system"})()
+        with patch.object(beam_runtime, "beam_request", fake_beam_request):
+            item = beam_runtime.generate_beam_item(
+                row,
+                session,
+                42,
+                BeamOptions(repair_sim="strategy1", repair_max_steps=1),
+                [],
+            )
+        self.assertIn("repair_sim", item)
+        self.assertEqual(1, item["repair_sim"]["max_steps"])
+        self.assertTrue(any(call != "i n c" for call in calls), calls)
+
+    def test_beam_panel_output_matches_grid_summary_reader(self):
+        row = fixture_row()
+        message_row = {
+            "id": row["id"],
+            "messages": [
+                {"role": "user", "content": row["prompt"]},
+                {"role": "assistant", "content": row["target"]},
+            ],
+            "meta": {
+                "letters": row["letters"],
+                "group": row["group"],
+                "wording": row["wording"],
+                "noise": row["noise"],
+            },
+        }
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            input_path = root / "dev.jsonl"
+            write_jsonl(input_path, [message_row])
+            manifest = {
+                "splits": {
+                    "dev": {
+                        "path": "dev.jsonl",
+                        "sha256": modal_serve.sha256_file(input_path),
+                        "rows": 1,
+                    }
+                },
+                "artifacts": {},
+            }
+            (root / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+            panel = modal_serve.panel_input("dev", root, root)
+            output = root / "out"
+
+            def fake_beam_request(row, prompt, constraint_letters, session, options, examples):
+                return fake_result(constraint_letters, initial_hit=True)
+
+            session = type("Session", (), {"system": "test-system"})()
+            with patch.object(beam_runtime, "beam_request", fake_beam_request):
+                beam_runtime.evaluate_beam_panel(
+                    panel,
+                    output,
+                    session,
+                    42,
+                    BeamOptions(),
+                    None,
+                    "",
+                    [],
+                    None,
+                    "v1",
+                    "m" * 64,
+                )
+            parsed = modal_serve.summarize_panel(panel, output / "summary.json")
+            scored = (output / "scored-items.jsonl").read_text(encoding="utf-8")
+        self.assertEqual(1, parsed["input"]["rows"])
+        self.assertEqual(1.0, parsed["metrics"]["new"]["exact_words@1"]["rate"])
+        self.assertIn('"beam_width":32', scored)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -465,6 +465,41 @@ class ModalServeTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "needs panels"):
             modal_serve.parse_grid_document(document)
 
+    def test_grid_accepts_beam_decoder_options(self):
+        document = {
+            "schema": 1,
+            "runs": [
+                {
+                    "model": "base",
+                    "panels": ["dev"],
+                    "general": False,
+                    "decode": "beam",
+                    "rank": "seqlogprob",
+                    "beam-width": 16,
+                    "base-prior": 0.25,
+                    "repair-words": 1,
+                }
+            ],
+        }
+        entries = modal_serve.parse_grid_document(document)
+        expanded = modal_serve.expand_grid_entries(entries)
+        options = expanded[0]["options"]
+        self.assertEqual("beam", options["decode"])
+        self.assertEqual("seqlogprob", options["rank"])
+        self.assertEqual(16, options["beam_width"])
+        self.assertEqual(0.25, options["base_prior"])
+        self.assertEqual(1, expanded[0]["position"])
+        self.assertIn("beam16", expanded[0]["output_tag"])
+        self.assertIn("baseprior0.25", expanded[0]["output_tag"])
+
+    def test_grid_rejects_freq_ranking_for_beam_decode(self):
+        document = {
+            "schema": 1,
+            "runs": [{"model": "base", "panels": ["dev"], "general": False, "decode": "beam", "rank": "freq"}],
+        }
+        with self.assertRaisesRegex(ValueError, "rank=seqlogprob"):
+            modal_serve.parse_grid_document(document)
+
     def test_grid_rejects_duplicate_result_tags(self):
         document = self.valid_grid_document()
         first = document["runs"][0]
@@ -826,6 +861,62 @@ class ModalServeTest(unittest.TestCase):
             self.assertIn("first entry broke", entry_times[0]["error"])
             self.assertNotIn("error", entry_times[1])
             self.assertEqual([Path(entry_times[1]["output_dir"])], written)
+
+    def test_beam_grid_entries_share_one_model_load_and_isolate_failures(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            document = {
+                "schema": 1,
+                "runs": [
+                    {
+                        "model": "base",
+                        "panels": ["dev"],
+                        "general": False,
+                        "decode": "beam",
+                        "rank": "seqlogprob",
+                        "beam-width": 16,
+                    },
+                    {
+                        "model": "base",
+                        "panels": ["dev"],
+                        "general": False,
+                        "decode": "beam",
+                        "rank": "seqlogprob",
+                        "beam-width": 32,
+                    },
+                ],
+            }
+            expanded = modal_serve.expand_grid_entries(modal_serve.parse_grid_document(document))
+            closed = []
+
+            class Session:
+                def close(self):
+                    closed.append(True)
+
+            calls = []
+
+            def fake_entry(spec, panels, session, output_dir, options, seed, processed_dir, **kwargs):
+                calls.append(options.beam_width)
+                if len(calls) == 1:
+                    raise RuntimeError("beam entry broke")
+                return {"panels": {}}
+
+            written = []
+            with (
+                mock.patch.object(modal_serve.BeamSession, "load", return_value=Session()) as load,
+                mock.patch.object(modal_serve, "run_beam_evaluation_entry", fake_entry),
+                mock.patch.object(modal_serve, "evaluation_document", lambda *args: {"ok": True}),
+                mock.patch.object(modal_serve, "write_evaluation_outputs", lambda out, doc: written.append(out)),
+            ):
+                times = modal_serve.run_beam_grid_entries(
+                    expanded, root / "grid", {"v1": root}, "beam-test", "c" * 40, "digest"
+                )
+            self.assertEqual(1, load.call_count)
+            self.assertEqual([16, 32], calls)
+            self.assertEqual([True], closed)
+            self.assertIn("beam entry broke", times[0]["error"])
+            self.assertNotIn("error", times[1])
+            self.assertEqual([Path(times[1]["output_dir"])], written)
 
     def test_new_final_grid_entry_kinds_run_against_mock_server(self):
         port = self.start_mock_server()

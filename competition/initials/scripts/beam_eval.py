@@ -86,23 +86,32 @@ def select_rows(rows: list[dict[str, Any]], selection: str, limit: int, seed: in
     return selected
 
 
-def load_peft_model(args: argparse.Namespace) -> tuple[Any, Any]:
-    tokenizer = AutoTokenizer.from_pretrained(args.base_model, revision=args.revision)
-    kwargs: dict[str, Any] = {"revision": args.revision, "dtype": torch.bfloat16}
-    device = torch.device(args.device)
+def load_model_and_tokenizer(
+    base_model: str,
+    revision: str,
+    adapter: str | Path | None,
+    device: torch.device | str,
+) -> tuple[Any, Any]:
+    tokenizer = AutoTokenizer.from_pretrained(base_model, revision=revision)
+    kwargs: dict[str, Any] = {"revision": revision, "dtype": torch.bfloat16}
+    device = torch.device(device)
     if torch.cuda.is_available() and device.type == "cuda":
         kwargs["device_map"] = {"": device.index if device.index is not None else 0}
-    base = AutoModelForImageTextToText.from_pretrained(args.base_model, **kwargs)
-    if args.adapter:
+    base = AutoModelForImageTextToText.from_pretrained(base_model, **kwargs)
+    if adapter:
         from peft import PeftModel  # noqa: PLC0415 - only needed when an adapter is requested
 
-        model = PeftModel.from_pretrained(base, str(args.adapter))
+        model = PeftModel.from_pretrained(base, str(adapter))
     else:
         model = base
     if device.type == "cpu":
         model = model.to(device)
     model.eval()
     return tokenizer, model
+
+
+def load_peft_model(args: argparse.Namespace) -> tuple[Any, Any]:
+    return load_model_and_tokenizer(args.base_model, args.revision, args.adapter, args.device)
 
 
 def base_completion_ids(tokenizer: Any, text: str) -> list[int]:

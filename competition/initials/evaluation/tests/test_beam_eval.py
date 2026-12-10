@@ -36,6 +36,27 @@ class BeamEvalScriptTest(unittest.TestCase):
         self.assertEqual(1, rows[0]["count"])
         self.assertEqual(2, rows[0]["beam_tokens"])
 
+    def test_cuda_loading_uses_an_explicit_single_device_map(self):
+        class Args:
+            base_model = "base-model"
+            revision = "revision"
+            adapter = None
+            device = "cuda"
+
+        model = unittest.mock.Mock()
+        model.eval.return_value = model
+        tokenizer = object()
+        with (
+            patch.object(beam_eval.torch.cuda, "is_available", return_value=True),
+            patch.object(beam_eval.AutoTokenizer, "from_pretrained", return_value=tokenizer) as tokenizer_loader,
+            patch.object(beam_eval.AutoModelForImageTextToText, "from_pretrained", return_value=model) as model_loader,
+        ):
+            loaded_tokenizer, loaded_model = beam_eval.load_peft_model(Args())
+        self.assertIs(tokenizer, loaded_tokenizer)
+        self.assertIs(model, loaded_model)
+        self.assertEqual({"": 0}, model_loader.call_args.kwargs["device_map"])
+        tokenizer_loader.assert_called_once_with("base-model", revision="revision")
+
 
 if __name__ == "__main__":
     unittest.main()

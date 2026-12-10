@@ -5,7 +5,7 @@ from typing import Any
 
 from ._compat import letters_for, slots_match
 
-DECODE_MODES = ("free", "filter", "regex")
+DECODE_MODES = ("free", "filter", "regex", "beam")
 MAX_WORD_CHARS = 32
 MIN_SAMPLE_TOKENS = 40
 TOKEN_LENGTH_MARGIN = 16

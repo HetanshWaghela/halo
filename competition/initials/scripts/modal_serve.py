@@ -26,6 +26,7 @@ REPO_ROOT = _HERE.parents[3] if len(_HERE.parents) > 3 else Path("/workspace")
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
+from competition.initials.evaluation.beam_runtime import BeamOptions, BeamSession, evaluate_beam_panel  # noqa: E402
 from competition.initials.evaluation.decoding import parse_decode_mode  # noqa: E402
 from competition.initials.evaluation.jsonl import read_jsonl, sha256_file, write_json, write_jsonl  # noqa: E402
 from competition.initials.evaluation.panels import (  # noqa: E402
@@ -141,6 +142,8 @@ GRID_PASS_THROUGH = {
     "score-candidates": "score_candidates",
     "repair-sim": "repair_sim",
     "repair-max-steps": "repair_max_steps",
+    "beam-width": "beam_width",
+    "base-prior": "base_prior",
 }
 GRID_ENTRY_KEYS = {"model", "panels", "general", "repeats", "data-version", *GRID_PASS_THROUGH}
 
@@ -163,6 +166,8 @@ class EvaluationOptions:
     score_candidates: bool = False
     repair_sim: str = "none"
     repair_max_steps: int = 0
+    beam_width: int = 32
+    base_prior: float = 0.0
 
 
 def print_timing(stage: str, start: float) -> float:
@@ -211,6 +216,14 @@ def validate_evaluation_options(options: EvaluationOptions) -> EvaluationOptions
         raise ValueError("score_candidates must be true or false")
     if options.repair_sim not in {"none", "strategy1"}:
         raise ValueError("repair_sim must be none or strategy1")
+    if not isinstance(options.beam_width, int) or isinstance(options.beam_width, bool) or options.beam_width < 1:
+        raise ValueError("beam_width must be a positive integer")
+    if not isinstance(options.base_prior, int | float) or isinstance(options.base_prior, bool):
+        raise ValueError("base_prior must be a number")
+    if not math.isfinite(float(options.base_prior)) or not 0.0 <= float(options.base_prior) <= 1.0:
+        raise ValueError("base_prior must be between 0 and 1")
+    if options.decode == "beam" and options.rank != "seqlogprob":
+        raise ValueError("decode=beam requires rank=seqlogprob because beam candidates are exact sequence scores")
     if (
         not isinstance(options.repair_max_steps, int)
         or isinstance(options.repair_max_steps, bool)
@@ -256,6 +269,10 @@ def result_tag(spec: dict[str, Any], options: EvaluationOptions, seed: int = SEE
         parts.append("scorebase")
     if options.repair_sim != "none":
         parts.append(f"{options.repair_sim}{options.repair_max_steps}")
+    if options.beam_width != 32:
+        parts.append(f"beam{options.beam_width}")
+    if float(options.base_prior):
+        parts.append(f"baseprior{number_tag(float(options.base_prior))}")
     if seed != SEED:
         parts.append(f"seed{seed}")
     return clean_name("-".join(parts), "result tag")
@@ -521,6 +538,7 @@ def expand_grid_entries(entries: list[dict[str, Any]]) -> list[dict[str, Any]]:
             expanded.append(
                 {
                     **entry,
+                    "position": len(expanded) + 1,
                     "data_version": data_version,
                     "data_version_override": override,
                     "entry_index": entry_index,
@@ -1652,7 +1670,8 @@ def run_grid_entries(
     digest: str,
 ) -> list[dict[str, Any]]:
     entry_times: list[dict[str, Any]] = []
-    for position, entry in enumerate(expanded, 1):
+    for entry in expanded:
+        position = int(entry["position"])
         entry_start = time.monotonic()
         spec = resolve_model(entry["model"])
         options = EvaluationOptions(**entry["options"])
@@ -1716,6 +1735,147 @@ def run_grid_entries(
                 "output_dir": str(output_dir),
             }
         )
+    return entry_times
+
+
+def beam_runtime_options(options: EvaluationOptions) -> BeamOptions:
+    return BeamOptions(
+        beam_width=options.beam_width,
+        base_prior=float(options.base_prior),
+        prompt_variant=options.prompt_variant,
+        repair_words=options.repair_words,
+        repair_sim=options.repair_sim,
+        repair_max_steps=options.repair_max_steps,
+    )
+
+
+def run_beam_evaluation_entry(
+    spec: dict[str, Any],
+    panels: list[str],
+    session: Any,
+    output_dir: Path,
+    options: EvaluationOptions,
+    seed: int,
+    processed_dir: Path,
+    data_version: str = "v1",
+) -> dict[str, Any]:
+    panel_results: dict[str, Any] = {}
+    training_selection = training_file_selection(spec, processed_dir)
+    data_info = processed_data_info(processed_dir, data_version)
+    beam_options = beam_runtime_options(options)
+    for panel_name in panels:
+        panel = panel_input(panel_name, processed_dir=processed_dir, data_version=data_version)
+        panel_dir = output_dir / panel_name
+        evaluate_beam_panel(
+            panel,
+            panel_dir,
+            session,
+            seed,
+            beam_options,
+            options.row_limit,
+            options.wording,
+            training_selection["files"],
+            training_selection["recipe"],
+            data_version,
+            data_info["manifest_sha256"],
+        )
+        panel_results[panel_name] = summarize_panel(panel, panel_dir / "summary.json")
+    return {
+        "panels": panel_results,
+        "general": {"enabled": False, "categories": {}},
+        "data": data_info,
+        "training_labels": {
+            "recipe_known": training_selection["recipe_known"],
+            "recipe": training_selection["recipe"],
+            "files": [str(path) for path in training_selection["files"]],
+        },
+    }
+
+
+def beam_entry_time(
+    entry: dict[str, Any],
+    spec: dict[str, Any],
+    data_version: str,
+    output_dir: Path,
+    elapsed: float,
+    error: Exception | None = None,
+) -> dict[str, Any]:
+    row = {
+        "position": entry["position"],
+        "entry_index": entry["entry_index"],
+        "repeat_index": entry["repeat_index"],
+        "seed": entry["seed"],
+        "model": spec["spec"],
+        "tag": entry["output_tag"],
+        "panels": entry["panels"],
+        "general": entry["general"],
+        "data_version": data_version,
+        "wall_seconds": elapsed,
+        "output_dir": str(output_dir),
+    }
+    if error is not None:
+        row["error"] = repr(error)
+    return row
+
+
+def run_beam_grid_entries(
+    expanded: list[dict[str, Any]],
+    grid_root: Path,
+    processed_dirs: dict[str, Path],
+    run_name: str,
+    commit: str,
+    digest: str,
+) -> list[dict[str, Any]]:
+    entry_times: list[dict[str, Any]] = []
+    by_model: dict[str, list[dict[str, Any]]] = {}
+    for entry in expanded:
+        by_model.setdefault(entry["model"], []).append(entry)
+    for model, entries in sorted(by_model.items()):
+        spec = resolve_model(model)
+        load_start = time.monotonic()
+        session = BeamSession.load(spec["adapter"], spec["tag"])
+        print_timing(f"beam-model-load-{spec['tag']}", load_start)
+        try:
+            for entry in entries:
+                entry_start = time.monotonic()
+                options = EvaluationOptions(**entry["options"])
+                data_version = validate_data_version(str(entry.get("data_version", "v1")))
+                output_dir = grid_root / entry["output_tag"]
+                output_dir.mkdir(parents=True, exist_ok=True)
+                print(
+                    f"grid_entry={entry['position']} tag={entry['output_tag']} beam=true "
+                    f"repeat={entry['repeat_number']}/{entry['repeats']} seed={entry['seed']} data_version={data_version}",
+                    flush=True,
+                )
+                try:
+                    if entry["general"]:
+                        raise ValueError("decode=beam does not run the general check inside the in-process evaluator")
+                    results = run_beam_evaluation_entry(
+                        spec,
+                        entry["panels"],
+                        session,
+                        output_dir,
+                        options,
+                        entry["seed"],
+                        processed_dirs[data_version],
+                        data_version=data_version,
+                    )
+                except Exception as error:  # noqa: BLE001 - match grid failure isolation for paid entries
+                    elapsed = print_timing(f"entry-{entry['position']}-{entry['output_tag']}", entry_start)
+                    print(
+                        f"grid_entry_failed={entry['position']} tag={entry['output_tag']} error={error!r}", flush=True
+                    )
+                    traceback.print_exc()
+                    entry_times.append(beam_entry_time(entry, spec, data_version, output_dir, elapsed, error))
+                    continue
+                elapsed = print_timing(f"entry-{entry['position']}-{entry['output_tag']}", entry_start)
+                document = evaluation_document(run_name, commit, digest, entry["seed"], spec, options, results)
+                document["billed_seconds"] = math.ceil(elapsed)
+                write_evaluation_outputs(output_dir, document)
+                entry_times.append(beam_entry_time(entry, spec, data_version, output_dir, elapsed))
+        finally:
+            session.close()
+            del session
     return entry_times
 
 
@@ -1877,7 +2037,9 @@ def evaluate_grid(entries: list[dict[str, Any]], run_name: str, commit: str, dig
     os.chdir("/workspace")
     run_name = clean_name(run_name, "run name")
     expanded = expand_grid_entries(entries)
-    adapters, max_rank = grid_adapters(expanded)
+    beam_entries = [entry for entry in expanded if str(entry["options"].get("decode")) == "beam"]
+    server_entries = [entry for entry in expanded if str(entry["options"].get("decode")) != "beam"]
+    adapters, max_rank = grid_adapters(server_entries)
     grid_root = RESULTS_ROOT / run_name
     grid_root.mkdir(parents=True, exist_ok=True)
     data_versions = sorted({entry["data_version"] for entry in expanded})
@@ -1894,10 +2056,22 @@ def evaluate_grid(entries: list[dict[str, Any]], run_name: str, commit: str, dig
         data_start = time.monotonic()
         processed_dirs = prepare_grid_data(expanded, grid_root, commit)
         stage_times["data"] = time.monotonic() - data_start
-        server_start = time.monotonic()
-        with vllm_server(adapters, grid_root / "vllm.server.log", max_lora_rank=max_rank) as endpoint:
-            stage_times["vllm_ready"] = print_timing("vllm-ready", server_start)
-            entry_times = run_grid_entries(expanded, endpoint, grid_root, processed_dirs, run_name, commit, digest)
+        if beam_entries:
+            beam_start = time.monotonic()
+            entry_times.extend(
+                run_beam_grid_entries(beam_entries, grid_root, processed_dirs, run_name, commit, digest)
+            )
+            stage_times["beam_entries"] = time.monotonic() - beam_start
+        if server_entries:
+            server_start = time.monotonic()
+            with vllm_server(adapters, grid_root / "vllm.server.log", max_lora_rank=max_rank) as endpoint:
+                stage_times["vllm_ready"] = print_timing("vllm-ready", server_start)
+                entry_times.extend(
+                    run_grid_entries(server_entries, endpoint, grid_root, processed_dirs, run_name, commit, digest)
+                )
+        else:
+            print("vllm_skipped=all grid entries use in-process beam decoding", flush=True)
+        entry_times.sort(key=lambda entry: int(entry["position"]))
         billed = math.ceil(time.time() - start)
         failed = [entry["tag"] for entry in entry_times if "error" in entry]
         document: dict[str, Any] = {
