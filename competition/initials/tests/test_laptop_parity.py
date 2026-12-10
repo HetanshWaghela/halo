@@ -11,10 +11,10 @@ from competition.initials.export import laptop_parity
 
 class LaptopParityTest(unittest.TestCase):
     def test_llama_command_uses_loopback_and_parallel_slots(self):
-        command = laptop_parity.llama_server_command(Path("/bin/llama-server"), Path("/m.gguf"), 8899)
+        command = laptop_parity.llama_server_command(Path("/bin/llama-server"), Path("/m.gguf"), 8899, parallel=128)
         self.assertEqual("127.0.0.1", command[command.index("--host") + 1])
         self.assertEqual("8899", command[command.index("--port") + 1])
-        self.assertGreaterEqual(int(command[command.index("-np") + 1]), 8)
+        self.assertEqual(128, int(command[command.index("-np") + 1]))
 
     def test_paired_bound_is_row_paired_and_one_sided(self):
         bound = laptop_parity.paired_bound([1, 0, 1, 0], [1, 1, 0, 0])
@@ -30,6 +30,7 @@ class LaptopParityTest(unittest.TestCase):
         self.assertIn("grammar", payload)
         self.assertIn("root ::= ", payload["grammar"])
         self.assertIn("[Dd]", payload["grammar"])
+        self.assertEqual(8, payload["n"])
 
     def test_sequence_logprob_ranking_deduplicates_tokenizations(self):
         sequences = [
@@ -82,6 +83,7 @@ class LaptopParityTest(unittest.TestCase):
         self.assertEqual("loopback-only", summary["network"]["mode"])
         self.assertIn("machine", summary["hardware"])
         self.assertEqual(0.7, summary["sampler"]["temperature"])
+        self.assertEqual(8, summary["sampler"]["draws"])
         self.assertIn('"target":"cat dog"', items)
         self.assertIn("cat dog", items)
 

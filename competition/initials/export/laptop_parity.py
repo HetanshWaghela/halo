@@ -337,6 +337,7 @@ def run_parity(
     process_pid: int | None,
     temperature: float = 0.7,
     top_p: float = 0.9,
+    draws: int = DRAW_COUNT,
 ) -> dict[str, Any]:
     missing = [row["id"] for row in rows if row["id"] not in server_top3]
     if missing:
@@ -354,10 +355,18 @@ def run_parity(
     if warmup:
         warm_rows = [rows[index % len(rows)] for index in range(warmup)]
         collect_laptop(
-            warm_rows, client, served_model, decoder, seed + 10_000, temperature=temperature, top_p=top_p, probe=probe
+            warm_rows,
+            client,
+            served_model,
+            decoder,
+            seed + 10_000,
+            draws=draws,
+            temperature=temperature,
+            top_p=top_p,
+            probe=probe,
         )
     items, latencies = collect_laptop(
-        rows, client, served_model, decoder, seed, temperature=temperature, top_p=top_p, probe=probe
+        rows, client, served_model, decoder, seed, draws=draws, temperature=temperature, top_p=top_p, probe=probe
     )
     server_items = []
     laptop_hits = []
@@ -380,7 +389,7 @@ def run_parity(
                 "p50": percentile_nearest(latencies, 0.50),
                 "p95": percentile_nearest(latencies, 0.95),
             },
-            "sampler": {"temperature": temperature, "top_p": top_p},
+            "sampler": {"draws": draws, "temperature": temperature, "top_p": top_p},
             "server": {"top3_hits": sum(server_hits)},
             "laptop": {
                 "top3_hits": sum(laptop_hits),
@@ -397,6 +406,7 @@ def main() -> int:
     parser.add_argument("--server-items", type=Path, required=True, help="server scored-items.jsonl or per-item.jsonl")
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--items", type=int, default=500)
+    parser.add_argument("--draws", type=int, default=DRAW_COUNT, help="draws per row; must match the server artifact")
     parser.add_argument("--gguf", type=Path)
     parser.add_argument("--llama-server", type=Path)
     parser.add_argument("--server-command", help="optional local command template with {gguf} and {port}")
@@ -410,8 +420,8 @@ def main() -> int:
     parser.add_argument("--warmup", type=int, default=8)
     parser.add_argument("--stub-model", action="store_true", help="exercise the harness without model weights")
     args = parser.parse_args()
-    if args.items < 1 or args.warmup < 0:
-        parser.error("--items must be positive and --warmup non-negative")
+    if args.items < 1 or args.warmup < 0 or args.draws < 1:
+        parser.error("--items and --draws must be positive and --warmup non-negative")
     rows = load_rows(args.rows)[: args.items]
     if len(rows) != args.items:
         raise ValueError(f"requested {args.items} rows but {args.rows} has {len(rows)}")
@@ -432,7 +442,7 @@ def main() -> int:
             if not args.llama_server or not args.llama_server.is_file():
                 parser.error("--llama-server is required unless --server-command or --stub-model is used")
             port = free_port()
-            command = llama_server_command(args.llama_server, args.gguf, port)
+            command = llama_server_command(args.llama_server, args.gguf, port, parallel=args.draws)
         url = loopback_url(f"http://127.0.0.1:{port}")
         env = os.environ.copy()
         env.update({"HF_HUB_OFFLINE": "1", "TRANSFORMERS_OFFLINE": "1", "NO_PROXY": "*"})
@@ -456,6 +466,7 @@ def main() -> int:
             process.pid if process else None,
             args.temperature,
             args.top_p,
+            draws=args.draws,
         )
     finally:
         if process is not None:
