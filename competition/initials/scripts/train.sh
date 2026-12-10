@@ -60,10 +60,12 @@ else
 fi
 printf 'processed=%s\n' "$PROCESSED_DIR"
 printf 'data_builder=%s\n' "$BUILD_MODULE"
-python -m "$BUILD_MODULE" \
-  --cache "$DATA_CACHE" \
-  --output "$PROCESSED_DIR" \
-  "${BUILD_ARGS[@]}"
+if [ "${INITIALS_SKIP_DATA_BUILD:-0}" != 1 ]; then
+  python -m "$BUILD_MODULE" \
+    --cache "$DATA_CACHE" \
+    --output "$PROCESSED_DIR" \
+    "${BUILD_ARGS[@]}"
+fi
 # A recipe may pin the SHA-256 of the files it trains on, next to it as <recipe>.data-sha256.json.
 # A rebuilt file that differs stops the run here, before any training step.
 EXPECTED_HASHES="${1%.yaml}.data-sha256.json"
@@ -130,12 +132,14 @@ else:
     raise SystemExit(f"no output_dir found in {sys.argv[1]}")
 PY
 )
-python -m competition.initials.data.cooldown \
-  --train "$PROCESSED_DIR/train.jsonl" \
-  --replay "$PROCESSED_DIR/general-sd.jsonl" \
-  --output "$PROCESSED_DIR/cooldown-mix.jsonl" \
-  --rows-per-class 2400 \
-  --seed 42
+if [ "${INITIALS_SKIP_COOLDOWN_BUILD:-0}" != 1 ]; then
+  python -m competition.initials.data.cooldown \
+    --train "$PROCESSED_DIR/train.jsonl" \
+    --replay "$PROCESSED_DIR/general-sd.jsonl" \
+    --output "$PROCESSED_DIR/cooldown-mix.jsonl" \
+    --rows-per-class 2400 \
+    --seed 42
+fi
 
 python scripts/training/sft.py "$MAIN_RECIPE"
 

@@ -94,6 +94,39 @@ class RecipesTest(unittest.TestCase):
         for key in ("use_peft", "lora_r", "lora_alpha", "lora_dropout", "lora_target_modules"):
             self.assertEqual(v3[key], v3_cooldown[key], key)
 
+    def test_plan_v3_tail_template_matches_the_tail_contract(self):
+        tail = yaml.safe_load((RECIPES / "tail-plan-v3.yaml").read_text())
+        parent = yaml.safe_load((RECIPES / "initials-v3.yaml").read_text())
+        self.assertEqual(["TAIL_TYPING_DATA_PATH_PLACEHOLDER", "TAIL_REPLAY_DATA_PATH_PLACEHOLDER"], tail["dataset"])
+        self.assertTrue(tail["train_on_completions_only"])
+        self.assertTrue(tail["train_on_last_assistant_only"])
+        self.assertEqual(8, tail["per_device_train_batch_size"])
+        self.assertEqual(2, tail["gradient_accumulation_steps"])
+        self.assertEqual(1024, tail["max_steps"])
+        self.assertNotIn("num_train_epochs", tail)
+        self.assertEqual(1.5e-5, tail["learning_rate"])
+        self.assertEqual(32, tail["warmup_steps"])
+        self.assertEqual("cosine", tail["lr_scheduler_type"])
+        self.assertEqual(16, tail["lora_r"])
+        self.assertEqual(32, tail["lora_alpha"])
+        self.assertEqual(parent["lora_target_modules"], tail["lora_target_modules"])
+        self.assertFalse(tail["packing"])
+        self.assertFalse(tail["padding_free"])
+        self.assertEqual(512, tail["save_steps"])
+        self.assertNotIn("resume_from_checkpoint", tail)
+        hashes = yaml.safe_load((RECIPES / "tail-plan-v3.data-sha256.json").read_text())
+        self.assertEqual(
+            {
+                "TAIL_REPLAY_DATA_PATH_PLACEHOLDER": "TAIL_REPLAY_SHA256_PLACEHOLDER",
+                "TAIL_TYPING_DATA_PATH_PLACEHOLDER": "TAIL_TYPING_SHA256_PLACEHOLDER",
+            },
+            hashes,
+        )
+        self.assertEqual(
+            "TAIL_ORDERED_MANIFEST_SHA256_PLACEHOLDER",
+            (RECIPES / "tail-plan-v3.data-manifest-sha256").read_text().strip(),
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

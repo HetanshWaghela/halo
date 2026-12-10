@@ -22,6 +22,10 @@ def repo_commit() -> str:
     return subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=REPO_ROOT, text=True).strip()
 
 
+def repo_is_dirty() -> bool:
+    return bool(subprocess.check_output(["git", "status", "--porcelain"], cwd=REPO_ROOT, text=True).strip())
+
+
 def image_digest(image_tag: str = IMAGE_TAG) -> str:
     try:
         repo = "whitecircle/halo"
@@ -117,6 +121,67 @@ def training_billing_record(
     }
 
 
+def train_chain_command(
+    mode: str,
+    output_dir: str,
+    recipe: str = "",
+    tail_recipe: str = "",
+    cooldown_recipe: str = "",
+    initial_adapter: str = "",
+    expected_parent_weight_sha256: str = "",
+    smoke_steps: int = 0,
+    skip_restore_check: bool = False,
+    commit: str = "",
+) -> list[str]:
+    command = [
+        "bash",
+        "competition/initials/scripts/train_chain.sh",
+        "--mode",
+        mode,
+        "--output-dir",
+        output_dir,
+    ]
+    if recipe:
+        command += ["--parent-recipe", recipe]
+    if tail_recipe:
+        command += ["--tail-recipe", tail_recipe]
+    if cooldown_recipe:
+        command += ["--parent-had-cooldown", "--parent-cooldown-recipe", cooldown_recipe]
+    if initial_adapter:
+        command += ["--initial-adapter", initial_adapter]
+    if expected_parent_weight_sha256:
+        command += ["--expected-parent-weight-sha256", expected_parent_weight_sha256]
+    if smoke_steps:
+        command += ["--smoke-steps", str(smoke_steps)]
+    if skip_restore_check:
+        command.append("--skip-restore-check")
+    if commit:
+        command += ["--expected-commit", commit]
+    return command
+
+
+def chain_billing_record(
+    mode: str,
+    output_dir: str,
+    recipe: str,
+    tail_recipe: str,
+    commit: str,
+    digest: str,
+    billed: int,
+    returncode: int,
+) -> dict[str, object]:
+    return {
+        "mode": mode,
+        "output_dir": output_dir,
+        "recipe": recipe,
+        "tail_recipe": tail_recipe,
+        "commit": commit,
+        "image_digest": digest,
+        "billed_seconds": billed,
+        "returncode": returncode,
+    }
+
+
 def rebuild_data() -> None:
     rc = run_checked(
         [
@@ -165,6 +230,52 @@ def train(recipe: str, commit: str, digest: str, cooldown_recipe: str | None = N
     return rc
 
 
+@app.function(image=image, gpu="H100", volumes={"/mnt/halo": volume}, timeout=24 * 3600)
+def chain(
+    mode: str,
+    output_dir: str,
+    recipe: str,
+    tail_recipe: str,
+    cooldown_recipe: str,
+    initial_adapter: str,
+    expected_parent_weight_sha256: str,
+    smoke_steps: int,
+    skip_restore_check: bool,
+    commit: str,
+    digest: str,
+) -> int:
+    start = time.time()
+    for subdir in ("hf", "hf/datasets", "tmp", "checkpoints", "billing", "chain"):
+        (Path("/mnt/halo") / subdir).mkdir(parents=True, exist_ok=True)
+    os.chdir("/workspace")
+    print_identity(commit, digest)
+    checkpoints = link_checkpoints(commit)
+    print(f"checkpoints={checkpoints}", flush=True)
+    stamp = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
+    output = output_dir or str(Path("/mnt/halo/chain") / f"{mode}-{stamp}-{commit[:8]}-{time.time_ns()}")
+    command = train_chain_command(
+        mode,
+        output,
+        recipe=recipe,
+        tail_recipe=tail_recipe,
+        cooldown_recipe=cooldown_recipe,
+        initial_adapter=initial_adapter,
+        expected_parent_weight_sha256=expected_parent_weight_sha256,
+        smoke_steps=smoke_steps,
+        skip_restore_check=skip_restore_check,
+        commit=commit,
+    )
+    rc = run_checked(command)
+    elapsed = time.time() - start
+    billed = math.ceil(elapsed)
+    print(f"modal_billed_seconds={billed}", flush=True)
+    record = chain_billing_record(mode, output, recipe, tail_recipe, commit, digest, billed, rc)
+    name = f"chain-{mode}-" + time.strftime("%Y%m%dT%H%M%SZ", time.gmtime()) + ".json"
+    Path("/mnt/halo/billing", name).write_text(json.dumps(record, sort_keys=True) + "\n")
+    volume.commit()
+    return rc
+
+
 @app.function(image=image, gpu="H100", volumes={"/mnt/halo": volume}, timeout=90 * 60)
 def preflight(recipe: str, data: str, commit: str, digest: str) -> int:
     start = time.time()
@@ -207,13 +318,35 @@ def main(
     data: str = "/tmp/initials-data/processed/pilot-5k.jsonl",
     mode: str = "preflight",
     cooldown_recipe: str = "",
+    tail_recipe: str = "",
+    initial_adapter: str = "",
+    output_dir: str = "",
+    expected_parent_weight_sha256: str = "",
+    smoke_steps: int = 0,
+    skip_restore_check: bool = False,
 ) -> None:
     commit = repo_commit()
+    if mode in {"chain", "parent", "tail"} and repo_is_dirty():
+        raise ValueError("chain, parent and tail modes need a clean committed checkout")
     digest = image_digest()
     if mode == "preflight":
         rc = preflight.remote(recipe, data, commit, digest)
     elif mode == "train":
         rc = train.remote(recipe, commit, digest, cooldown_recipe or None)
+    elif mode in {"chain", "parent", "tail"}:
+        rc = chain.remote(
+            mode,
+            output_dir,
+            recipe,
+            tail_recipe,
+            cooldown_recipe,
+            initial_adapter,
+            expected_parent_weight_sha256,
+            smoke_steps,
+            skip_restore_check,
+            commit,
+            digest,
+        )
     else:
-        raise ValueError("mode must be preflight or train")
+        raise ValueError("mode must be preflight, train, chain, parent or tail")
     raise SystemExit(rc)
