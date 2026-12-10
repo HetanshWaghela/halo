@@ -28,6 +28,12 @@ class RepairExactSlotMappingTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "alphabetic word slots"):
             fsa.start(repair_letters, exact_slots={wrong.index})
 
+    def test_exact_slot_conversion_skips_modifier_apostrophe_tokens(self) -> None:
+        letters = "i ʼ e\u0301 m"
+        self.assertEqual({2}, exact_alpha_slots(letters, {1}))
+        rendered = letters_with_spelled_words(letters, {1: "e\u0301xample"})
+        self.assertEqual("i ʼ e\u0301xample m", rendered)
+
     def test_whole_word_correction_locks_skip_comma_symbols(self) -> None:
         letters = "i n , c n"
         exact_slots = exact_alpha_slots(letters, {0, 2})

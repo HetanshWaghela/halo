@@ -41,12 +41,18 @@ def first_wrong_alpha_run(target: str, candidate: str, skip: set[int] | None = N
     return None
 
 
+def _alpha_token(token: str) -> bool:
+    if not token or not unicodedata.category(token[0]).startswith("L"):
+        return False
+    return all(char not in _APOSTROPHES and unicodedata.category(char).startswith(("L", "M")) for char in token)
+
+
 def letters_with_spelled_words(letters: str, spelled: dict[int, str]) -> str:
     """Render revealed word prefixes as single tokens in the training word-slot form."""
     output: list[str] = []
     word_index = 0
     for token in letters.split():
-        if token.isalpha():
+        if _alpha_token(token):
             if word_index in spelled:
                 output.append(spelled[word_index].lower())
             else:
@@ -59,7 +65,7 @@ def letters_with_spelled_words(letters: str, spelled: dict[int, str]) -> str:
 
 def alpha_slot_positions(letters: str) -> list[int]:
     """Return raw letter-string token positions that correspond to alphabetic target runs."""
-    return [index for index, token in enumerate(letters.split()) if token.isalpha()]
+    return [index for index, token in enumerate(letters.split()) if _alpha_token(token)]
 
 
 def exact_alpha_slots(letters: str, alpha_indices: set[int] | frozenset[int] | None) -> set[int]:
