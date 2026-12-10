@@ -7,6 +7,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
+from competition.initials.evaluation._compat import letters_for
 from competition.initials.evaluation.jsonl import sha256_file, write_jsonl
 from competition.initials.evaluation.mock_server import Handler, serve
 from competition.initials.scripts import modal_serve
@@ -528,6 +529,40 @@ class ModalServeTest(unittest.TestCase):
         self.assertIn("monotone2", expanded[0]["output_tag"])
         self.assertIn("memory-both", expanded[0]["output_tag"])
         self.assertIn("memorybonus1.5", expanded[0]["output_tag"])
+
+    def test_prepare_runtime_panels_builds_name_rows_with_embedded_memory(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            processed = root / "processed"
+            processed.mkdir()
+            dev_target = "I want to visit Alpha Place tonight."
+            dev_row = self.typing_row(dev_target, letters_for(dev_target), "dev-row")
+            write_jsonl(processed / "dev.jsonl", [dev_row])
+            tm_rows = []
+            for index in range(20):
+                target = f"I want to visit Name{index} Place tonight."
+                tm_rows.append(self.typing_row(target, letters_for(target), f"tm-{index}"))
+            tm_path = root / "taskmaster1-test.jsonl"
+            write_jsonl(tm_path, tm_rows)
+            manifest = {
+                "splits": {
+                    "dev": {"path": "dev.jsonl", "sha256": sha256_file(processed / "dev.jsonl"), "rows": 1},
+                    "taskmaster1-test": {"path": str(tm_path), "sha256": sha256_file(tm_path), "rows": len(tm_rows)},
+                },
+                "artifacts": {},
+            }
+            (processed / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+            cache = root / "prepared-cache"
+            cache.mkdir()
+            with mock.patch.object(modal_serve, "prepared_eval_cache", lambda _version="v1": cache):
+                modal_serve.prepare_runtime_panels(["name-rows"], processed, "v1")
+            output = cache / "inputs" / "name-rows.jsonl"
+            self.assertTrue(output.is_file())
+            rows = [json.loads(line) for line in output.read_text(encoding="utf-8").splitlines()]
+        self.assertEqual(21, len(rows))
+        self.assertEqual("dev", rows[0]["meta"]["source_panel"])
+        self.assertEqual(21, len(rows[0]["meta"]["memory"]["entries"]))
+        self.assertEqual("Alpha Place", rows[0]["meta"]["memory"]["target_names"][0])
 
     def test_grid_rejects_correction_and_memory_outside_beam(self):
         document = {
