@@ -1,6 +1,7 @@
 """In-process exact-beam evaluation used by grid runs."""
 
 import time
+import traceback
 from dataclasses import dataclass
 from pathlib import Path
 from statistics import median
@@ -77,9 +78,9 @@ class BeamSession:
         base_model: str = BASE_MODEL,
         revision: str = BASE_REVISION,
     ) -> "BeamSession":
-        if str(device) == "cuda" and not torch.cuda.is_available():
-            device = torch.device("cpu")
         device = torch.device(device)
+        if device.type == "cuda" and not torch.cuda.is_available():
+            raise RuntimeError("CUDA is requested for beam evaluation but is not available")
         tokenizer, model = load_model_and_tokenizer(base_model, revision, adapter, device)
         return cls(tokenizer, model, device, system)
 
@@ -423,6 +424,92 @@ def generate_beam_item(
     return item
 
 
+def failed_beam_item(
+    row: dict[str, Any],
+    session: BeamSession,
+    seed: int,
+    options: BeamOptions,
+    error: Exception,
+    wall: float,
+) -> dict[str, Any]:
+    ranked: list[dict[str, Any]] = []
+    candidates: list[dict[str, Any]] = []
+    pool = pool_for_item(candidates, row["target"], [], ranked)
+    max_tokens = max_tokens_for_letters(row["letters"])
+    item = {
+        "id": row["id"],
+        "system": session.system,
+        "seed": seed,
+        "group": row["group"],
+        "source": row["source"],
+        "split": row["split"],
+        "noise": row["noise"],
+        "wording": row["wording"],
+        "near_duplicate": bool(row.get("near_duplicate", False)),
+        "letters": row["letters"],
+        "prompt_sha256": sha256_text(row["prompt"]),
+        "target_sha256": sha256_text(row["target"]),
+        "sampler": {
+            "draws": 0,
+            "beam_width": options.beam_width,
+            "exact_constraint": True,
+            "probability_renormalised": False,
+            "max_tokens_rule": "letter symbols plus extra digit characters plus 16, at least 40",
+            "seed": seed,
+        },
+        "max_tokens": max_tokens,
+        "decode": {"mode": "beam", "letter_mismatches": 0, "filter_fallback": False},
+        "draws": [],
+        "ranked": ranked,
+        "candidates": candidates,
+        "target_index": -1,
+        "pool": pool,
+        "scoring": {
+            "model": session.system,
+            "requests": 0,
+            "batches": 0,
+            "candidates": 0,
+            "prompt_tokens": 0,
+            "completion_tokens": 0,
+            "total_tokens": 0,
+            "wall_seconds": wall,
+        },
+        "base_scoring": {"requests": 0, "candidates": 0, "wall_seconds": 0.0},
+        "rank": {
+            "mode": "seqlogprob",
+            "mix_weight": 1.0,
+            "fallback_to_freq": False,
+            "score_candidates": False,
+            "base_prior_weight": options.base_prior,
+            "memory_mode": options.memory_mode,
+            "memory_bonus": options.memory_bonus,
+            "memory_candidates": 0,
+        },
+        "agreement": {"first_votes": 0, "draws": 0, "band": "fewer"},
+        "draw_request": {
+            "requests": 0,
+            "usage": {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0},
+            "prompt_tokens_rendered": 0,
+        },
+        "payload_seed": 0,
+        "beam": {
+            "beam_width": options.beam_width,
+            "max_new_tokens": max_tokens,
+            "steps": 0,
+            "finished_sequences": 0,
+            "returned_candidates": 0,
+            "tokens_processed": 0,
+            "prompt_tokens": 0,
+            "candidate_token_visits": 0,
+            "wall_seconds": wall,
+        },
+        "failed": True,
+        "error": repr(error),
+    }
+    item["scores"] = score_item(row["target"], ranked)
+    return item
+
+
 def write_beam_panel_output(
     rows: list[dict[str, Any]],
     all_rows: list[dict[str, Any]],
@@ -477,6 +564,11 @@ def write_beam_panel_output(
         "median": median(token_limits),
         "max": max(token_limits),
     }
+    failed_rows = [
+        {"position": position, "id": item["id"], "error": str(item["error"])}
+        for position, item in enumerate(items, 1)
+        if item.get("failed")
+    ]
     summary = {
         "schema": 1,
         "split": panel["panel"],
@@ -498,6 +590,7 @@ def write_beam_panel_output(
             else [],
         },
         "decode": decode_counts(items, "beam"),
+        "failed_rows": {"count": len(failed_rows), "rows": failed_rows},
         "rank": {
             "mode": "seqlogprob",
             "mix_weight": 1.0,
@@ -580,13 +673,25 @@ def evaluate_beam_panel(
     items = []
     for position, row in enumerate(rows, 1):
         started = time.monotonic()
-        memory_entries = row_memory_entries(memory_store, row) if memory_store is not None else None
-        items.append(generate_beam_item(row, session, seed, options, examples, memory_entries=memory_entries))
-        print(
-            f"beam_panel={panel['panel']} row={position}/{len(rows)} id={row['id']} "
-            f"wall_seconds={time.monotonic() - started:.3f}",
-            flush=True,
-        )
+        try:
+            memory_entries = row_memory_entries(memory_store, row) if memory_store is not None else None
+            item = generate_beam_item(row, session, seed, options, examples, memory_entries=memory_entries)
+        except Exception as error:  # noqa: BLE001 - one bad row must not forfeit the rest of a paid panel
+            wall = time.monotonic() - started
+            traceback.print_exc()
+            item = failed_beam_item(row, session, seed, options, error, wall)
+            print(
+                f"beam_panel_row_failed={panel['panel']} row={position}/{len(rows)} id={row['id']} "
+                f"wall_seconds={wall:.3f} error={error!r}",
+                flush=True,
+            )
+        else:
+            wall = time.monotonic() - started
+            print(
+                f"beam_panel={panel['panel']} row={position}/{len(rows)} id={row['id']} wall_seconds={wall:.3f}",
+                flush=True,
+            )
+        items.append(item)
     return write_beam_panel_output(
         rows,
         all_rows,

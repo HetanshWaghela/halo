@@ -45,7 +45,11 @@ def letters_for(sentence: str) -> str:
         if _is_letter(char):
             tokens.append(char.lower())
             index += 1
-            while index < len(text) and (_is_letter(text[index]) or _is_mark(text[index])):
+            while (
+                index < len(text)
+                and text[index] not in _APOSTROPHES
+                and (_is_letter(text[index]) or _is_mark(text[index]))
+            ):
                 index += 1
             continue
         tokens.append(char)
@@ -72,7 +76,7 @@ def slot_units(sentence: str) -> list[str]:
             continue
         if _is_letter(char):
             end = index + 1
-            while end < len(text) and (_is_letter(text[end]) or _is_mark(text[end])):
+            while end < len(text) and text[end] not in _APOSTROPHES and (_is_letter(text[end]) or _is_mark(text[end])):
                 end += 1
             units.append(text[index:end])
             index = end

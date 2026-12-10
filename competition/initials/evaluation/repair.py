@@ -7,7 +7,7 @@ from typing import Any
 
 from .text_units import scan_keyboard_units
 
-_ALPHA_RUN_RE = re.compile(r"[^\W\d_]+")
+_ALPHA_RUN_RE = re.compile(r"[^\W\d_ʼ]+")
 _APOSTROPHES = {"'", "‘", "’", "ʼ"}
 
 FALLBACK_RULE = (

@@ -43,7 +43,12 @@ def _is_skipped(char: str) -> bool:
 def _symbol_kind(symbol: str) -> str:
     if symbol and all(_is_digit(char) for char in symbol):
         return "digit"
-    if symbol and _is_letter(symbol[0]) and all(_is_letter(char) or _is_mark(char) for char in symbol):
+    if (
+        symbol
+        and symbol[0] not in _APOSTROPHES
+        and _is_letter(symbol[0])
+        and all(char not in _APOSTROPHES and (_is_letter(char) or _is_mark(char)) for char in symbol)
+    ):
         return "alpha"
     if len(symbol) == 1 and not _is_skipped(symbol) and not _is_letter(symbol) and not _is_digit(symbol):
         return "other"
@@ -138,7 +143,12 @@ class _PieceTable:
 
     @staticmethod
     def _letters_marks(text: str) -> bool:
-        return bool(text) and _is_letter(text[0]) and all(_is_letter(char) or _is_mark(char) for char in text)
+        return (
+            bool(text)
+            and text[0] not in _APOSTROPHES
+            and _is_letter(text[0])
+            and all(char not in _APOSTROPHES and (_is_letter(char) or _is_mark(char)) for char in text)
+        )
 
     @staticmethod
     def _digits(text: str) -> bool:
@@ -358,7 +368,7 @@ class LetterFSA:
         return current
 
     def _advance_char(self, state: LetterState, char: str) -> LetterState | None:
-        if state.phase == ALPHA and (_is_letter(char) or _is_mark(char)):
+        if state.phase == ALPHA and char not in _APOSTROPHES and (_is_letter(char) or _is_mark(char)):
             return self._continue_alpha(state, char)
         if state.phase == DIGIT and _is_digit(char):
             return self._continue_digit(state, char)

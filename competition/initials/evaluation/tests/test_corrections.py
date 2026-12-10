@@ -12,7 +12,7 @@ from evaluation.corrections import (
     word_edit_distance,
 )
 from evaluation.jsonl import write_jsonl
-from evaluation.repair import exact_alpha_slots
+from evaluation.repair import alpha_runs, exact_alpha_slots
 from evaluation.text_units import normalize_words
 
 
@@ -76,6 +76,9 @@ class CorrectionsTest(unittest.TestCase):
         self.assertTrue(exact_alpha_words_match("I can go.", letters, {1}))
         self.assertFalse(exact_alpha_words_match("I candy go.", letters, {1}))
         self.assertFalse(exact_alpha_words_match("I cannot go.", letters, {1}))
+
+    def test_modifier_apostrophe_does_not_join_alpha_runs(self) -> None:
+        self.assertEqual(["i", "m", "ready"], alpha_runs("Iʼm ready"))
 
     def test_exact_slot_conversion_skips_punctuation_and_digit_slots(self) -> None:
         self.assertEqual({0, 4}, exact_alpha_slots("i n . 22 c", {0, 2}))

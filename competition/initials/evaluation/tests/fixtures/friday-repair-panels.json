@@ -1,0 +1,621 @@
+{
+  "schema": 1,
+  "source": "evalv3 first-50 repair panel rows, identifiers and letters only",
+  "panels": [
+    {
+      "panel": "tm1-cai",
+      "rows": [
+        {
+          "id": "tm1-cai-000003-t01-clean",
+          "letters": "t c w t a t b a f m"
+        },
+        {
+          "id": "tm1-cai-000004-t01-clean",
+          "letters": "o , l m h y"
+        },
+        {
+          "id": "tm1-cai-000005-t01-clean",
+          "letters": "g y m i s"
+        },
+        {
+          "id": "tm1-cai-000006-t01-clean",
+          "letters": "s , w p d y w"
+        },
+        {
+          "id": "tm1-cai-000007-t01-clean",
+          "letters": "i t a p p y w m t c"
+        },
+        {
+          "id": "tm1-cai-000008-t01-clean",
+          "letters": "o c , w a y l"
+        },
+        {
+          "id": "tm1-cai-000009-t01-clean",
+          "letters": "o"
+        },
+        {
+          "id": "tm1-cai-000011-t01-clean",
+          "letters": "g m"
+        },
+        {
+          "id": "tm1-cai-000012-t01-clean",
+          "letters": "m i h y z c"
+        },
+        {
+          "id": "tm1-cai-000014-t01-clean",
+          "letters": "h"
+        },
+        {
+          "id": "tm1-cai-000015-t01-clean",
+          "letters": "a"
+        },
+        {
+          "id": "tm1-cai-000017-t01-clean",
+          "letters": "o c"
+        },
+        {
+          "id": "tm1-cai-000018-t01-clean",
+          "letters": "o f w a w t"
+        },
+        {
+          "id": "tm1-cai-000019-t01-clean",
+          "letters": "o , b"
+        },
+        {
+          "id": "tm1-cai-000020-t01-clean",
+          "letters": "o , a w s r w y l"
+        },
+        {
+          "id": "tm1-cai-000021-t01-clean",
+          "letters": "i k j t p"
+        },
+        {
+          "id": "tm1-cai-000022-t01-clean",
+          "letters": "w d y w t w t m a"
+        },
+        {
+          "id": "tm1-cai-000023-t01-clean",
+          "letters": "h m"
+        },
+        {
+          "id": "tm1-cai-000024-t01-clean",
+          "letters": "w s w y l t p y o"
+        },
+        {
+          "id": "tm1-cai-000025-t01-clean",
+          "letters": "s t"
+        },
+        {
+          "id": "tm1-cai-000027-t01-clean",
+          "letters": "w s y c i"
+        },
+        {
+          "id": "tm1-cai-000028-t01-clean",
+          "letters": "s , w m w y l t s"
+        },
+        {
+          "id": "tm1-cai-000029-t01-clean",
+          "letters": "o"
+        },
+        {
+          "id": "tm1-cai-000030-t01-clean",
+          "letters": "o c w m w y l t g"
+        },
+        {
+          "id": "tm1-cai-000032-t01-clean",
+          "letters": "o"
+        },
+        {
+          "id": "tm1-cai-000033-t01-clean",
+          "letters": "o , a w a y l a"
+        },
+        {
+          "id": "tm1-cai-000034-t01-clean",
+          "letters": "h , w a h t"
+        },
+        {
+          "id": "tm1-cai-000035-t01-clean",
+          "letters": "o , w t o c a y l f"
+        },
+        {
+          "id": "tm1-cai-000037-t01-clean",
+          "letters": "s , w t b f p u o d"
+        },
+        {
+          "id": "tm1-cai-000038-t01-clean",
+          "letters": "o"
+        },
+        {
+          "id": "tm1-cai-000039-t01-clean",
+          "letters": "o"
+        },
+        {
+          "id": "tm1-cai-000040-t01-clean",
+          "letters": "f t"
+        },
+        {
+          "id": "tm1-cai-000041-t01-clean",
+          "letters": "g m m a"
+        },
+        {
+          "id": "tm1-cai-000043-t01-clean",
+          "letters": "y a l f a f r"
+        },
+        {
+          "id": "tm1-cai-000044-t01-clean",
+          "letters": "s , w w y l"
+        },
+        {
+          "id": "tm1-cai-000047-t01-clean",
+          "letters": "y , h m i h y"
+        },
+        {
+          "id": "tm1-cai-000048-t01-clean",
+          "letters": "y , w w y l t m o"
+        },
+        {
+          "id": "tm1-cai-000049-t01-clean",
+          "letters": "o"
+        },
+        {
+          "id": "tm1-cai-000050-t01-clean",
+          "letters": "a"
+        },
+        {
+          "id": "tm1-cai-000054-t01-clean",
+          "letters": "w i w i s y a a c"
+        },
+        {
+          "id": "tm1-cai-000055-t01-clean",
+          "letters": "s"
+        },
+        {
+          "id": "tm1-cai-000056-t01-clean",
+          "letters": "w d y w t s i"
+        },
+        {
+          "id": "tm1-cai-000057-t01-clean",
+          "letters": "o , w k o m a y l f"
+        },
+        {
+          "id": "tm1-cai-000058-t01-clean",
+          "letters": "c , w w y l"
+        },
+        {
+          "id": "tm1-cai-000059-t01-clean",
+          "letters": "o w w y l"
+        },
+        {
+          "id": "tm1-cai-000060-t01-clean",
+          "letters": "i l b h t h y"
+        },
+        {
+          "id": "tm1-cai-000061-t01-clean",
+          "letters": "w w y l t o t p f"
+        },
+        {
+          "id": "tm1-cai-000062-t01-clean",
+          "letters": "i s c"
+        },
+        {
+          "id": "tm1-cai-000064-t01-clean",
+          "letters": "o w y w m t o i f y"
+        },
+        {
+          "id": "tm1-cai-000065-t01-clean",
+          "letters": "w s l w y l m t o f"
+        }
+      ]
+    },
+    {
+      "panel": "turk-corrected",
+      "rows": [
+        {
+          "id": "turk-000001-t01-paper-clean",
+          "letters": "h a h"
+        },
+        {
+          "id": "turk-000002-t01-paper-clean",
+          "letters": "s"
+        },
+        {
+          "id": "turk-000004-t01-paper-clean",
+          "letters": "n , i w t m"
+        },
+        {
+          "id": "turk-000005-t01-paper-clean",
+          "letters": "i h b p t m m d"
+        },
+        {
+          "id": "turk-000006-t01-paper-clean",
+          "letters": "i a b f , h a s"
+        },
+        {
+          "id": "turk-000007-t01-paper-clean",
+          "letters": "y , w m a t c l m"
+        },
+        {
+          "id": "turk-000008-t01-paper-clean",
+          "letters": "n"
+        },
+        {
+          "id": "turk-000009-t01-paper-clean",
+          "letters": "i l h a c t d"
+        },
+        {
+          "id": "turk-000010-t01-paper-clean",
+          "letters": "n t"
+        },
+        {
+          "id": "turk-000011-t01-paper-clean",
+          "letters": "y , s d l t"
+        },
+        {
+          "id": "turk-000012-t01-paper-clean",
+          "letters": "i w l a s"
+        },
+        {
+          "id": "turk-000013-t01-paper-clean",
+          "letters": "s , n"
+        },
+        {
+          "id": "turk-000014-t01-paper-clean",
+          "letters": "y , i d , t y"
+        },
+        {
+          "id": "turk-000016-t01-paper-clean",
+          "letters": "s s d o"
+        },
+        {
+          "id": "turk-000017-t01-paper-clean",
+          "letters": "i w g y a g"
+        },
+        {
+          "id": "turk-000018-t01-paper-clean",
+          "letters": "i p t i t r b"
+        },
+        {
+          "id": "turk-000019-t01-paper-clean",
+          "letters": "i d t k , l m c t n"
+        },
+        {
+          "id": "turk-000020-t01-paper-clean",
+          "letters": "i h n e s"
+        },
+        {
+          "id": "turk-000021-t01-paper-clean",
+          "letters": "t m m"
+        },
+        {
+          "id": "turk-000022-t01-paper-clean",
+          "letters": "y , i h t g d f"
+        },
+        {
+          "id": "turk-000023-t01-paper-clean",
+          "letters": "i j a m , i m w a c"
+        },
+        {
+          "id": "turk-000024-t01-paper-clean",
+          "letters": "s"
+        },
+        {
+          "id": "turk-000025-t01-paper-clean",
+          "letters": "i g a f t"
+        },
+        {
+          "id": "turk-000026-t01-paper-clean",
+          "letters": "l t a"
+        },
+        {
+          "id": "turk-000027-t01-paper-clean",
+          "letters": "i a d g"
+        },
+        {
+          "id": "turk-000028-t01-paper-clean",
+          "letters": "y , i i v h o"
+        },
+        {
+          "id": "turk-000030-t01-paper-clean",
+          "letters": "r a f c o"
+        },
+        {
+          "id": "turk-000031-t01-paper-clean",
+          "letters": "i c c l o t"
+        },
+        {
+          "id": "turk-000032-t01-paper-clean",
+          "letters": "g m a m"
+        },
+        {
+          "id": "turk-000033-t01-paper-clean",
+          "letters": "i l c , e i t m"
+        },
+        {
+          "id": "turk-000034-t01-paper-clean",
+          "letters": "n"
+        },
+        {
+          "id": "turk-000035-t01-paper-clean",
+          "letters": "i t i s u t c"
+        },
+        {
+          "id": "turk-000036-t01-paper-clean",
+          "letters": "n , i j h i i"
+        },
+        {
+          "id": "turk-000038-t01-paper-clean",
+          "letters": "i l b h l t"
+        },
+        {
+          "id": "turk-000039-t01-paper-clean",
+          "letters": "i t e i c t o"
+        },
+        {
+          "id": "turk-000040-t01-paper-clean",
+          "letters": "y , y m"
+        },
+        {
+          "id": "turk-000041-t01-paper-clean",
+          "letters": "i a a m h d"
+        },
+        {
+          "id": "turk-000042-t01-paper-clean",
+          "letters": "t a i t f"
+        },
+        {
+          "id": "turk-000043-t01-paper-clean",
+          "letters": "d i , t"
+        },
+        {
+          "id": "turk-000044-t01-paper-clean",
+          "letters": "n , t y , b i w t w"
+        },
+        {
+          "id": "turk-000045-t01-paper-clean",
+          "letters": "h p f"
+        },
+        {
+          "id": "turk-000046-t01-paper-clean",
+          "letters": "y , i l h m"
+        },
+        {
+          "id": "turk-000047-t01-paper-clean",
+          "letters": "y , a i m n h a i"
+        },
+        {
+          "id": "turk-000048-t01-paper-clean",
+          "letters": "s , h i i"
+        },
+        {
+          "id": "turk-000049-t01-paper-clean",
+          "letters": "i t i c t g w"
+        },
+        {
+          "id": "turk-000050-t01-paper-clean",
+          "letters": "l m , i g"
+        },
+        {
+          "id": "turk-000051-t01-paper-clean",
+          "letters": "y , i c"
+        },
+        {
+          "id": "turk-000052-t01-paper-clean",
+          "letters": "i m m l"
+        },
+        {
+          "id": "turk-000053-t01-paper-clean",
+          "letters": "b t i a h w"
+        },
+        {
+          "id": "turk-000054-t01-paper-clean",
+          "letters": "n , w n m"
+        }
+      ]
+    },
+    {
+      "panel": "turk",
+      "rows": [
+        {
+          "id": "turk-000001-t01-paper-clean",
+          "letters": "h a h"
+        },
+        {
+          "id": "turk-000002-t01-paper-clean",
+          "letters": "s"
+        },
+        {
+          "id": "turk-000003-t01-paper-clean",
+          "letters": "n , i w t m"
+        },
+        {
+          "id": "turk-000004-t01-paper-clean",
+          "letters": "i h b p t m m d"
+        },
+        {
+          "id": "turk-000005-t01-paper-clean",
+          "letters": "i a b f , h a s"
+        },
+        {
+          "id": "turk-000006-t01-paper-clean",
+          "letters": "y , w m a t c l m"
+        },
+        {
+          "id": "turk-000007-t01-paper-clean",
+          "letters": "n"
+        },
+        {
+          "id": "turk-000008-t01-paper-clean",
+          "letters": "i w h a c t d"
+        },
+        {
+          "id": "turk-000009-t01-paper-clean",
+          "letters": "n t"
+        },
+        {
+          "id": "turk-000010-t01-paper-clean",
+          "letters": "y s d l t"
+        },
+        {
+          "id": "turk-000011-t01-paper-clean",
+          "letters": "i w l a s"
+        },
+        {
+          "id": "turk-000012-t01-paper-clean",
+          "letters": "s , n"
+        },
+        {
+          "id": "turk-000013-t01-paper-clean",
+          "letters": "y i d , t y"
+        },
+        {
+          "id": "turk-000014-t01-paper-clean",
+          "letters": "s s d o"
+        },
+        {
+          "id": "turk-000015-t01-paper-clean",
+          "letters": "i w g y a g"
+        },
+        {
+          "id": "turk-000016-t01-paper-clean",
+          "letters": "i p t i t r b"
+        },
+        {
+          "id": "turk-000017-t01-paper-clean",
+          "letters": "i d t k , l m c t n"
+        },
+        {
+          "id": "turk-000018-t01-paper-clean",
+          "letters": "i h n e s"
+        },
+        {
+          "id": "turk-000019-t01-paper-clean",
+          "letters": "t m m"
+        },
+        {
+          "id": "turk-000020-t01-paper-clean",
+          "letters": "y i h t g d f"
+        },
+        {
+          "id": "turk-000021-t01-paper-clean",
+          "letters": "i j a m , i m w a c"
+        },
+        {
+          "id": "turk-000022-t01-paper-clean",
+          "letters": "s"
+        },
+        {
+          "id": "turk-000023-t01-paper-clean",
+          "letters": "i g a f t"
+        },
+        {
+          "id": "turk-000024-t01-paper-clean",
+          "letters": "l t a"
+        },
+        {
+          "id": "turk-000025-t01-paper-clean",
+          "letters": "i a d g"
+        },
+        {
+          "id": "turk-000026-t01-paper-clean",
+          "letters": "y , i i v h o"
+        },
+        {
+          "id": "turk-000027-t01-paper-clean",
+          "letters": "r a f c o"
+        },
+        {
+          "id": "turk-000028-t01-paper-clean",
+          "letters": "i c c l o t"
+        },
+        {
+          "id": "turk-000029-t01-paper-clean",
+          "letters": "g m a m"
+        },
+        {
+          "id": "turk-000030-t01-paper-clean",
+          "letters": "i l c , e i t m"
+        },
+        {
+          "id": "turk-000031-t01-paper-clean",
+          "letters": "n"
+        },
+        {
+          "id": "turk-000032-t01-paper-clean",
+          "letters": "i t i s u t c"
+        },
+        {
+          "id": "turk-000033-t01-paper-clean",
+          "letters": "n"
+        },
+        {
+          "id": "turk-000034-t01-paper-clean",
+          "letters": "i l b h l t"
+        },
+        {
+          "id": "turk-000035-t01-paper-clean",
+          "letters": "i t e i c t o"
+        },
+        {
+          "id": "turk-000036-t01-paper-clean",
+          "letters": "y y m"
+        },
+        {
+          "id": "turk-000037-t01-paper-clean",
+          "letters": "i a a m h d"
+        },
+        {
+          "id": "turk-000038-t01-paper-clean",
+          "letters": "t a i t f"
+        },
+        {
+          "id": "turk-000039-t01-paper-clean",
+          "letters": "d i , t"
+        },
+        {
+          "id": "turk-000040-t01-paper-clean",
+          "letters": "n , t y , b i w t w"
+        },
+        {
+          "id": "turk-000041-t01-paper-clean",
+          "letters": "h p f"
+        },
+        {
+          "id": "turk-000042-t01-paper-clean",
+          "letters": "y , i l h m"
+        },
+        {
+          "id": "turk-000043-t01-paper-clean",
+          "letters": "y , a i m n h a i"
+        },
+        {
+          "id": "turk-000044-t01-paper-clean",
+          "letters": "s , h i i"
+        },
+        {
+          "id": "turk-000045-t01-paper-clean",
+          "letters": "i t i c t g w"
+        },
+        {
+          "id": "turk-000046-t01-paper-clean",
+          "letters": "l m , i g"
+        },
+        {
+          "id": "turk-000047-t01-paper-clean",
+          "letters": "y i c"
+        },
+        {
+          "id": "turk-000048-t01-paper-clean",
+          "letters": "i m m l"
+        },
+        {
+          "id": "turk-000049-t01-paper-clean",
+          "letters": "b t i a h w"
+        },
+        {
+          "id": "turk-000050-t01-paper-clean",
+          "letters": "n , w n m"
+        }
+      ]
+    }
+  ]
+}

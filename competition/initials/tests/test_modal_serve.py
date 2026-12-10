@@ -530,6 +530,43 @@ class ModalServeTest(unittest.TestCase):
         self.assertIn("memory-both", expanded[0]["output_tag"])
         self.assertIn("memorybonus1.5", expanded[0]["output_tag"])
 
+    def test_beam_adapter_data_version_must_be_explicit_or_resolvable(self):
+        document = {
+            "schema": 1,
+            "runs": [
+                {
+                    "model": "checkpoints/commit/unknown-run/checkpoint-1",
+                    "panels": ["dev"],
+                    "general": False,
+                    "decode": "beam",
+                    "rank": "seqlogprob",
+                }
+            ],
+        }
+        with self.assertRaisesRegex(ValueError, "beam entry data version"):
+            modal_serve.parse_grid_document(document)
+        document["runs"][0]["data-version"] = "v3"
+        entries = modal_serve.parse_grid_document(document)
+        expanded = modal_serve.expand_grid_entries(entries)
+        self.assertEqual("v3", expanded[0]["data_version"])
+
+    def test_nonbeam_adapter_data_version_keeps_v1_fallback(self):
+        document = {
+            "schema": 1,
+            "runs": [
+                {
+                    "model": "checkpoints/commit/unknown-run/checkpoint-1",
+                    "panels": ["dev"],
+                    "general": False,
+                    "decode": "filter",
+                    "rank": "freq",
+                }
+            ],
+        }
+        entries = modal_serve.parse_grid_document(document)
+        expanded = modal_serve.expand_grid_entries(entries)
+        self.assertEqual("v1", expanded[0]["data_version"])
+
     def test_prepare_runtime_panels_builds_name_rows_with_embedded_memory(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -635,7 +672,7 @@ class ModalServeTest(unittest.TestCase):
                 with self.assertRaises(FileNotFoundError):
                     modal_serve.grid_adapters(missing_expanded)
 
-    def test_data_cache_key_uses_sources_manifest_and_commit(self):
+    def test_data_cache_key_uses_content_fingerprint_and_version(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             for relative in modal_serve.DATA_INPUT_FILES:
@@ -646,9 +683,10 @@ class ModalServeTest(unittest.TestCase):
             key_repeat, lock_repeat = modal_serve.data_cache_key("a" * 40, root)
             self.assertEqual(key_one, key_repeat)
             self.assertEqual(lock_one, lock_repeat)
-            self.assertIn("a" * 40, key_one)
+            self.assertNotIn("a" * 40, key_one)
+            self.assertTrue(key_one.startswith("content-v1-"))
             other_commit, _ = modal_serve.data_cache_key("b" * 40, root)
-            self.assertNotEqual(key_one, other_commit)
+            self.assertEqual(key_one, other_commit)
             fingerprint_one = modal_serve.data_input_fingerprint(root)
             (root / "competition/initials/data/build.py").write_text("two", encoding="utf-8")
             self.assertNotEqual(fingerprint_one, modal_serve.data_input_fingerprint(root))
@@ -658,7 +696,7 @@ class ModalServeTest(unittest.TestCase):
                 path.write_text("one", encoding="utf-8")
             key_v2, _ = modal_serve.data_cache_key("a" * 40, root, "v2")
             self.assertNotEqual(key_one, key_v2)
-            self.assertTrue(key_v2.endswith("-v2"))
+            self.assertTrue(key_v2.startswith("content-v2-"))
             fingerprint_v2 = modal_serve.data_input_fingerprint(root, "v2")
             (root / "competition/initials/data/v2_sources.py").write_text("two", encoding="utf-8")
             self.assertNotEqual(fingerprint_v2, modal_serve.data_input_fingerprint(root, "v2"))
@@ -666,7 +704,7 @@ class ModalServeTest(unittest.TestCase):
             cleaning.write_text("one", encoding="utf-8")
             key_v3, _ = modal_serve.data_cache_key("a" * 40, root, "v3")
             self.assertNotEqual(key_v2, key_v3)
-            self.assertTrue(key_v3.endswith("-v3"))
+            self.assertTrue(key_v3.startswith("content-v3-"))
             self.assertIn("competition/initials/data/v3_cleaning.py", modal_serve.data_input_files("v3"))
             self.assertNotIn("competition/initials/data/v3_cleaning.py", modal_serve.data_input_files("v2"))
             fingerprint_v3 = modal_serve.data_input_fingerprint(root, "v3")
@@ -1015,6 +1053,74 @@ class ModalServeTest(unittest.TestCase):
             self.assertNotIn("error", times[1])
             self.assertEqual([Path(times[1]["output_dir"])], written)
 
+    def test_beam_adapter_load_failure_marks_only_that_models_entries_failed(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            first = "checkpoints/aaa/checkpoint-1"
+            second = "checkpoints/zzz/checkpoint-1"
+            document = {
+                "schema": 1,
+                "runs": [
+                    {
+                        "model": first,
+                        "panels": ["dev"],
+                        "general": False,
+                        "decode": "beam",
+                        "rank": "seqlogprob",
+                        "data-version": "v1",
+                    },
+                    {
+                        "model": first,
+                        "panels": ["dev"],
+                        "general": False,
+                        "decode": "beam",
+                        "rank": "seqlogprob",
+                        "beam-width": 16,
+                        "data-version": "v1",
+                    },
+                    {
+                        "model": second,
+                        "panels": ["dev"],
+                        "general": False,
+                        "decode": "beam",
+                        "rank": "seqlogprob",
+                        "data-version": "v1",
+                    },
+                ],
+            }
+            expanded = modal_serve.expand_grid_entries(modal_serve.parse_grid_document(document))
+
+            class Session:
+                def close(self):
+                    pass
+
+            def fake_load(adapter, system):
+                if adapter and adapter.name == "checkpoint-1" and "aaa" in str(adapter):
+                    raise RuntimeError("adapter load broke")
+                return Session()
+
+            calls = []
+
+            def fake_entry(spec, panels, session, output_dir, options, seed, processed_dir, **kwargs):
+                calls.append(spec["spec"])
+                return {"panels": {}}
+
+            with (
+                mock.patch.object(modal_serve.BeamSession, "load", side_effect=fake_load) as load,
+                mock.patch.object(modal_serve, "run_beam_evaluation_entry", fake_entry),
+                mock.patch.object(modal_serve, "evaluation_document", lambda *args: {"ok": True}),
+                mock.patch.object(modal_serve, "write_evaluation_outputs", lambda out, doc: None),
+            ):
+                times = modal_serve.run_beam_grid_entries(
+                    expanded, root / "grid", {"v1": root}, "beam-test", "c" * 40, "digest"
+                )
+            self.assertEqual(2, load.call_count)
+            self.assertEqual([second], calls)
+            self.assertEqual(3, len(times))
+            self.assertIn("adapter load broke", times[0]["error"])
+            self.assertIn("adapter load broke", times[1]["error"])
+            self.assertNotIn("error", times[2])
+
     def test_new_final_grid_entry_kinds_run_against_mock_server(self):
         port = self.start_mock_server()
         with tempfile.TemporaryDirectory() as directory:
@@ -1199,6 +1305,19 @@ class ModalServeTest(unittest.TestCase):
                 self.assertEqual(expected_files, [row["path"] for row in summary["training_labels"]["files"]])
                 self.assertEqual(1, summary["input"]["rows"])
 
+    def test_processed_cache_key_is_content_based_across_commits(self):
+        root = modal_serve.workspace_root()
+        first_key, _ = modal_serve.data_cache_key("a" * 40, root, "v3")
+        second_key, _ = modal_serve.data_cache_key("b" * 40, root, "v3")
+        self.assertEqual(first_key, second_key)
+        self.assertNotIn("a" * 40, first_key)
+        for relative in (
+            "competition/initials/evaluation/_compat.py",
+            "competition/initials/evaluation/panels.py",
+            "competition/initials/evaluation/text_units.py",
+        ):
+            self.assertIn(relative, modal_serve.data_input_files("v3"))
+
     def test_v2_processed_cache_is_verified_hit_and_stale_renamed(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -1216,10 +1335,10 @@ class ModalServeTest(unittest.TestCase):
             ):
                 first = modal_serve.prepare_processed_data("c" * 40, root / "logs", data_version="v2")
                 self.assertEqual(["v2"], builds)
-                self.assertTrue(first.parent.name.endswith("-v2"))
+                self.assertTrue(first.parent.name.startswith("content-v2-"))
                 metadata = json.loads((first.parent / "cache-metadata.json").read_text(encoding="utf-8"))
                 self.assertEqual("v2", metadata["data_version"])
-                second = modal_serve.prepare_processed_data("c" * 40, root / "logs", data_version="v2")
+                second = modal_serve.prepare_processed_data("d" * 40, root / "logs", data_version="v2")
                 self.assertEqual(first, second)
                 self.assertEqual(["v2"], builds)
 
@@ -1248,7 +1367,7 @@ class ModalServeTest(unittest.TestCase):
             ):
                 first = modal_serve.prepare_processed_data("c" * 40, root / "logs", data_version="v3")
                 self.assertEqual(["v3"], builds)
-                self.assertTrue(first.parent.name.endswith("-v3"))
+                self.assertTrue(first.parent.name.startswith("content-v3-"))
                 metadata = json.loads((first.parent / "cache-metadata.json").read_text(encoding="utf-8"))
                 self.assertEqual("v3", metadata["data_version"])
                 second = modal_serve.prepare_processed_data("c" * 40, root / "logs", data_version="v3")

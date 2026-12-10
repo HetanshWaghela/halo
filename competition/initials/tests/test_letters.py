@@ -14,6 +14,7 @@ CASES = [
     ("we'll see", "w l s"),
     ("they've gone", "t v g"),
     ("it’s fine", "i s f"),
+    ("Iʼm ready.", "i m r"),
     ("o'clock", "o c"),
     ("rock'n'roll", "r n r"),
     ("James' book", "j b"),
@@ -45,8 +46,8 @@ CASES = [
     ("(Yes) exactly.", "( y ) e"),
 ]
 
-if len(CASES) != 40:
-    raise RuntimeError(f"expected 40 letter cases, found {len(CASES)}")
+if len(CASES) != 41:
+    raise RuntimeError(f"expected 41 letter cases, found {len(CASES)}")
 
 
 class LettersTest(unittest.TestCase):
@@ -62,6 +63,7 @@ class LettersTest(unittest.TestCase):
         self.assertEqual(
             slot_units("I can't pay 20.50, please."), ["I", "can", "t", "pay", "20", ".", "50", ",", "please"]
         )
+        self.assertEqual(["I", "m", "ready"], slot_units("Iʼm ready"))
         self.assertTrue(slots_match("I can't pay 20.50, please.", "i ca t p 20 . 50 , p"))
         self.assertTrue(slots_match("Room 101 is ready.", "r 101 i rea"))
         self.assertTrue(slots_match("OK, but be quick.", "o , b be q"))

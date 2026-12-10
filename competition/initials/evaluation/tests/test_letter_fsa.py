@@ -41,6 +41,7 @@ class TinyTokenizer:
             "Johnny",
             "Jo",
             "▁is",
+            "ʼ",
         ]
         self.ids = {token: index for index, token in enumerate(self.tokens)}
         self.all_special_ids = [0, 1, 2, 3]
@@ -116,6 +117,10 @@ class LetterFSATest(unittest.TestCase):
         state = self.run_tokens("i r", ["I", "'", "m", "▁ready", "<turn|>"])
         self.assertIsNone(state)
         state = self.run_tokens("i m r", ["I", "'", "m", "▁ready", "<turn|>"])
+        self.assertTrue(self.fsa.accepting(state))
+
+    def test_modifier_apostrophe_separates_contraction_letters(self) -> None:
+        state = self.run_tokens("i m r", ["I", "ʼ", "m", "▁ready", "<turn|>"])
         self.assertTrue(self.fsa.accepting(state))
 
     def test_byte_fallback_sequence_decodes_before_letters_are_checked(self) -> None:

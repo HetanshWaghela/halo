@@ -282,6 +282,7 @@ def pool_for_item(
     valid_samples = sum(int(candidate.get("count", 0)) for candidate in candidates)
     wanted = normalize_words(target)
     top3 = any(normalize_words(str(row.get("text", ""))) == wanted for row in ranked[:3])
+    samples = max(len(draws), valid_samples)
     return {
         "target_index": index,
         "target_in_pool": index >= 0,
@@ -289,8 +290,8 @@ def pool_for_item(
         "target_in_pool_not_top3": index >= 0 and not top3,
         "unique_candidates": len(candidates),
         "letter_valid_samples": valid_samples,
-        "letter_mismatch_samples": len(draws) - valid_samples,
-        "samples": len(draws),
+        "letter_mismatch_samples": samples - valid_samples,
+        "samples": samples,
     }
 
 

@@ -126,6 +126,9 @@ DATA_INPUT_FILES_V2_EXTRA = (
     "competition/initials/data/build_v2.py",
     "competition/initials/data/dev_panel_v1_ids.json",
     "competition/initials/data/v2_sources.py",
+    "competition/initials/evaluation/_compat.py",
+    "competition/initials/evaluation/panels.py",
+    "competition/initials/evaluation/text_units.py",
 )
 DATA_INPUT_FILES_V3_EXTRA = DATA_INPUT_FILES_V2_EXTRA + ("competition/initials/data/v3_cleaning.py",)
 DATA_VERSIONS = ("v1", "v2", "v3")
@@ -352,14 +355,15 @@ def data_input_fingerprint(root: Path, data_version: str = "v1") -> str:
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
 
-def data_cache_key(commit: str, root: Path, data_version: str = "v1") -> tuple[str, str]:
+def data_cache_key(
+    commit: str, root: Path, data_version: str = "v1", fingerprint: str | None = None
+) -> tuple[str, str]:
     validate_data_version(data_version)
     lock_path = root / "competition/initials/data/sources.lock"
     lock_hash = sha256_file(lock_path)
-    key = f"{clean_name(commit, 'commit')}-{lock_hash}"
-    if data_version != "v1":
-        key += f"-{data_version}"
-    return key, lock_hash
+    if fingerprint is None:
+        fingerprint = data_input_fingerprint(root, data_version)
+    return f"content-{data_version}-{fingerprint}", lock_hash
 
 
 def processed_output_error(processed_dir: Path) -> str | None:
@@ -406,8 +410,6 @@ def processed_cache_status(
     metadata = read_cache_metadata(cache_dir)
     if metadata is None:
         return False, "missing-metadata"
-    if metadata.get("commit") != commit:
-        return False, "commit-mismatch"
     if metadata.get("data_version", "v1") != data_version:
         return False, "data-version-mismatch"
     if metadata.get("input_fingerprint") != fingerprint:
@@ -566,7 +568,11 @@ def expand_grid_entries(entries: list[dict[str, Any]]) -> list[dict[str, Any]]:
         options = validate_evaluation_options(EvaluationOptions(**entry["options"]))
         spec = resolve_model(entry["model"])
         override = entry.get("data_version")
-        data_version = data_version_for_spec(spec, override)
+        data_version = data_version_for_spec(
+            spec,
+            override,
+            require_adapter_resolution=options.decode == "beam" and spec.get("adapter") is not None,
+        )
         for repeat_index in range(entry["repeats"]):
             seed = repeat_seed(repeat_index)
             tag = result_tag(spec, options, seed)
@@ -964,8 +970,8 @@ def prepare_processed_data(commit: str, log_dir: Path, spanish: bool = False, da
     validate_data_version(data_version)
     data_start = time.monotonic()
     root = workspace_root()
-    key, lock_hash = data_cache_key(commit, root, data_version)
     fingerprint = data_input_fingerprint(root, data_version)
+    key, lock_hash = data_cache_key(commit, root, data_version, fingerprint)
     cache_dir = PROCESSED_CACHE_ROOT / key
     check_start = time.monotonic()
     hit, reason = processed_cache_status(cache_dir, commit, fingerprint, data_version)
@@ -1285,6 +1291,7 @@ def summarize_panel(panel: dict[str, Any], summary_path: Path) -> dict[str, Any]
         "summary_path": str(summary_path),
         "display_wording": display,
         "decode": summary.get("decode", {}),
+        "failed_rows": summary.get("failed_rows", {"count": 0, "rows": []}),
         "selection": summary.get("selection", {}),
         "metrics": {
             "all": metric_bundle(scores["all"]),
@@ -1502,13 +1509,20 @@ def recipe_data_version(fields: dict[str, Any]) -> str:
     return versions.pop()
 
 
-def data_version_for_spec(spec: dict[str, Any], override: str | None = None) -> str:
+def data_version_for_spec(
+    spec: dict[str, Any], override: str | None = None, require_adapter_resolution: bool = False
+) -> str:
     if override is not None:
         return validate_data_version(override)
     if spec.get("kind") == "base" or spec.get("adapter") is None:
         return "v1"
     recipe = adapter_recipe(spec)
     if not recipe["recipe_known"]:
+        if require_adapter_resolution:
+            raise ValueError(
+                "beam entry data version cannot be resolved from the adapter recipe; "
+                "set data-version explicitly in the grid entry"
+            )
         return "v1"
     return recipe_data_version(recipe["fields"])
 
@@ -1915,7 +1929,19 @@ def run_beam_grid_entries(
     for model, entries in sorted(by_model.items()):
         spec = resolve_model(model)
         load_start = time.monotonic()
-        session = BeamSession.load(spec["adapter"], spec["tag"])
+        try:
+            session = BeamSession.load(spec["adapter"], spec["tag"])
+        except Exception as error:  # noqa: BLE001 - one bad adapter must not forfeit other models in a paid grid
+            elapsed = print_timing(f"beam-model-load-{spec['tag']}", load_start)
+            print(f"beam_model_load_failed model={model} error={error!r}", flush=True)
+            traceback.print_exc()
+            for entry in entries:
+                data_version = validate_data_version(str(entry.get("data_version", "v1")))
+                output_dir = grid_root / entry["output_tag"]
+                output_dir.mkdir(parents=True, exist_ok=True)
+                print(f"grid_entry_failed={entry['position']} tag={entry['output_tag']} error={error!r}", flush=True)
+                entry_times.append(beam_entry_time(entry, spec, data_version, output_dir, elapsed, error))
+            continue
         print_timing(f"beam-model-load-{spec['tag']}", load_start)
         try:
             for entry in entries:

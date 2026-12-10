@@ -54,7 +54,7 @@ def scan_units(sentence: str, keep_final_punctuation: bool = True) -> list[str]:
             continue
         if _is_letter(char):
             end = index + 1
-            while end < len(text) and (_is_letter(text[end]) or _is_mark(text[end])):
+            while end < len(text) and text[end] not in _APOSTROPHES and (_is_letter(text[end]) or _is_mark(text[end])):
                 end += 1
             prefix = text[index - 1] if index > 0 and text[index - 1] in _APOSTROPHES else ""
             units.append(prefix + text[index:end])

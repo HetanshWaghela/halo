@@ -122,11 +122,21 @@ class BeamRuntimeTest(unittest.TestCase):
         first = result["candidates"][0]
         self.assertEqual("beam", result["decode"]["mode"])
         self.assertEqual(4, result["beam"]["beam_width"])
+        self.assertEqual(0, result["pool"]["letter_mismatch_samples"])
         self.assertAlmostEqual(
             sequence_logprob(model, [2], first["beam_token_ids"]),
             first["adapter_seqlogprob"] if "adapter_seqlogprob" in first else first["seqlogprob"],
             delta=1e-4,
         )
+
+    def test_cuda_requested_but_unavailable_fails_before_model_load(self):
+        with (
+            patch.object(beam_runtime.torch.cuda, "is_available", return_value=False),
+            patch.object(beam_runtime, "load_model_and_tokenizer") as loader,
+            self.assertRaisesRegex(RuntimeError, "CUDA is requested"),
+        ):
+            beam_runtime.BeamSession.load(None, "test-system", device="cuda:0")
+        loader.assert_not_called()
 
     def test_word_repair_reruns_search_under_the_full_word_constraint(self):
         row = fixture_row()
@@ -302,6 +312,71 @@ class BeamRuntimeTest(unittest.TestCase):
         self.assertTrue(any(banned for banned in bans[1:]), bans)
         self.assertNotIn(target, set().union(*bans[1:]) if len(bans) > 1 else set())
         self.assertEqual("i ne , coffee n", result["steps"][0]["letters"])
+
+    def test_panel_row_failure_is_recorded_and_the_panel_continues(self):
+        row = fixture_row()
+        rows = []
+        for suffix in ("bad", "good"):
+            rows.append(
+                {
+                    "id": f"row-{suffix}",
+                    "messages": [
+                        {"role": "user", "content": row["prompt"]},
+                        {"role": "assistant", "content": row["target"]},
+                    ],
+                    "meta": {
+                        "letters": row["letters"],
+                        "group": f"row-{suffix}",
+                        "source": "test",
+                        "split": "test",
+                        "noise": "clean",
+                        "wording": "new",
+                    },
+                }
+            )
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            input_path = root / "rows.jsonl"
+            write_jsonl(input_path, rows)
+            panel = {
+                "panel": "dev",
+                "path": input_path,
+                "sha256": modal_serve.sha256_file(input_path),
+                "rows": 2,
+                "source": "test",
+                "version": "v1",
+            }
+
+            def fake_beam_request(row, prompt, constraint_letters, session, options, examples, **kwargs):
+                if row["id"] == "row-bad":
+                    raise ValueError("row blew up")
+                return fake_result(constraint_letters, initial_hit=True)
+
+            session = type("Session", (), {"system": "test-system"})()
+            with patch.object(beam_runtime, "beam_request", fake_beam_request):
+                beam_runtime.evaluate_beam_panel(
+                    panel,
+                    root / "out",
+                    session,
+                    42,
+                    BeamOptions(),
+                    None,
+                    "",
+                    [],
+                    None,
+                    "v1",
+                    "m" * 64,
+                )
+            items = [json.loads(line) for line in (root / "out" / "per-item.jsonl").read_text().splitlines()]
+            summary = json.loads((root / "out" / "summary.json").read_text(encoding="utf-8"))
+        self.assertEqual(["row-bad", "row-good"], [item["id"] for item in items])
+        self.assertTrue(items[0]["failed"])
+        self.assertIn("row blew up", items[0]["error"])
+        self.assertNotIn("error", items[1])
+        self.assertEqual(1, summary["failed_rows"]["count"])
+        self.assertEqual("row-bad", summary["failed_rows"]["rows"][0]["id"])
+        self.assertEqual(2, summary["scores"]["all"]["items"])
+        self.assertEqual(1, summary["scores"]["all"]["exact_words@1"]["hits"])
 
     def test_embedded_memory_rows_are_materialized_and_scoped_by_profile(self):
         row = fixture_row()
