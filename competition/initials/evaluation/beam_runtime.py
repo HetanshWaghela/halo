@@ -29,6 +29,7 @@ from .run import (
     write_panel_manifest,
 )
 from .scoring import exact_at_k, score_item, summarize_scores
+from .slip import SlipLetterFSA, candidate_confidence, merge_beam_candidates, slip_alignment, slip_supported
 from .text_units import normalize_words
 
 BASE_MODEL = "nvidia/NVIDIA-Nemotron-3.5-Bolt-E2B-BF16"
@@ -43,6 +44,10 @@ class BeamOptions:
     repair_words: int = 0
     repair_sim: str = "none"
     repair_max_steps: int = 0
+    slip: str = "off"
+    slip_threshold: float = -0.684
+    slip_penalty: float = 3.05
+    slip_beam_width: int = 16
 
 
 class BeamSession:
@@ -54,6 +59,7 @@ class BeamSession:
         self.device = device
         self.system = system
         self.fsa = LetterFSA(tokenizer)
+        self.slip_fsa = SlipLetterFSA(tokenizer)
 
     @classmethod
     def load(
@@ -86,6 +92,23 @@ def prompt_ids_for_messages(tokenizer: Any, messages: list[dict[str, str]]) -> l
     return tokenizer.encode(rendered, add_special_tokens=False)
 
 
+def annotate_slip_candidates(
+    candidates: list[dict[str, Any]],
+    slip_by_text: dict[str, tuple[int, Any]],
+    penalty: float,
+) -> list[dict[str, Any]]:
+    """Attach tier metadata and subtract the slip penalty once from the final rank score."""
+    for candidate in candidates:
+        tier, edit = slip_by_text.get(normalize_words(str(candidate["text"])), (0, None))
+        candidate["search_tier"] = tier
+        if tier == 1:
+            candidate["seqlogprob"] = float(candidate["seqlogprob"]) - float(penalty)
+            candidate["slip_penalty"] = float(penalty)
+        if edit is not None:
+            candidate["slip_edit"] = edit.as_dict()
+    return sorted(candidates, key=lambda row: (-float(row["seqlogprob"]), int(row["first_draw"]), str(row["text"])))
+
+
 def beam_prompt_ids(tokenizer: Any, prompt: str, prompt_variant: str, examples: list[dict[str, str]]) -> list[int]:
     return prompt_ids_for_messages(tokenizer, _messages(prompt, prompt_variant, examples))
 
@@ -114,11 +137,47 @@ def beam_request(
         return_stats=True,
         exact_slots=exact_slots,
     )
+    confidence = float("-inf")
+    if beam:
+        confidence = candidate_confidence(beam[0].logprob, max(1, len(beam[0].token_ids) - 1))
+    forgiving: list[Any] = []
+    forgiving_stats = {
+        "prompt_tokens": 0,
+        "forward_tokens": 0,
+        "candidate_token_visits": 0,
+        "steps": 0,
+        "finished": 0,
+    }
+    slip_triggered = (
+        options.slip == "on"
+        and slip_supported(constraint_letters, exact_slots)
+        and confidence < float(options.slip_threshold)
+    )
+    if slip_triggered:
+        forgiving, forgiving_stats = constrained_beam_search(
+            session.model,
+            session.tokenizer,
+            ids,
+            constraint_letters,
+            options.slip_beam_width,
+            max_tokens + 1,
+            fsa=session.slip_fsa,
+            device=session.device,
+            return_stats=True,
+            exact_slots=exact_slots,
+        )
+    merged = merge_beam_candidates(beam, forgiving, constraint_letters, 0.0)
+    beam_rows = [candidate for candidate, _tier in merged]
+    slip_by_text = {
+        normalize_words(candidate.text): (tier, slip_alignment(constraint_letters, candidate.text))
+        for candidate, tier in merged
+    }
     base_logprobs = None
     base_info: dict[str, Any] = {"requests": 0, "candidates": 0, "wall_seconds": 0.0}
     if options.base_prior:
-        base_logprobs, base_info = base_scores(session.model, session.tokenizer, prompt, beam, session.device)
-    candidates = candidate_rows(beam, base_logprobs, options.base_prior)
+        base_logprobs, base_info = base_scores(session.model, session.tokenizer, prompt, beam_rows, session.device)
+    candidates = candidate_rows(beam_rows, base_logprobs, options.base_prior)
+    candidates = annotate_slip_candidates(candidates, slip_by_text, options.slip_penalty)
     ranked = ranked_rows(candidates)
     pool = pool_for_item(candidates, row["target"], [], ranked)
     wall = time.monotonic() - started
@@ -146,7 +205,19 @@ def beam_request(
             "score_candidates": False,
             "base_prior_weight": options.base_prior,
         },
-        "decode": {"mode": "beam", "letter_mismatches": 0, "filter_fallback": False},
+        "decode": {
+            "mode": "beam",
+            "letter_mismatches": 0,
+            "filter_fallback": False,
+            "slip": {
+                "enabled": options.slip == "on" and slip_supported(constraint_letters, exact_slots),
+                "triggered": slip_triggered,
+                "strict_confidence": confidence,
+                "threshold": float(options.slip_threshold),
+                "penalty": float(options.slip_penalty),
+                "forgiving_candidates": len(forgiving),
+            },
+        },
         "request": {
             "requests": 0,
             "usage": {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0},
@@ -161,10 +232,17 @@ def beam_request(
             "steps": int(stats["steps"]),
             "finished_sequences": int(stats["finished"]),
             "returned_candidates": len(candidates),
-            "tokens_processed": int(stats["forward_tokens"]),
+            "tokens_processed": int(stats["forward_tokens"]) + int(forgiving_stats["forward_tokens"]),
             "prompt_tokens": int(stats["prompt_tokens"]),
-            "candidate_token_visits": int(stats["candidate_token_visits"]),
+            "candidate_token_visits": int(stats["candidate_token_visits"])
+            + int(forgiving_stats["candidate_token_visits"]),
             "wall_seconds": wall,
+            "slip": {
+                "beam_width": options.slip_beam_width if slip_triggered else 0,
+                "steps": int(forgiving_stats["steps"]),
+                "finished_sequences": int(forgiving_stats["finished"]),
+                "candidate_token_visits": int(forgiving_stats["candidate_token_visits"]),
+            },
         },
     }
 

@@ -146,6 +146,10 @@ GRID_PASS_THROUGH = {
     "repair-max-steps": "repair_max_steps",
     "beam-width": "beam_width",
     "base-prior": "base_prior",
+    "slip": "slip",
+    "slip-threshold": "slip_threshold",
+    "slip-penalty": "slip_penalty",
+    "slip-beam-width": "slip_beam_width",
 }
 GRID_ENTRY_KEYS = {"model", "panels", "general", "repeats", "data-version", *GRID_PASS_THROUGH}
 
@@ -170,6 +174,10 @@ class EvaluationOptions:
     repair_max_steps: int = 0
     beam_width: int = 32
     base_prior: float = 0.0
+    slip: str = "off"
+    slip_threshold: float = -0.684
+    slip_penalty: float = 3.05
+    slip_beam_width: int = 16
 
 
 def print_timing(stage: str, start: float) -> float:
@@ -224,6 +232,24 @@ def validate_evaluation_options(options: EvaluationOptions) -> EvaluationOptions
         raise ValueError("base_prior must be a number")
     if not math.isfinite(float(options.base_prior)) or not 0.0 <= float(options.base_prior) <= 1.0:
         raise ValueError("base_prior must be between 0 and 1")
+    if options.slip not in {"off", "on"}:
+        raise ValueError("slip must be off or on")
+    if options.slip == "on" and options.decode != "beam":
+        raise ValueError("slip=on requires decode=beam")
+    if not isinstance(options.slip_threshold, int | float) or isinstance(options.slip_threshold, bool):
+        raise ValueError("slip_threshold must be a number")
+    if not math.isfinite(float(options.slip_threshold)):
+        raise ValueError("slip_threshold must be finite")
+    if not isinstance(options.slip_penalty, int | float) or isinstance(options.slip_penalty, bool):
+        raise ValueError("slip_penalty must be a number")
+    if not math.isfinite(float(options.slip_penalty)) or float(options.slip_penalty) < 0:
+        raise ValueError("slip_penalty must be a finite non-negative number")
+    if (
+        not isinstance(options.slip_beam_width, int)
+        or isinstance(options.slip_beam_width, bool)
+        or options.slip_beam_width < 1
+    ):
+        raise ValueError("slip_beam_width must be a positive integer")
     if options.decode == "beam" and options.rank != "seqlogprob":
         raise ValueError("decode=beam requires rank=seqlogprob because beam candidates are exact sequence scores")
     if (
@@ -275,6 +301,11 @@ def result_tag(spec: dict[str, Any], options: EvaluationOptions, seed: int = SEE
         parts.append(f"beam{options.beam_width}")
     if float(options.base_prior):
         parts.append(f"baseprior{number_tag(float(options.base_prior))}")
+    if options.slip != "off":
+        parts.append(f"slip{number_tag(float(options.slip_threshold))}")
+        parts.append(f"slippen{number_tag(float(options.slip_penalty))}")
+        if options.slip_beam_width != 16:
+            parts.append(f"slipbeam{options.slip_beam_width}")
     if seed != SEED:
         parts.append(f"seed{seed}")
     return clean_name("-".join(parts), "result tag")
@@ -1763,6 +1794,10 @@ def beam_runtime_options(options: EvaluationOptions) -> BeamOptions:
         repair_words=options.repair_words,
         repair_sim=options.repair_sim,
         repair_max_steps=options.repair_max_steps,
+        slip=options.slip,
+        slip_threshold=float(options.slip_threshold),
+        slip_penalty=float(options.slip_penalty),
+        slip_beam_width=options.slip_beam_width,
     )
 
 

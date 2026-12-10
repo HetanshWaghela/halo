@@ -191,15 +191,19 @@ def candidate_rows(
 
 
 def ranked_rows(candidates: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    return [
-        {
+    rows = []
+    for candidate in candidates:
+        row = {
             "text": str(candidate["text"]),
             "votes": 1,
             "letter_fit": 0,
             "first_draw": int(candidate["first_draw"]),
         }
-        for candidate in candidates
-    ]
+        for field in ("search_tier", "slip_edit"):
+            if field in candidate:
+                row[field] = candidate[field]
+        rows.append(row)
+    return rows
 
 
 def evaluate_width(
