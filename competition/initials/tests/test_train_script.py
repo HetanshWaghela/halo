@@ -142,6 +142,16 @@ class TrainScriptTest(unittest.TestCase):
         self.assertRegex(lines[stage2_index], r"--initial-adapter .*/main-output/checkpoint-3$")
         self.assertIn("initial_adapter=", stdout)
 
+    def test_v3_cooldown_pair_uses_v3_processed_layout(self):
+        stdout, python_log = self.run_with_fake_python("processed-v3", cooldown=True)
+        lines = python_log.splitlines()
+        build_line = next(line for line in lines if "-m competition.initials.data.cooldown" in line)
+        self.assertIn("--train /tmp/initials-data/processed-v3/train.jsonl", build_line)
+        self.assertIn("--replay /tmp/initials-data/processed-v3/general-sd.jsonl", build_line)
+        self.assertIn("--output /tmp/initials-data/processed-v3/cooldown-mix.jsonl", build_line)
+        self.assertIn("processed=/tmp/initials-data/processed-v3\n", stdout)
+        self.assertIn("train_stage2.py", python_log)
+
     def test_incomplete_newest_checkpoint_stops_before_stage2(self):
         _stdout, python_log = self.run_with_fake_python(
             "processed", cooldown=True, incomplete_latest=True, returncode=1

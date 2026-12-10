@@ -80,6 +80,20 @@ class RecipesTest(unittest.TestCase):
         ):
             self.assertEqual(main[key], cooldown[key], key)
 
+    def test_v3_cooldown_recipe_matches_cooldown_and_v3_lora(self):
+        cooldown = yaml.safe_load((RECIPES / "initials-cooldown.yaml").read_text())
+        v3 = yaml.safe_load((RECIPES / "initials-v3.yaml").read_text())
+        v3_cooldown = yaml.safe_load((RECIPES / "initials-v3-cooldown.yaml").read_text())
+        expected = dict(cooldown)
+        expected["dataset"] = ["/tmp/initials-data/processed-v3/cooldown-mix.jsonl"]
+        expected["output_dir"] = "/tmp/initials-checkpoints/initials-v3-cooldown"
+        self.assertEqual(expected, v3_cooldown)
+        self.assertIn(
+            "# labels-from: initials-v3.yaml", (RECIPES / "initials-v3-cooldown.yaml").read_text().splitlines()
+        )
+        for key in ("use_peft", "lora_r", "lora_alpha", "lora_dropout", "lora_target_modules"):
+            self.assertEqual(v3[key], v3_cooldown[key], key)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1,0 +1,50 @@
+import unittest
+
+from competition.initials.scripts import modal_app
+
+
+class ModalAppTest(unittest.TestCase):
+    def test_train_command_single_stage(self):
+        command = modal_app.train_command("competition/initials/recipes/initials-v3.yaml")
+        self.assertEqual(
+            ["bash", "competition/initials/scripts/train.sh", "competition/initials/recipes/initials-v3.yaml"],
+            command,
+        )
+
+    def test_train_command_with_cooldown(self):
+        command = modal_app.train_command(
+            "competition/initials/recipes/initials-v3.yaml",
+            "competition/initials/recipes/initials-v3-cooldown.yaml",
+        )
+        self.assertEqual(
+            [
+                "bash",
+                "competition/initials/scripts/train.sh",
+                "competition/initials/recipes/initials-v3.yaml",
+                "competition/initials/recipes/initials-v3-cooldown.yaml",
+            ],
+            command,
+        )
+
+    def test_training_billing_record_names_both_recipes(self):
+        record = modal_app.training_billing_record(
+            "competition/initials/recipes/initials-v3.yaml",
+            "competition/initials/recipes/initials-v3-cooldown.yaml",
+            "c" * 40,
+            "sha256:test",
+            120,
+            0,
+        )
+        self.assertEqual("competition/initials/recipes/initials-v3.yaml", record["recipe"])
+        self.assertEqual("competition/initials/recipes/initials-v3-cooldown.yaml", record["cooldown_recipe"])
+        self.assertEqual(120, record["billed_seconds"])
+        self.assertEqual(0, record["returncode"])
+
+    def test_training_billing_record_keeps_single_stage_shape(self):
+        record = modal_app.training_billing_record("recipe.yaml", None, "c" * 40, "digest", 60, 1)
+        self.assertIsNone(record["cooldown_recipe"])
+        self.assertEqual(1, record["returncode"])
+
+
+if __name__ == "__main__":
+    unittest.main()

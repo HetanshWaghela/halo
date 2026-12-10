@@ -92,6 +92,7 @@ class ModalServeTest(unittest.TestCase):
 
     def test_parse_panels(self):
         self.assertEqual(["dev", "tm1", "spanish"], modal_serve.parse_panels("dev,tm1,spanish"))
+        self.assertEqual([], modal_serve.parse_panels([]))
         with self.assertRaises(ValueError):
             modal_serve.parse_panels("dev,unknown")
         with self.assertRaises(ValueError):
@@ -173,6 +174,8 @@ class ModalServeTest(unittest.TestCase):
         self.assertEqual(modal_serve.BASE_MODEL, command[command.index("--base-model") + 1])
         self.assertEqual("adapter", command[command.index("--tuned-model") + 1])
         self.assertEqual("2.0", command[command.index("--fail-drop") + 1])
+        repeat = modal_serve.general_command("http://127.0.0.1:8123", "adapter", Path("/out/general"), seed=17)
+        self.assertEqual("17", repeat[repeat.index("--seed") + 1])
 
     def test_distill_commands_write_pool_and_call_pinned_base(self):
         output = Path("/mnt/halo/distill/sd-v1")
@@ -409,6 +412,11 @@ class ModalServeTest(unittest.TestCase):
         }
 
     def test_grid_parsing_normalizes_entries_and_expands_repeats(self):
+        document = self.valid_grid_document()
+        document["runs"][0]["panels"] = []
+        document["runs"][0]["general"] = True
+        entries = modal_serve.parse_grid_document(document)
+        self.assertEqual([], entries[0]["panels"])
         entries = modal_serve.parse_grid_document(self.valid_grid_document())
         self.assertEqual(1, len(entries))
         entry = entries[0]
@@ -450,6 +458,11 @@ class ModalServeTest(unittest.TestCase):
         document = self.valid_grid_document()
         document["runs"][0]["general"] = "yes"
         with self.assertRaisesRegex(ValueError, "general"):
+            modal_serve.parse_grid_document(document)
+        document = self.valid_grid_document()
+        document["runs"][0]["panels"] = []
+        document["runs"][0]["general"] = False
+        with self.assertRaisesRegex(ValueError, "needs panels"):
             modal_serve.parse_grid_document(document)
 
     def test_grid_rejects_duplicate_result_tags(self):
@@ -583,6 +596,64 @@ class ModalServeTest(unittest.TestCase):
             self.assertFalse(base["recipe_known"])
             self.assertEqual(selection["files"], base["files"])
 
+    def test_v3_cooldown_labels_resolve_to_v3_main_training_files(self):
+        spec = modal_serve.resolve_model("checkpoints/abc123def456/initials-v3-cooldown/checkpoint-300")
+        self.assertEqual("v3", modal_serve.data_version_for_spec(spec))
+        recipe_path = modal_serve.workspace_root() / "competition/initials/recipes/initials-v3-cooldown.yaml"
+        fields = modal_serve.recipe_fields(recipe_path)
+        self.assertEqual("initials-v3.yaml", fields["labels_from"])
+        with tempfile.TemporaryDirectory() as directory:
+            processed = Path(directory) / "processed-v3"
+            processed.mkdir()
+            for name in ("train.jsonl", "general-sd.jsonl"):
+                (processed / name).write_text("{}\n", encoding="utf-8")
+            selection = modal_serve.training_file_selection(spec, processed)
+        self.assertTrue(selection["recipe_known"])
+        self.assertIn("initials-v3.yaml", selection["recipe"])
+        self.assertNotIn("initials-v3-cooldown.yaml", selection["recipe"])
+        self.assertEqual([processed / "train.jsonl", processed / "general-sd.jsonl"], selection["files"])
+
+    def test_labels_from_rejects_missing_paths_and_cycles(self):
+        with tempfile.TemporaryDirectory() as directory:
+            recipes = Path(directory)
+            missing = recipes / "missing-labels.yaml"
+            missing.write_text(
+                "# labels-from: absent.yaml\noutput_dir: /tmp/initials-checkpoints/missing-labels\n",
+                encoding="utf-8",
+            )
+            recipe = {
+                "recipe": str(missing),
+                "fields": modal_serve.recipe_fields(missing),
+                "recipe_known": True,
+            }
+            with self.assertRaises(FileNotFoundError):
+                modal_serve.resolve_label_recipe(recipe)
+
+            outside = recipes / "outside-labels.yaml"
+            outside.write_text(
+                "# labels-from: ../initials-v3.yaml\noutput_dir: /tmp/initials-checkpoints/outside-labels\n",
+                encoding="utf-8",
+            )
+            recipe = {
+                "recipe": str(outside),
+                "fields": modal_serve.recipe_fields(outside),
+                "recipe_known": True,
+            }
+            with self.assertRaisesRegex(ValueError, "same directory"):
+                modal_serve.resolve_label_recipe(recipe)
+
+            first = recipes / "first.yaml"
+            second = recipes / "second.yaml"
+            first.write_text("# labels-from: second.yaml\noutput_dir: /tmp/initials-checkpoints/first\n")
+            second.write_text("# labels-from: first.yaml\noutput_dir: /tmp/initials-checkpoints/second\n")
+            recipe = {
+                "recipe": str(first),
+                "fields": modal_serve.recipe_fields(first),
+                "recipe_known": True,
+            }
+            with self.assertRaisesRegex(ValueError, "cycle"):
+                modal_serve.resolve_label_recipe(recipe)
+
     def test_data_version_is_inferred_from_recipe_and_grid_override_wins(self):
         v3 = modal_serve.resolve_model("checkpoints/commit/initials-v3/checkpoint-3000")
         v2 = modal_serve.resolve_model("checkpoints/commit/initials-v2/checkpoint-3000")
@@ -602,6 +673,35 @@ class ModalServeTest(unittest.TestCase):
         self.assertEqual(Path("/runtime/v2/train.jsonl"), mapped)
         mapped_v3 = modal_serve.recipe_file_path("/tmp/initials-data/processed-v3/train.jsonl", Path("/runtime/v3"))
         self.assertEqual(Path("/runtime/v3/train.jsonl"), mapped_v3)
+
+    def test_repeat_seed_reaches_general_check_with_no_panels(self):
+        with tempfile.TemporaryDirectory() as directory:
+            processed = Path(directory)
+            (processed / "manifest.json").write_text("{}\n", encoding="utf-8")
+            calls = []
+
+            def fake_general(endpoint, tuned_model, output_dir, seed=modal_serve.SEED):
+                calls.append((endpoint, tuned_model, output_dir, seed))
+                return {"enabled": True, "categories": {}}
+
+            with (
+                mock.patch.object(modal_serve, "run_evaluation_panels", mock.Mock(return_value={})),
+                mock.patch.object(modal_serve, "run_general", fake_general),
+            ):
+                result = modal_serve.run_evaluation_entry(
+                    modal_serve.resolve_model("base"),
+                    [],
+                    "http://127.0.0.1:8123",
+                    processed / "out",
+                    modal_serve.EvaluationOptions(),
+                    17,
+                    processed,
+                    general=True,
+                )
+            self.assertEqual(
+                [("http://127.0.0.1:8123", modal_serve.BASE_MODEL, processed / "out" / "general", 17)], calls
+            )
+            self.assertEqual({}, result["panels"])
 
     def test_v3_build_command_and_unknown_recipe_root_failure(self):
         command, name = modal_serve.data_build_commands(output_dir=Path("/out/processed-v3"), data_version="v3")[0]

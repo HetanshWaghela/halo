@@ -449,6 +449,8 @@ def parse_grid_entry(value: Any, index: int) -> dict[str, Any]:
     general = value.get("general", True)
     if not isinstance(general, bool):
         raise ValueError(f"grid entry {index} general must be true or false")
+    if not panels and not general:
+        raise ValueError(f"grid entry {index} needs panels unless general is true")
     repeats = value.get("repeats", 1)
     if not isinstance(repeats, int) or isinstance(repeats, bool) or repeats < 1:
         raise ValueError(f"grid entry {index} repeats must be a positive integer")
@@ -592,8 +594,6 @@ def parse_panels(value: str | list[str]) -> list[str]:
         raise ValueError(f"unknown panels {unknown}; choose from {sorted(PANEL_KEYS)}")
     if len(set(panels)) != len(panels):
         raise ValueError(f"duplicate panels in {panels}")
-    if not panels:
-        raise ValueError("at least one panel is required")
     return panels
 
 
@@ -1208,7 +1208,7 @@ def summarize_panel(panel: dict[str, Any], summary_path: Path) -> dict[str, Any]
     }
 
 
-def general_command(endpoint: str, tuned_model: str, output_dir: Path) -> list[str]:
+def general_command(endpoint: str, tuned_model: str, output_dir: Path, seed: int = SEED) -> list[str]:
     return [
         "python",
         "-m",
@@ -1222,7 +1222,7 @@ def general_command(endpoint: str, tuned_model: str, output_dir: Path) -> list[s
         "--output-dir",
         str(output_dir),
         "--seed",
-        str(SEED),
+        str(seed),
         "--endpoint",
         endpoint,
         "--fail-drop",
@@ -1294,11 +1294,11 @@ def self_distill_command(input_path: Path, output_dir: Path, endpoint: str, pool
     return command
 
 
-def run_general(endpoint: str, tuned_model: str, output_dir: Path) -> dict[str, Any]:
+def run_general(endpoint: str, tuned_model: str, output_dir: Path, seed: int = SEED) -> dict[str, Any]:
     if output_dir.exists():
         shutil.rmtree(output_dir)
     output_dir.mkdir(parents=True)
-    result = run_logged(general_command(endpoint, tuned_model, output_dir), output_dir / "general")
+    result = run_logged(general_command(endpoint, tuned_model, output_dir, seed=seed), output_dir / "general")
     summary_path = output_dir / "summary.json"
     if not summary_path.is_file():
         raise RuntimeError(f"general check exited {result.returncode} before writing {summary_path}")
@@ -1311,10 +1311,14 @@ def run_general(endpoint: str, tuned_model: str, output_dir: Path) -> dict[str, 
 def recipe_fields(path: Path) -> dict[str, Any]:
     dataset = []
     output_dir = ""
+    labels_from = ""
     in_dataset = False
     for raw_line in path.read_text(encoding="utf-8").splitlines():
         line = raw_line.rstrip()
         stripped = line.strip()
+        labels_match = re.fullmatch(r"#\s*labels-from:\s*([^\s#]+)", stripped)
+        if labels_match:
+            labels_from = labels_match.group(1)
         if line == "dataset:":
             in_dataset = True
             continue
@@ -1326,7 +1330,7 @@ def recipe_fields(path: Path) -> dict[str, Any]:
                 in_dataset = False
         if line.startswith("output_dir:"):
             output_dir = stripped.split(":", 1)[1].strip()
-    return {"dataset": dataset, "output_dir": output_dir}
+    return {"dataset": dataset, "output_dir": output_dir, "labels_from": labels_from}
 
 
 def recipe_file_path(dataset_path: str, processed_dir: Path) -> Path:
@@ -1348,15 +1352,45 @@ def recipe_for_run_name(run_name: str) -> dict[str, Any]:
             if Path(str(fields["output_dir"])).name == run_name:
                 matches.append((candidate, fields))
     if len(matches) != 1:
-        return {"recipe": None, "fields": {"dataset": [], "output_dir": ""}, "recipe_known": False}
+        return {
+            "recipe": None,
+            "fields": {"dataset": [], "output_dir": "", "labels_from": ""},
+            "recipe_known": False,
+        }
     recipe_path, fields = matches[0]
     return {"recipe": str(recipe_path), "fields": fields, "recipe_known": True}
 
 
+def resolve_label_recipe(recipe: dict[str, Any]) -> dict[str, Any]:
+    if not recipe["recipe_known"]:
+        return recipe
+    source = str(recipe["recipe"])
+    fields = dict(recipe["fields"])
+    seen = {Path(source).resolve()}
+    while fields.get("labels_from"):
+        labels_from = str(fields["labels_from"])
+        if labels_from in {".", ".."} or Path(labels_from).name != labels_from:
+            raise ValueError(f"labels-from must name a recipe in the same directory: {labels_from}")
+        parent = Path(source).parent / labels_from
+        if not parent.is_file():
+            raise FileNotFoundError(f"labels-from recipe not found: {parent}")
+        resolved = parent.resolve()
+        if resolved in seen:
+            raise ValueError(f"labels-from recipes form a cycle at {parent}")
+        seen.add(resolved)
+        source = str(parent)
+        fields = recipe_fields(parent)
+    return {"recipe": source, "fields": fields, "recipe_known": True}
+
+
 def adapter_recipe(spec: dict[str, Any]) -> dict[str, Any]:
     if spec.get("adapter") is None:
-        return {"recipe": None, "fields": {"dataset": [], "output_dir": ""}, "recipe_known": False}
-    return recipe_for_run_name(Path(spec["adapter"]).parent.name)
+        return {
+            "recipe": None,
+            "fields": {"dataset": [], "output_dir": "", "labels_from": ""},
+            "recipe_known": False,
+        }
+    return resolve_label_recipe(recipe_for_run_name(Path(spec["adapter"]).parent.name))
 
 
 def recipe_data_version(fields: dict[str, Any]) -> str:
@@ -1477,7 +1511,7 @@ def run_evaluation_entry(
         spec, panels, endpoint, output_dir, options, seed, processed_dir, data_version=data_version
     )
     general_result = (
-        run_general(endpoint, spec["served_model"], output_dir / "general")
+        run_general(endpoint, spec["served_model"], output_dir / "general", seed=seed)
         if general
         else {"enabled": False, "categories": {}}
     )
@@ -1738,6 +1772,8 @@ def evaluate(
     os.chdir("/workspace")
     run_name = clean_name(run_name, "run name")
     panels = parse_panels(panels)
+    if not panels and not general:
+        raise ValueError("evaluation needs panels unless general is true")
     options = validate_evaluation_options(
         EvaluationOptions(
             decode=decode,
@@ -1961,7 +1997,7 @@ def pick(checkpoints: str, run_name: str, commit: str, digest: str) -> dict[str,
     print(f"serve_image_digest={digest}", flush=True)
     print(f"results={output_dir}", flush=True)
     try:
-        recipe = recipe_for_run_name(checkpoint_dirs[0].parent.name)
+        recipe = resolve_label_recipe(recipe_for_run_name(checkpoint_dirs[0].parent.name))
         data_version = recipe_data_version(recipe["fields"]) if recipe["recipe_known"] else "v1"
         processed_dir = prepare_processed_data(commit, output_dir / "setup", data_version=data_version)
         adapters = [(checkpoint.name, checkpoint) for checkpoint in checkpoint_dirs]

@@ -97,6 +97,26 @@ def run_checked(command: list[str], workdir: str = "/workspace") -> int:
     return subprocess.run(command, cwd=workdir).returncode
 
 
+def train_command(recipe: str, cooldown_recipe: str | None = None) -> list[str]:
+    command = ["bash", "competition/initials/scripts/train.sh", recipe]
+    if cooldown_recipe:
+        command.append(cooldown_recipe)
+    return command
+
+
+def training_billing_record(
+    recipe: str, cooldown_recipe: str | None, commit: str, digest: str, billed: int, returncode: int
+) -> dict[str, object]:
+    return {
+        "recipe": recipe,
+        "cooldown_recipe": cooldown_recipe,
+        "commit": commit,
+        "image_digest": digest,
+        "billed_seconds": billed,
+        "returncode": returncode,
+    }
+
+
 def rebuild_data() -> None:
     rc = run_checked(
         [
@@ -125,7 +145,7 @@ def link_checkpoints(commit: str) -> Path:
 
 
 @app.function(image=image, gpu="H100", volumes={"/mnt/halo": volume}, timeout=24 * 3600)
-def train(recipe: str, commit: str, digest: str) -> int:
+def train(recipe: str, commit: str, digest: str, cooldown_recipe: str | None = None) -> int:
     start = time.time()
     for subdir in ("hf", "hf/datasets", "tmp", "checkpoints", "billing"):
         (Path("/mnt/halo") / subdir).mkdir(parents=True, exist_ok=True)
@@ -133,11 +153,12 @@ def train(recipe: str, commit: str, digest: str) -> int:
     print_identity(commit, digest)
     checkpoints = link_checkpoints(commit)
     print(f"checkpoints={checkpoints}", flush=True)
-    rc = run_checked(["bash", "competition/initials/scripts/train.sh", recipe])
+    cooldown_recipe = cooldown_recipe or None
+    rc = run_checked(train_command(recipe, cooldown_recipe))
     elapsed = time.time() - start
     billed = math.ceil(elapsed)
     print(f"modal_billed_seconds={billed}", flush=True)
-    record = {"recipe": recipe, "commit": commit, "image_digest": digest, "billed_seconds": billed, "returncode": rc}
+    record = training_billing_record(recipe, cooldown_recipe, commit, digest, billed, rc)
     name = f"train-{Path(recipe).stem}-" + time.strftime("%Y%m%dT%H%M%SZ", time.gmtime()) + ".json"
     Path("/mnt/halo/billing", name).write_text(json.dumps(record, sort_keys=True) + "\n")
     volume.commit()
@@ -185,13 +206,14 @@ def main(
     recipe: str = "competition/initials/recipes/pilot.yaml",
     data: str = "/tmp/initials-data/processed/pilot-5k.jsonl",
     mode: str = "preflight",
+    cooldown_recipe: str = "",
 ) -> None:
     commit = repo_commit()
     digest = image_digest()
     if mode == "preflight":
         rc = preflight.remote(recipe, data, commit, digest)
     elif mode == "train":
-        rc = train.remote(recipe, commit, digest)
+        rc = train.remote(recipe, commit, digest, cooldown_recipe or None)
     else:
         raise ValueError("mode must be preflight or train")
     raise SystemExit(rc)
