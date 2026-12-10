@@ -870,6 +870,50 @@ def turn_zero_reaction(row: Any) -> bool:
     }
 
 
+def evaluation_overlap_panels(row: Any, evaluation_targets: dict[str, set[str]]) -> tuple[str, ...]:
+    """Return the evaluation panels whose exact normalized target makes this row ineligible."""
+    normalized = normalize_words(row.target)
+    panels = evaluation_targets.get(normalized, set())
+    if not panels:
+        return ()
+    words = len(normalized.split())
+    if words >= 4 or (not row.history and words >= 2):
+        return tuple(sorted(panels))
+    return ()
+
+
+def filter_evaluation_target_overlap(
+    rows: Iterable[Any], evaluation_targets: dict[str, set[str]]
+) -> tuple[list[Any], dict, list[dict], list[tuple[Any, tuple[str, ...]]]]:
+    """Drop long or context-free exact evaluation-target copies before mixture selection."""
+    kept = []
+    dropped = []
+    counts: Counter = Counter()
+    examples = []
+    for row in rows:
+        counts["before"] += 1
+        panels = evaluation_overlap_panels(row, evaluation_targets)
+        if not panels:
+            kept.append(row)
+            continue
+        dropped.append((row, panels))
+        counts["rows_dropped"] += 1
+        if len(examples) < 10:
+            examples.append(
+                {
+                    "source": row.source,
+                    "group": row.group,
+                    "turn_index": row.turn_index,
+                    "target": row.target,
+                    "history": [text for _, text in row.history],
+                    "panels": list(panels),
+                    "word_count": len(normalize_words(row.target).split()),
+                }
+            )
+    counts["after"] = len(kept)
+    return kept, dict(sorted(counts.items())), examples, dropped
+
+
 def v3_drop_reasons(row: Any, typo_lookup: dict[str, list[str]]) -> list[str]:
     texts = [row.target, *(text for _, text in row.history)]
     reasons = []

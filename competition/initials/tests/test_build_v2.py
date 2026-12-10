@@ -6,7 +6,9 @@ from competition.initials.data.build_v2 import (
     V2Seed,
     apply_first_sentence_targets,
     cap_agent_rows,
+    emitted_panel_contamination_checks,
     ensure_v2_sources,
+    exact_overlap_bucket_counts,
     form_for_row,
     proportional_quotas,
     redacted_multidogo_rows,
@@ -127,6 +129,44 @@ class BuildV2Test(unittest.TestCase):
         self.assertNotIn("empatheticdialogues", checked)
         self.assertNotIn("multidogo", checked)
         self.assertNotIn("sgd", checked)
+
+    def test_emitted_panel_contamination_check_uses_emitted_spelling(self):
+        train_rows = [
+            {
+                "messages": [
+                    {"role": "user", "content": "prompt"},
+                    {"role": "assistant", "content": "Can you meet me at the coffeeshop?"},
+                ],
+                "meta": {"source": "aac-turk"},
+            }
+        ]
+        emitted = {
+            "imagine-test": ["Can you meet me at the coffeeshop?"],
+            "turk-corrected": [],
+            "turk-uncorrected": [],
+        }
+        archive_spelling = {**emitted, "imagine-test": ["Can you meet me at the coffee shop?"]}
+        self.assertEqual(
+            1, emitted_panel_contamination_checks(train_rows, emitted)["imagine_test_target_overlap_in_aac_training"]
+        )
+        self.assertEqual(
+            0,
+            emitted_panel_contamination_checks(train_rows, archive_spelling)[
+                "imagine_test_target_overlap_in_aac_training"
+            ],
+        )
+
+    def test_exact_overlap_counts_split_rows_by_normalized_word_count(self):
+        counts = exact_overlap_bucket_counts(
+            ["Sure.", "Yes, please!", "I'm not sure.", "Not in training."],
+            {"sure", "yes please", "i m not sure"},
+        )
+        self.assertEqual(4, counts["rows"])
+        self.assertEqual(3, counts["overlapping_rows"])
+        self.assertEqual(3, counts["overlapping_unique_targets"])
+        self.assertEqual(1, counts["1_word"])
+        self.assertEqual(1, counts["2_to_3_words"])
+        self.assertEqual(1, counts["4_or_more_words"])
 
     def test_input_form_shares_are_stable(self):
         item = row("g-t00", "I need help.")

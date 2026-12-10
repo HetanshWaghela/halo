@@ -23,6 +23,7 @@ from competition.initials.data.build import (
     collect_rows,
     copy_selected_lines,
     count_tm2_scenarios,
+    download,
     ensure_source_files,
     fetch_generated_rows,
     first_letter_drop_reason,
@@ -33,6 +34,7 @@ from competition.initials.data.build import (
     row_object,
     rows_for_tm2,
     select_tm3_dialogues,
+    sha256_file,
     source_license,
     word_count,
     write_json_document,
@@ -72,11 +74,18 @@ from competition.initials.data.v3_cleaning import (
     V3_TYPO_FILTER,
     capped_word_slots,
     exposure_summary,
+    filter_evaluation_target_overlap,
     filter_v3_rows,
     likely_typo_index,
     lowercase_alpha_words,
     repair_v3_rows,
     slot_exposure,
+)
+from competition.initials.evaluation.panels import (
+    corrected_turk_test_text,
+    tm1_cai_rows_from_files,
+    turk_corrected_rows,
+    turk_dialogue_rows,
 )
 
 SEED = 42
@@ -628,6 +637,80 @@ def vertanen_test_texts(raw_dir: Path) -> tuple[set[str], set[str]]:
     return turk_texts - {""}, imagine_texts - {""}
 
 
+def uncorrected_turk_dialogue_path(raw_dir: Path) -> Path:
+    manifest_path = Path(__file__).parents[1] / "evaluation" / "turk.manifest.json"
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    entry = manifest["splits"]["turk"]
+    target = raw_dir / "evaluation" / "turk-dialogues.txt"
+    if not target.is_file():
+        download(str(entry["url"]), target)
+    actual = sha256_file(target)
+    if actual != entry["sha256"]:
+        raise ValueError(f"source hash mismatch for {target}: expected {entry['sha256']}, got {actual}")
+    return target
+
+
+def add_evaluation_target(targets: dict[str, set[str]], panel: str, target: str) -> None:
+    normalized = normalize_words(target)
+    if normalized:
+        targets.setdefault(normalized, set()).add(panel)
+
+
+def emitted_panel_contamination_checks(
+    train_rows: list[dict], evaluation_panel_targets: dict[str, list[str]]
+) -> dict[str, int]:
+    """Compare final training targets with the exact normalized text of the emitted evaluation panels."""
+    train_texts = {normalize_words(row["messages"][-1]["content"]) for row in train_rows}
+    aac_train_texts = {
+        normalize_words(row["messages"][-1]["content"])
+        for row in train_rows
+        if str((row.get("meta") or {}).get("source", "")).startswith("aac-")
+    }
+    turk_texts = {
+        normalize_words(target)
+        for panel in ("turk-uncorrected", "turk-corrected")
+        for target in evaluation_panel_targets.get(panel, [])
+    }
+    imagine_texts = {normalize_words(target) for target in evaluation_panel_targets.get("imagine-test", [])}
+    return {
+        "turk_test_target_overlap_in_training": len(turk_texts & train_texts),
+        "turk_test_target_overlap_in_aac_training": len(turk_texts & aac_train_texts),
+        "imagine_test_target_overlap_in_training": len(imagine_texts & train_texts),
+        "imagine_test_target_overlap_in_aac_training": len(imagine_texts & aac_train_texts),
+    }
+
+
+def exact_overlap_bucket_counts(targets: Iterable[str], training_targets: set[str]) -> dict[str, int]:
+    counts: Counter = Counter()
+    overlapping_unique = set()
+    for target in targets:
+        counts["rows"] += 1
+        normalized = normalize_words(target)
+        if normalized not in training_targets:
+            continue
+        overlapping_unique.add(normalized)
+        counts["overlapping_rows"] += 1
+        words = len(normalized.split())
+        if words == 1:
+            counts["1_word"] += 1
+        elif words <= 3:
+            counts["2_to_3_words"] += 1
+        else:
+            counts["4_or_more_words"] += 1
+    counts["overlapping_unique_targets"] = len(overlapping_unique)
+    return {
+        key: counts[key]
+        for key in (
+            "rows",
+            "overlapping_rows",
+            "overlapping_unique_targets",
+            "1_word",
+            "2_to_3_words",
+            "4_or_more_words",
+        )
+    }
+
+
 def build_v2(
     cache: Path,
     output_dir: Path,
@@ -674,6 +757,77 @@ def build_v2(
 
     turk_test_texts, imagine_test_texts = vertanen_test_texts(raw_dir)
     forbidden_aac_test_texts = turk_test_texts | imagine_test_texts
+
+    legacy_counters: defaultdict[str, int] = defaultdict(int)
+    _tm2_train_unused, tm2_dev = rows_for_tm2(raw_dir, tm2_license, dev_scenarios, legacy_counters)
+    dev_ids = json.loads((Path(__file__).with_name("dev_panel_v1_ids.json")).read_text(encoding="utf-8"))
+    dev_by_key = {row.key: row for row in tm2_dev}
+    missing = [key for key in dev_ids if key not in dev_by_key]
+    if missing:
+        raise RuntimeError(f"dev panel rows missing from Taskmaster-2: {missing[:3]}")
+    dev_selected = [dev_by_key[key] for key in dev_ids]
+
+    tm1_license = source_license(lock, "taskmaster1")
+    with open(raw_dir / "taskmaster1" / "test.csv", encoding="utf-8") as handle:
+        tm1_test_ids = {line.strip().rstrip(",") for line in handle if line.strip()}
+    tm1_test = collect_rows(
+        (
+            dialogue
+            for dialogue in iter_taskmaster_file(
+                raw_dir / "taskmaster1" / "self-dialogs.json", "taskmaster1", tm1_license
+            )
+            if dialogue.dialogue_id in tm1_test_ids
+        ),
+        PREFIXES["taskmaster1"],
+        "test",
+        legacy_counters,
+    )
+    tm3_license = source_license(lock, "taskmaster3")
+    tm3_dialogues = []
+    for shard in sorted((raw_dir / "taskmaster3").glob("data_*.json")):
+        tm3_dialogues.extend(iter_taskmaster_file(shard, "taskmaster3", tm3_license))
+    tm3_selected = select_tm3_dialogues(tm3_dialogues, seed)
+    tm3_test = collect_rows(
+        (dialogue for dialogue in tm3_dialogues if dialogue.dialogue_id in tm3_selected),
+        PREFIXES["taskmaster3"],
+        "test",
+        legacy_counters,
+    )
+    imagine_test = collect_rows(
+        iter_imagine(raw_dir / "imagine" / "sent_test_aac.txt", source_license(lock, "imagine"), "test"),
+        PREFIXES["imagine-test"],
+        "test",
+        legacy_counters,
+        source_label="imagine",
+    )
+
+    evaluation_panel_targets: dict[str, list[str]] = {
+        "dev": [row.target for row in dev_selected],
+        "taskmaster1-test": [row.target for row in tm1_test],
+        "taskmaster3-test": [row.target for row in tm3_test],
+        "imagine-test": [row.target for row in imagine_test],
+    }
+    evaluation_target_panels: dict[str, set[str]] = {}
+    if data_version == 3:
+        turk_uncorrected_rows = turk_dialogue_rows(
+            uncorrected_turk_dialogue_path(raw_dir).read_text(encoding="utf-8"), "", set()
+        )
+        turk_corrected_eval_rows = turk_corrected_rows(
+            corrected_turk_test_text(raw_dir / "vertanen-aac" / "turk.zip"), training_texts=set()
+        )
+        tm1_cai_eval_rows = tm1_cai_rows_from_files(
+            raw_dir / "taskmaster1" / "self-dialogs.json", raw_dir / "taskmaster1" / "test.csv", set()
+        )
+        evaluation_panel_targets.update(
+            {
+                "turk-uncorrected": [row["messages"][-1]["content"] for row in turk_uncorrected_rows],
+                "turk-corrected": [row["messages"][-1]["content"] for row in turk_corrected_eval_rows],
+                "tm1-cai": [row["messages"][-1]["content"] for row in tm1_cai_eval_rows],
+            }
+        )
+        for panel, targets in evaluation_panel_targets.items():
+            for target in targets:
+                add_evaluation_target(evaluation_target_panels, panel, target)
 
     pools: dict[str, list[V2Seed]] = {}
     tm2_dialogues = []
@@ -785,6 +939,7 @@ def build_v2(
     typo_lookup = likely_typo_index(prepared_pools) if data_version == 3 and V3_TYPO_FILTER else {}
     typo_dropped_rows = []
     v3_dropped_rows = []
+    evaluation_overlap_dropped = []
     for source, rows in sorted(prepared_pools.items()):
         quality, examples = prepared_quality[source]
         if data_version == 3:
@@ -807,6 +962,18 @@ def build_v2(
                 and not any(normalize_words(text) in forbidden_aac_test_texts for _, text in row.history)
             ]
         quality["aac_test_exact_rows_dropped"] = before_test_filter - len(rows)
+        if data_version == 3:
+            rows, overlap_counts, overlap_examples, overlap_dropped = filter_evaluation_target_overlap(
+                rows, evaluation_target_panels
+            )
+            evaluation_overlap_dropped.extend(overlap_dropped)
+            v3_dropped_rows.extend((row, ["evaluation_target_exact_overlap"]) for row, _panels in overlap_dropped)
+            overlap_rows = int(overlap_counts.get("rows_dropped", 0))
+            v3_counts["evaluation_target_exact_overlap_rows_dropped"] = overlap_rows
+            v3_counts["rows_dropped"] = int(v3_counts.get("rows_dropped", 0)) + overlap_rows
+            v3_counts["after"] = len(rows)
+            if overlap_examples:
+                examples["drop_evaluation_target_exact_overlap"] = overlap_examples
         if source in SERVICE_SOURCES:
             rows = cap_agent_rows(rows, seed, source)
         if source == "multidogo":
@@ -899,53 +1066,12 @@ def build_v2(
     token_variants, token_index = unique_token_sets(training_texts)
 
     # Evaluation panels use the unchanged writer-side, whole-turn construction from version one.
-    legacy_counters: defaultdict[str, int] = defaultdict(int)
-    _tm2_train_unused, tm2_dev = rows_for_tm2(raw_dir, tm2_license, dev_scenarios, legacy_counters)
-    dev_ids = json.loads((Path(__file__).with_name("dev_panel_v1_ids.json")).read_text(encoding="utf-8"))
-    dev_by_key = {row.key: row for row in tm2_dev}
-    missing = [key for key in dev_ids if key not in dev_by_key]
-    if missing:
-        raise RuntimeError(f"dev panel rows missing from Taskmaster-2: {missing[:3]}")
-    dev_selected = [dev_by_key[key] for key in dev_ids]
     dev_rows = [
         row_object(row, row.letters, "clean", f"{row.key}-clean", "dev", wording, near)
         for row, wording, near in label_test_rows(dev_selected, training_texts, token_variants, token_index)
     ]
     dev_info = write_rows(processed / "dev.jsonl", dev_rows)
-
-    tm1_license = source_license(lock, "taskmaster1")
-    with open(raw_dir / "taskmaster1" / "test.csv", encoding="utf-8") as handle:
-        test_ids = {line.strip().rstrip(",") for line in handle if line.strip()}
-    tm1_test = collect_rows(
-        (
-            dialogue
-            for dialogue in iter_taskmaster_file(
-                raw_dir / "taskmaster1" / "self-dialogs.json", "taskmaster1", tm1_license
-            )
-            if dialogue.dialogue_id in test_ids
-        ),
-        PREFIXES["taskmaster1"],
-        "test",
-        legacy_counters,
-    )
-    tm3_license = source_license(lock, "taskmaster3")
-    tm3_dialogues = []
-    for shard in sorted((raw_dir / "taskmaster3").glob("data_*.json")):
-        tm3_dialogues.extend(iter_taskmaster_file(shard, "taskmaster3", tm3_license))
-    tm3_selected = select_tm3_dialogues(tm3_dialogues, seed)
-    tm3_test = collect_rows(
-        (dialogue for dialogue in tm3_dialogues if dialogue.dialogue_id in tm3_selected),
-        PREFIXES["taskmaster3"],
-        "test",
-        legacy_counters,
-    )
-    imagine_test = collect_rows(
-        iter_imagine(raw_dir / "imagine" / "sent_test_aac.txt", source_license(lock, "imagine"), "test"),
-        PREFIXES["imagine-test"],
-        "test",
-        legacy_counters,
-        source_label="imagine",
-    )
+    panel_wording_counts = {"dev": dict(sorted(Counter(row["meta"]["wording"] for row in dev_rows).items()))}
 
     panel_infos = {"dev": dev_info}
     base_test_rows = []
@@ -961,6 +1087,7 @@ def build_v2(
             for row, wording, near in labelled
         ]
         labels_before_after.update(wording for _, wording, _ in labelled)
+        panel_wording_counts[panel] = dict(sorted(Counter(row["meta"]["wording"] for row in output_rows).items()))
         panel_infos[panel] = write_rows(processed / f"{panel}.jsonl", output_rows)
         base_test_rows.extend((row, wording, near, panel) for row, wording, near in labelled)
     noisy_infos = {}
@@ -974,25 +1101,56 @@ def build_v2(
                 )
             )
         noisy_infos[f"test-noisy-{suffix}"] = write_rows(processed / f"test-noisy-{suffix}.jsonl", noisy_rows)
+        panel_wording_counts[f"test-noisy-{suffix}"] = dict(
+            sorted(Counter(row["meta"]["wording"] for row in noisy_rows).items())
+        )
 
     train_texts = {normalize_words(row["messages"][-1]["content"]) for row in train_rows}
-    aac_train_texts = {
-        normalize_words(row.target)
-        for source in ("aac-turk", "aac-comm2", "aac-imagine")
-        for row in pools.get(source, [])
-    }
-    contamination_checks = {
-        "turk_test_target_overlap_in_training": len(turk_test_texts & train_texts),
-        "turk_test_target_overlap_in_aac_training": len(turk_test_texts & aac_train_texts),
-        "imagine_test_target_overlap_in_training": len(imagine_test_texts & train_texts),
-        "imagine_test_target_overlap_in_aac_training": len(imagine_test_texts & aac_train_texts),
-    }
+    if data_version == 3:
+        contamination_checks = emitted_panel_contamination_checks(train_rows, evaluation_panel_targets)
+    else:
+        aac_train_texts = {
+            normalize_words(row.target)
+            for source in ("aac-turk", "aac-comm2", "aac-imagine")
+            for row in pools.get(source, [])
+        }
+        contamination_checks = {
+            "turk_test_target_overlap_in_training": len(turk_test_texts & train_texts),
+            "turk_test_target_overlap_in_aac_training": len(turk_test_texts & aac_train_texts),
+            "imagine_test_target_overlap_in_training": len(imagine_test_texts & train_texts),
+            "imagine_test_target_overlap_in_aac_training": len(imagine_test_texts & aac_train_texts),
+        }
     train_dialogues = {(row.scenario_group, row.dialogue_id) for row in mixture if row.source == "taskmaster2"}
     dev_dialogues = {(row.scenario_group, row.dialogue_id) for row in tm2_dev}
     dialogue_disjointness = {
         "dev_tm2_shared_dialogues": len(train_dialogues & dev_dialogues),
         "taskmaster1_train_rows": sum(1 for row in mixture if row.source == "taskmaster1"),
     }
+    evaluation_overlap = {}
+    if data_version == 3:
+        overlap_by_source: Counter = Counter()
+        overlap_by_panel: Counter = Counter()
+        for row, panels in evaluation_overlap_dropped:
+            overlap_by_source[row.source] += 1
+            for panel in panels:
+                overlap_by_panel[panel] += 1
+        evaluation_overlap = {
+            "rule": "drop exact normalized evaluation targets at 4 or more words, or at 2 or more words without context",
+            "normalized_target_count": len(evaluation_target_panels),
+            "panel_target_rows": {panel: len(targets) for panel, targets in sorted(evaluation_panel_targets.items())},
+            "panel_unique_normalized_targets": {
+                panel: len({normalize_words(target) for target in targets})
+                for panel, targets in sorted(evaluation_panel_targets.items())
+            },
+            "rows_dropped": len(evaluation_overlap_dropped),
+            "rows_dropped_by_source": dict(sorted(overlap_by_source.items())),
+            "rows_dropped_by_panel": dict(sorted(overlap_by_panel.items())),
+            "panel_drop_note": "a row matching several panels is counted once in total and once in each matching panel",
+            "remaining_exact_train_target_overlap_rows": {
+                panel: exact_overlap_bucket_counts(targets, train_texts)
+                for panel, targets in sorted(evaluation_panel_targets.items())
+            },
+        }
 
     outputs = {"train": train_info, "general-sd": generated["info"], **panel_infos, **noisy_infos}
     form_counts = Counter(row["meta"]["noise"] for row in train_rows)
@@ -1106,6 +1264,8 @@ def build_v2(
     }
     if data_version == 3:
         manifest["data_version"] = 3
+        manifest["evaluation_target_overlap"] = evaluation_overlap
+        manifest["test_wording_counts_by_panel"] = panel_wording_counts
         manifest["v3"] = {**v3_summary, "rendering": rendering_stats}
     payload = (json.dumps(manifest, ensure_ascii=False, sort_keys=True, indent=2) + "\n").encode("utf-8")
     (processed / "manifest.json").write_bytes(payload)

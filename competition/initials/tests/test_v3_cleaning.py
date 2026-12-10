@@ -7,6 +7,8 @@ from competition.initials.data.build import SLUR_TERMS
 from competition.initials.data.build_v2 import V2Seed, count_noise_can_change, training_rows_v3
 from competition.initials.data.v3_cleaning import (
     capped_word_slots,
+    evaluation_overlap_panels,
+    filter_evaluation_target_overlap,
     filter_v3_rows,
     likely_typo_index,
     repair_text,
@@ -359,6 +361,38 @@ class V3CleaningTest(unittest.TestCase):
         self.assertFalse(turn_zero_reaction(row("Yes, please.", source="aac-imagine")))
         self.assertFalse(turn_zero_reaction(row("No, thank you.", source="aac-comm2")))
         self.assertFalse(turn_zero_reaction(row("No way.", source="aac-turk")))
+
+    def test_evaluation_overlap_rule_by_words_and_context(self):
+        targets = {
+            "can you meet me at the coffeeshop": {"imagine-test"},
+            "yes please": {"taskmaster1-test"},
+            "sure": {"taskmaster3-test"},
+        }
+        long_contextual = row("Can you meet me at the coffeeshop?", (("A", "Where should we go?"),))
+        long_turn_zero = row("Can you meet me at the coffeeshop?")
+        short_contextual = row("Yes, please.", (("A", "Would you like coffee?"),))
+        short_turn_zero = row("Yes, please.")
+        one_word_turn_zero = row("Sure.")
+        self.assertEqual(("imagine-test",), evaluation_overlap_panels(long_contextual, targets))
+        self.assertEqual(("imagine-test",), evaluation_overlap_panels(long_turn_zero, targets))
+        self.assertEqual((), evaluation_overlap_panels(short_contextual, targets))
+        self.assertEqual(("taskmaster1-test",), evaluation_overlap_panels(short_turn_zero, targets))
+        self.assertEqual((), evaluation_overlap_panels(one_word_turn_zero, targets))
+
+    def test_evaluation_overlap_filter_counts_panels_without_double_counting_rows(self):
+        targets = {"i m not sure": {"turk-corrected", "turk-uncorrected"}, "yes please": {"taskmaster1-test"}}
+        rows = [
+            row("I'm not sure.", key="g-t00"),
+            row("Yes, please.", key="g-t01"),
+            row("Yes, please.", (("A", "Coffee?"),), key="g-t02"),
+        ]
+        kept, counts, examples, dropped = filter_evaluation_target_overlap(rows, targets)
+        self.assertEqual([rows[2]], kept)
+        self.assertEqual(3, counts["before"])
+        self.assertEqual(2, counts["rows_dropped"])
+        self.assertEqual(1, counts["after"])
+        self.assertEqual(("turk-corrected", "turk-uncorrected"), dropped[0][1])
+        self.assertEqual(["turk-corrected", "turk-uncorrected"], examples[0]["panels"])
 
     def test_typo_index_and_exemption(self):
         frequent = [row("correct") for _ in range(100)]
