@@ -8,7 +8,13 @@ from pathlib import Path
 from competition.initials.data.build import generated_split_files
 from competition.initials.evaluation.jsonl import read_jsonl, write_jsonl
 from competition.initials.evaluation.mock_server import Handler, MockState
-from competition.initials.scripts.self_distill import distill, evaluate_candidate, selectable, stratified_split
+from competition.initials.scripts.self_distill import (
+    distill,
+    evaluate_candidate,
+    selectable,
+    stratified_split,
+    verification_summary,
+)
 
 
 class DistillHandler(Handler):
@@ -425,6 +431,48 @@ class SelfDistillTest(unittest.TestCase):
                 self.assertEqual(candidate["reason"], reason)
                 self.assertEqual(candidate["correct"], correct)
                 self.assertFalse(selectable(candidate, "gsm8k"))
+
+    def test_mixed_verification_checks_only_rows_that_declare_checks(self):
+        plain = {
+            "id": "ip1",
+            "messages": [{"role": "user", "content": "What does VPN mean?"}],
+            "meta": {"prompt_kind": "acronym"},
+        }
+        constrained = {
+            "id": "ip2",
+            "messages": [{"role": "user", "content": "Answer without commas."}],
+            "checks": [{"type": "punctuation:no_comma"}],
+            "meta": {"prompt_kind": "constraint"},
+        }
+        renderer = LengthRenderer()
+        plain_candidate = evaluate_candidate(plain, "greedy", "a normal answer", "stop", renderer, 1024, {}, "mixed")
+        self.assertTrue(selectable(plain_candidate, "mixed"))
+        constrained_candidate = evaluate_candidate(
+            constrained, "greedy", "a bad, answer", "stop", renderer, 1024, {}, "mixed"
+        )
+        self.assertFalse(selectable(constrained_candidate, "mixed"))
+
+    def test_mixed_verification_summary_counts_unchecked_prompts(self):
+        detail = {
+            "checks": [],
+            "candidates": [
+                {
+                    "name": "greedy",
+                    "drop_reason": None,
+                    "scored": True,
+                    "rendered_tokens": 20,
+                    "constraints": {},
+                    "correct": False,
+                    "selected": True,
+                }
+            ],
+        }
+        rows = [{"id": "ip1", "meta": {"verification": detail}}]
+        summary = verification_summary(rows, [], 1, 0.7, mode="mixed")
+        self.assertEqual("mixed", summary["mode"])
+        self.assertEqual(1, summary["unchecked_prompts"])
+        self.assertEqual(0, summary["constraint_checked_candidates"])
+        self.assertEqual(1, summary["passing_candidates"])
 
     def test_stratified_split_is_deterministic_and_keeps_source_order(self):
         rows = []

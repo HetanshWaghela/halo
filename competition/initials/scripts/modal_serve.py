@@ -600,8 +600,8 @@ def parse_panels(value: str | list[str]) -> list[str]:
 
 def parse_pool(value: str) -> str:
     pool = value.strip()
-    if pool not in {"general", "constraint", "gsm8k"}:
-        raise ValueError("pool must be general, constraint or gsm8k")
+    if pool not in {"general", "constraint", "gsm8k", "instruction"}:
+        raise ValueError("pool must be general, constraint, gsm8k or instruction")
     return pool
 
 
@@ -1255,6 +1255,18 @@ def constraint_prompts_command(output_dir: Path) -> list[str]:
     ]
 
 
+def instruction_prompts_command(output_dir: Path) -> list[str]:
+    return [
+        "python",
+        "-m",
+        "competition.initials.data.instruction_replay",
+        "--cache",
+        str(DATA_CACHE),
+        "--output-dir",
+        str(output_dir),
+    ]
+
+
 def gsm8k_prompts_command(output_dir: Path) -> list[str]:
     return [
         "python",
@@ -1292,6 +1304,8 @@ def self_distill_command(input_path: Path, output_dir: Path, endpoint: str, pool
     pool = parse_pool(pool)
     if pool in {"constraint", "gsm8k"}:
         command += ["--samples", "4", "--temperature", "0.7", "--verify", pool]
+    elif pool == "instruction":
+        command += ["--samples", "4", "--temperature", "0.7", "--verify", "mixed"]
     return command
 
 
@@ -1949,9 +1963,10 @@ def distill(run_name: str, commit: str, digest: str, pool: str = "general") -> d
     print(f"results={output_dir}", flush=True)
     try:
         rebuild_data(output_dir / "setup")
-        require_success(
-            run_logged(distill_prompts_command(output_dir), output_dir / "distill-prompts"), "distill prompts"
-        )
+        if pool != "instruction":
+            require_success(
+                run_logged(distill_prompts_command(output_dir), output_dir / "distill-prompts"), "distill prompts"
+            )
         input_path = output_dir / "distill-prompts.jsonl"
         if pool == "constraint":
             require_success(
@@ -1959,6 +1974,12 @@ def distill(run_name: str, commit: str, digest: str, pool: str = "general") -> d
                 "constraint prompts",
             )
             input_path = output_dir / "constraint-prompts.jsonl"
+        elif pool == "instruction":
+            require_success(
+                run_logged(instruction_prompts_command(output_dir), output_dir / "instruction-prompts"),
+                "instruction prompts",
+            )
+            input_path = output_dir / "instruction-prompts.jsonl"
         elif pool == "gsm8k":
             require_success(
                 run_logged(gsm8k_prompts_command(output_dir), output_dir / "gsm8k-prompts"),
@@ -1970,7 +1991,9 @@ def distill(run_name: str, commit: str, digest: str, pool: str = "general") -> d
                 run_logged(self_distill_command(input_path, output_dir, endpoint, pool), output_dir / "self-distill"),
                 "self distill",
             )
-        stem = {"constraint": "general-cf", "gsm8k": "general-math"}.get(pool, "general-sd")
+        stem = {"constraint": "general-cf", "gsm8k": "general-math", "instruction": "general-ip"}.get(
+            pool, "general-sd"
+        )
         manifest = json.loads((output_dir / f"{stem}.manifest.json").read_text(encoding="utf-8"))
         billed = math.ceil(time.time() - start)
         document: dict[str, Any] = {

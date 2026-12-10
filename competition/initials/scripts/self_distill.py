@@ -27,6 +27,7 @@ BATCH_SIZE = 256
 SAMPLES = 0
 TEMPERATURE = 0.7
 VERIFY = "none"
+VERIFY_MODES = {"none", "constraint", "gsm8k", "mixed"}
 THINKING_RE = re.compile(r"<\|think\|>|<\|channel>thought|<channel\|>|</?think>", re.IGNORECASE)
 
 
@@ -35,6 +36,8 @@ def output_stem(verify: str) -> str:
         return "general-cf"
     if verify == "gsm8k":
         return "general-math"
+    if verify == "mixed":
+        return "general-ip"
     return "general-sd"
 
 
@@ -268,7 +271,12 @@ def evaluate_candidate(
     verify: str,
 ) -> dict[str, Any]:
     basic_reason = response_drop_reason(answer, finish_reason)
-    results = constraint_results(answer, prompt["checks"]) if verify == "constraint" and basic_reason is None else {}
+    checks = prompt.get("checks") if isinstance(prompt.get("checks"), list) else []
+    results = (
+        constraint_results(answer, checks)
+        if verify in {"constraint", "mixed"} and checks and basic_reason is None
+        else {}
+    )
     correct = False
     if verify == "gsm8k" and basic_reason is None:
         correct = score_answer(answer, str(prompt["answer"]), str(prompt["scoring"]), prompt)
@@ -300,6 +308,8 @@ def selectable(candidate: dict[str, Any], verify: str) -> bool:
         return False
     if verify == "constraint":
         return bool(candidate["constraints_passed"])
+    if verify == "mixed":
+        return bool(candidate["constraints_passed"] or not candidate["constraint_results"])
     if verify == "gsm8k":
         return bool(candidate["correct"])
     return True
@@ -345,19 +355,19 @@ def gsm8k_verification_detail(
     }
 
 
-def unselected_reason(candidates: list[dict[str, Any]], verify: str) -> str:
+def unselected_reason(prompt: dict[str, Any], candidates: list[dict[str, Any]], verify: str) -> str:
     reasons = [str(candidate["reason"]) for candidate in candidates if candidate["reason"] is not None]
     if len(reasons) == len(candidates) and reasons:
         return reasons[0]
-    if verify == "constraint":
-        return "constraint_failed"
     if verify == "gsm8k":
         return "incorrect_answer"
+    if verify in {"constraint", "mixed"} and isinstance(prompt.get("checks"), list) and prompt["checks"]:
+        return "constraint_failed"
     return "empty_answer"
 
 
 def verification_summary(
-    rows: list[dict[str, Any]], drops: list[dict[str, Any]], samples: int, temperature: float
+    rows: list[dict[str, Any]], drops: list[dict[str, Any]], samples: int, temperature: float, mode: str = "constraint"
 ) -> dict[str, Any]:
     details = []
     for row in rows:
@@ -379,10 +389,15 @@ def verification_summary(
     candidates = 0
     scored = 0
     passing = 0
+    checked_candidates = 0
+    unchecked_prompts = 0
     for detail in details:
-        family_prompts.update(str(check["type"]) for check in detail["checks"])
+        checks = detail["checks"]
+        family_prompts.update(str(check["type"]) for check in checks)
+        unchecked_prompts += int(not checks)
         for candidate in detail["candidates"]:
             candidates += 1
+            checked_candidates += int(bool(checks))
             if candidate["drop_reason"] is not None:
                 candidate_drops[str(candidate["drop_reason"])] += 1
             if candidate["scored"]:
@@ -390,7 +405,7 @@ def verification_summary(
                 for family, passed in candidate["constraints"].items():
                     family_answers[str(family)] += 1
                     family_passing[str(family)] += int(bool(passed))
-            constraints_passed = bool(candidate["constraints"]) and all(candidate["constraints"].values())
+            constraints_passed = not checks or all(candidate["constraints"].values())
             if candidate["drop_reason"] is None and constraints_passed:
                 passing += 1
             if candidate["selected"]:
@@ -407,10 +422,12 @@ def verification_summary(
             "pass_rate": (passed / answers) if answers else 0.0,
         }
     return {
-        "mode": "constraint",
+        "mode": mode,
         "samples_per_prompt": samples,
         "sample_temperature": temperature,
         "candidates": candidates,
+        "constraint_checked_candidates": checked_candidates,
+        "unchecked_prompts": unchecked_prompts,
         "candidates_scored": scored,
         "passing_candidates": passing,
         "candidate_drops": dict(sorted(candidate_drops.items())),
@@ -502,12 +519,12 @@ def distill(
     renderer: Any = None,
     client: Any = None,
 ) -> dict[str, Any]:
-    if verify not in {"none", "constraint", "gsm8k"}:
-        raise ValueError("verify must be none, constraint or gsm8k")
+    if verify not in VERIFY_MODES:
+        raise ValueError("verify must be none, constraint, gsm8k or mixed")
     if samples < 0:
         raise ValueError("samples must be non-negative")
-    if samples and verify not in {"constraint", "gsm8k"}:
-        raise ValueError("samples require constraint or gsm8k verification")
+    if samples and verify not in {"constraint", "gsm8k", "mixed"}:
+        raise ValueError("samples require constraint, gsm8k or mixed verification")
     if verify == "gsm8k" and not samples:
         raise ValueError("gsm8k verification requires at least one sample")
     prompts = read_jsonl(input_path)
@@ -518,7 +535,7 @@ def distill(
             prompt,
             input_path,
             index,
-            require_checks=verify == "constraint",
+            require_checks=verify == "constraint" or (verify == "mixed" and bool(prompt.get("checks"))),
             require_answer=verify == "gsm8k",
         )
     prompt_ids = [str(prompt["id"]) for prompt in prompts]
@@ -588,6 +605,10 @@ def distill(
             verification = None
             if verify == "constraint":
                 verification = verification_detail(prompt["checks"], candidates, selected)
+            elif verify == "mixed":
+                checks = prompt.get("checks") if isinstance(prompt.get("checks"), list) else []
+                verification = verification_detail(checks, candidates, selected)
+                verification["prompt_kind"] = str((prompt.get("meta") or {}).get("prompt_kind", "unverified"))
             elif verify == "gsm8k":
                 verification = gsm8k_verification_detail(prompt, candidates, selected)
             if selected is not None:
@@ -597,7 +618,7 @@ def distill(
                 batch_rows.append(row)
                 output_by_id[str(prompt["id"])] = row
             else:
-                reason = unselected_reason(candidates, verify)
+                reason = unselected_reason(prompt, candidates, verify)
                 drop = {"id": str(prompt["id"]), "source": str(prompt["source"]), "reason": reason}
                 if verification is not None:
                     drop["verification"] = verification
@@ -663,13 +684,13 @@ def distill(
             "splits": split_infos,
         },
     }
-    if verify in {"constraint", "gsm8k"}:
+    if verify in {"constraint", "gsm8k", "mixed"}:
         manifest["output_stem"] = stem
         manifest["settings"]["samples"] = samples
         manifest["settings"]["sample_temperature"] = temperature
         manifest["settings"]["verify"] = verify
-        if verify == "constraint":
-            manifest["verification"] = verification_summary(rows, drops, samples, temperature)
+        if verify in {"constraint", "mixed"}:
+            manifest["verification"] = verification_summary(rows, drops, samples, temperature, mode=verify)
         else:
             manifest["verification"] = gsm8k_verification_summary(rows, drops, samples, temperature)
     write_json(output_dir / f"{stem}.manifest.json", manifest)
@@ -692,12 +713,12 @@ def main() -> None:
     parser.add_argument("--max-items", type=int)
     parser.add_argument("--samples", type=int, default=SAMPLES)
     parser.add_argument("--temperature", type=float, default=TEMPERATURE)
-    parser.add_argument("--verify", choices=("none", "constraint", "gsm8k"), default=VERIFY)
+    parser.add_argument("--verify", choices=tuple(sorted(VERIFY_MODES)), default=VERIFY)
     args = parser.parse_args()
     if not args.endpoint:
         parser.error("set VLLM_SERVER_URL or pass --endpoint")
-    if args.samples and args.verify not in {"constraint", "gsm8k"}:
-        parser.error("--samples requires --verify constraint or --verify gsm8k")
+    if args.samples and args.verify not in {"constraint", "gsm8k", "mixed"}:
+        parser.error("--samples requires --verify constraint, --verify gsm8k or --verify mixed")
     if args.verify == "gsm8k" and not args.samples:
         parser.error("--verify gsm8k requires --samples")
     manifest = distill(
