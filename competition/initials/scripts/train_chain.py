@@ -16,6 +16,8 @@ from typing import Any
 
 import yaml
 
+from competition.initials.data.tail_assembler import row_class, validate_layout
+
 MODEL_NAME = "nvidia/NVIDIA-Nemotron-3.5-Bolt-E2B-BF16"
 MODEL_REVISION = "a72c56a64fbff24246ca8ffb44e7e445c1d08631"
 ADAPTER_WEIGHT_NAMES = ("adapter_model.safetensors", "adapter_model.bin")
@@ -316,19 +318,67 @@ def validate_tail_recipe(recipe: dict[str, Any], path: Path) -> None:
         "lr_scheduler_type": "cosine",
         "warmup_steps": 32,
         "max_steps": 1024,
-        "learning_rate": 1.5e-5,
+        "learning_rate": 3.5e-5,
         "save_strategy": "steps",
         "save_steps": 512,
+        "train_sampling_strategy": "sequential",
+        "max_length": 1024,
     }
     wrong = {key: (recipe.get(key), value) for key, value in required.items() if recipe.get(key) != value}
     if wrong:
-        raise ChainError(f"tail recipe does not match the plan-v3 tail contract at {path}: {wrong}")
+        raise ChainError(f"tail recipe does not match the round-10 tail contract at {path}: {wrong}")
     if "num_train_epochs" in recipe:
         raise ChainError("tail recipe must use max_steps for one pass, not num_train_epochs")
     if recipe.get("resume_from_checkpoint"):
         raise ChainError("tail recipe must not resume a checkpoint: the tail starts a fresh optimizer and schedule")
     if recipe.get("per_device_train_batch_size") != 8 or recipe.get("gradient_accumulation_steps") != 2:
         raise ChainError("tail recipe must use batch 8 with accumulation 2")
+    datasets = recipe.get("dataset")
+    if not isinstance(datasets, list) or len(datasets) != 1 or not all(isinstance(item, str) for item in datasets):
+        raise ChainError("tail recipe must use exactly one assembled tail.jsonl dataset")
+
+
+def validate_tail_data(recipe: dict[str, Any]) -> dict[str, Any]:
+    datasets = recipe.get("dataset")
+    if not isinstance(datasets, list) or len(datasets) != 1:
+        raise ChainError("tail recipe must use exactly one assembled tail.jsonl dataset")
+    path = Path(datasets[0])
+    rows = []
+    try:
+        with path.open(encoding="utf-8") as handle:
+            for line_number, line in enumerate(handle, 1):
+                if not line.strip():
+                    continue
+                try:
+                    row = json.loads(line)
+                except json.JSONDecodeError as error:
+                    raise ChainError(f"tail data {path}:{line_number} is not valid JSONL: {error}") from error
+                if not isinstance(row, dict):
+                    raise ChainError(f"tail data {path}:{line_number} is not a JSON object")
+                rows.append(row)
+    except FileNotFoundError as error:
+        raise ChainError(f"tail data file is missing before training: {path}") from error
+    counts = {"typing": 0, "replay": 0}
+    for row in rows:
+        kind = row_class(row)
+        counts[kind] = counts.get(kind, 0) + 1
+    expected = {"rows": 16_384, "typing": 14_336, "replay": 2_048}
+    actual = {"rows": len(rows), **counts}
+    if actual != expected:
+        raise ChainError(f"tail data does not match the round-10 row contract: expected {expected}, got {actual}")
+    try:
+        layout = validate_layout(rows, microbatch_size=8, accumulation_microbatches=2, replay_per_update=2)
+    except ValueError as error:
+        raise ChainError(f"tail data layout is invalid: {error}") from error
+    if not layout["valid"]:
+        raise ChainError(f"tail data is not in the 8 typing then 6 typing plus 2 replay layout: {layout['failures'][:3]}")
+    return {
+        "rows": len(rows),
+        "typing_rows": counts["typing"],
+        "replay_rows": counts["replay"],
+        "updates": layout["updates"],
+        "layout_valid": True,
+    }
 
 
 def validate_recipe_adapter_compatibility(recipe: dict[str, Any], metadata: AdapterMetadata) -> None:
@@ -647,7 +697,9 @@ def run_chain(args: argparse.Namespace, runner=default_runner) -> dict[str, obje
         tail_data_initial = None
         if tail_recipe is not None:
             tail_data_initial = verify_ordered_data(tail_recipe, args.tail_recipe, label="tail", require_pin=True)
+            tail_data_initial["round10_shape"] = validate_tail_data(tail_recipe)
             receipt["verification"]["data"]["tail"] = tail_data_initial
+            receipt["verification"]["checks"].append("tail_data_rows_and_sequential_layout")
 
         parent_source: Path
         if args.mode in {"chain", "parent"}:

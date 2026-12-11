@@ -117,9 +117,10 @@ def tail_recipe(datasets: list[str], output_dir: Path) -> dict:
         {
             "train_on_last_assistant_only": True,
             "max_steps": 1024,
-            "learning_rate": 1.5e-5,
+            "learning_rate": 3.5e-5,
             "warmup_steps": 32,
             "save_steps": 512,
+            "train_sampling_strategy": "sequential",
         }
     )
     return recipe
@@ -158,13 +159,37 @@ def make_parent_fixture(root: Path) -> tuple[Path, Path]:
     return recipe, processed
 
 
+def write_round10_tail(path: Path) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("w", encoding="utf-8") as handle:
+        for update in range(1024):
+            for index in range(14):
+                row = {
+                    "id": f"typing-{update}-{index}",
+                    "messages": [
+                        {"role": "user", "content": "Letters: h i\n\nhi"},
+                        {"role": "assistant", "content": "hi"},
+                    ],
+                    "meta": {"split": "train", "letters": "h i"},
+                }
+                handle.write(json.dumps(row) + "\n")
+            for index in range(2):
+                row = {
+                    "id": f"replay-{update}-{index}",
+                    "messages": [
+                        {"role": "user", "content": "Write a note."},
+                        {"role": "assistant", "content": "A note."},
+                    ],
+                    "meta": {"split": "train", "panel": "general", "distilled": True},
+                }
+                handle.write(json.dumps(row) + "\n")
+
+
 def make_tail_fixture(root: Path) -> Path:
-    typing = root / "tail-data" / "tail-typing.jsonl"
-    replay = root / "tail-data" / "tail-replay.jsonl"
-    write_jsonl(typing, 2)
-    write_jsonl(replay)
+    tail = root / "tail-data" / "tail.jsonl"
+    write_round10_tail(tail)
     recipe = root / "tail.yaml"
-    write_recipe(recipe, tail_recipe([str(typing), str(replay)], root / "unused-tail-output"))
+    write_recipe(recipe, tail_recipe([str(tail)], root / "unused-tail-output"))
     pin_recipe_data(recipe)
     return recipe
 
@@ -358,13 +383,18 @@ class TrainChainTest(unittest.TestCase):
                 receipt["adapters"]["parent"]["weights_sha256"],
             )
 
+    def test_round10_instruction_tail_recipe_passes_the_chain_contract(self):
+        recipe_path = ROOT / "competition" / "initials" / "recipes" / "initials-v3-instruction-tail.yaml"
+        recipe = yaml.safe_load(recipe_path.read_text(encoding="utf-8"))
+        validate_tail_recipe(recipe, recipe_path)
+
     def test_tail_contract_validation_rejects_wrong_schedule_and_epochs(self):
         with temporary_directory() as directory:
             root = Path(directory)
             tail = make_tail_fixture(root)
             recipe = yaml.safe_load(tail.read_text(encoding="utf-8"))
             recipe["learning_rate"] = 2e-5
-            with self.assertRaisesRegex(ChainError, "plan-v3 tail contract"):
+            with self.assertRaisesRegex(ChainError, "round-10 tail contract"):
                 validate_tail_recipe(recipe, tail)
             recipe = yaml.safe_load(tail.read_text(encoding="utf-8"))
             recipe["num_train_epochs"] = 1
