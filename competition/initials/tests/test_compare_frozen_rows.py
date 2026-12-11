@@ -5,7 +5,9 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from competition.initials.evaluation.run import BASE_MODEL_NAME
+from competition.initials.evaluation.jsonl import write_jsonl
+from competition.initials.evaluation.run import BASE_MODEL_NAME, load_rows
+from competition.initials.evaluation.scoring import score_item
 from competition.initials.scripts.compare_frozen_rows import (
     PANEL_ORDER,
     REPEAT_SEEDS,
@@ -74,8 +76,10 @@ class CompareFrozenRowsTest(unittest.TestCase):
             means = document["tables"]["means"]["all_equal_weight"]
             self.assertGreater(means["tail_rate"], means["plain_base_rate"])
             self.assertEqual(0, document["validation"]["tail_visible_score_recheck"]["rows_recomputed"])
-            self.assertEqual(18, document["validation"]["tail_visible_score_recheck"]["files_without_scored_items"])
-            self.assertEqual(36, document["validation"]["base_visible_score_recheck"]["files_without_scored_items"])
+            self.assertEqual(18, document["validation"]["tail_visible_score_recheck"]["panels_without_scored_items"])
+            self.assertEqual(36, document["validation"]["base_visible_score_recheck"]["panels_without_scored_items"])
+            self.assertIn("18 panels had no scored-items.jsonl", document["markdown"])
+            self.assertIn("36 panels had no scored-items.jsonl", document["markdown"])
 
     def test_cli_writes_markdown_and_json(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -100,6 +104,34 @@ class CompareFrozenRowsTest(unittest.TestCase):
             document = json.loads((output / "frozen-comparison.json").read_text(encoding="utf-8"))
             self.assertIn("ALL-EQUAL-WEIGHT", markdown)
             self.assertEqual(markdown, document["markdown"])
+
+    def test_row_level_recheck_mismatch_is_rejected(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            tail_root = root / "tail"
+            base_root = root / "base"
+            write_rows(tail_root, TAIL_MODEL, ("plain",), 100)
+            write_rows(base_root, BASE_MODEL_NAME, ("plain", "instructed"), 40)
+            contract = frozen_panel_contract()["dev"]
+            input_row = load_rows(contract["path"])[0]
+            ranked = [{"text": input_row["target"]}]
+            wrong_scores = dict(score_item(input_row["target"], ranked))
+            wrong_scores["exact_words@1"] = not wrong_scores["exact_words@1"]
+            summary_path = tail_root / "plain" / "seed-42" / "dev" / "summary.json"
+            write_jsonl(
+                summary_path.parent / "scored-items.jsonl",
+                [
+                    {
+                        "id": input_row["id"],
+                        "letters": input_row["letters"],
+                        "decode": {"mode": "filter"},
+                        "ranked": ranked,
+                        "scores": wrong_scores,
+                    }
+                ],
+            )
+            with self.assertRaisesRegex(ValueError, "row-level visible score recheck"):
+                build_comparison(tail_root, base_root)
 
     def test_wrong_input_hash_is_rejected(self):
         with tempfile.TemporaryDirectory() as directory:

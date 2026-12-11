@@ -1,7 +1,7 @@
 {
   "alternatives": {
     "seed42_only": {
-      "cap_cost_usd": 2.15,
+      "cap_cost_usd": 2.717,
       "expected_cost_usd_range": [
         1.58,
         1.75
@@ -16,10 +16,12 @@
       ],
       "grid": "competition/initials/evaluation/grids/evalprep-tail-u-filter128-seed42.grid.json",
       "hard_cap_minutes": 30,
+      "modal_timeout_minutes": 38,
+      "worst_case_cost_usd": 2.717,
       "launch_line": "cd /Users/Hetansh/halo-comp/research-r10/eval-prep/repo && RUN_NAME=\"r10-evalprep-tail-u-filter128-s42-$(date -u +%Y%m%dT%H%M%SZ)\" && mkdir -p /Users/Hetansh/halo-comp/research-r10/eval-prep/out && /Users/Hetansh/halo-comp/bin/modal_guarded.sh \"/Users/Hetansh/halo-comp/research-r10/eval-prep/out/${RUN_NAME}.log\" run --detach competition/initials/scripts/modal_serve.py --mode grid --grid competition/initials/evaluation/grids/evalprep-tail-u-filter128-seed42.grid.json --run-name \"$RUN_NAME\" --hard-cap-minutes 30"
     },
     "seeds42_and_17_same_warm_container": {
-      "cap_cost_usd": 3.58,
+      "cap_cost_usd": 4.147,
       "expected_cost_usd_range": [
         2.83,
         3.0
@@ -34,12 +36,14 @@
       ],
       "grid": "competition/initials/evaluation/grids/evalprep-tail-u-filter128-seeds42-17.grid.json",
       "hard_cap_minutes": 50,
+      "modal_timeout_minutes": 58,
+      "worst_case_cost_usd": 4.147,
       "incremental_seed17_cost_usd": 1.25,
       "launch_line": "cd /Users/Hetansh/halo-comp/research-r10/eval-prep/repo && RUN_NAME=\"r10-evalprep-tail-u-filter128-s42s17-$(date -u +%Y%m%dT%H%M%SZ)\" && mkdir -p /Users/Hetansh/halo-comp/research-r10/eval-prep/out && /Users/Hetansh/halo-comp/bin/modal_guarded.sh \"/Users/Hetansh/halo-comp/research-r10/eval-prep/out/${RUN_NAME}.log\" run --detach competition/initials/scripts/modal_serve.py --mode grid --grid competition/initials/evaluation/grids/evalprep-tail-u-filter128-seeds42-17.grid.json --run-name \"$RUN_NAME\" --hard-cap-minutes 50"
     }
   },
   "cost_rate_usd_per_h100_hour": 4.29,
-  "hard_cap_behavior": "The in-job deadline stops before the next grid entry or inside a running entry; completed artifacts, grid-summary.json, grid-stopped.json and billing records are written before the job exits nonzero.",
+  "hard_cap_behavior": "The in-job deadline stops before the next grid entry or inside a running entry; completed artifacts, grid-summary.json, grid-stopped.json and billing records are written before the job exits nonzero. The outer Modal function timeout is hard_cap_minutes plus 8 minutes, so worst_case_cost_usd is the full worst-case H100 occupancy cost.",
   "kind": "evalprep-cost-estimate",
   "measurement_basis": {
     "entry_seconds_900_rows": 312.155,
@@ -78,5 +82,7 @@
     "input hash mismatch",
     "hard time cap",
     "more than two container startup failures in modal_guarded.sh"
-  ]
+  ],
+  "modal_timeout_margin_minutes": 8,
+  "worst_case_cost_basis": "(hard_cap_minutes + modal_timeout_margin_minutes) x cost_rate_usd_per_h100_hour / 60"
 }

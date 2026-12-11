@@ -64,6 +64,13 @@ class EvalPrepGridsTest(unittest.TestCase):
         self.assertIn("evalprep-tail-u-filter128-seed42.grid.json", seed42["launch_line"])
         self.assertIn("--hard-cap-minutes 50", both["launch_line"])
         self.assertIn("evalprep-tail-u-filter128-seeds42-17.grid.json", both["launch_line"])
+        self.assertEqual(38, seed42["modal_timeout_minutes"])
+        self.assertEqual(58, both["modal_timeout_minutes"])
+        self.assertEqual(2.717, seed42["cap_cost_usd"])
+        self.assertEqual(2.717, seed42["worst_case_cost_usd"])
+        self.assertEqual(4.147, both["cap_cost_usd"])
+        self.assertEqual(4.147, both["worst_case_cost_usd"])
+        self.assertEqual(8, document["modal_timeout_margin_minutes"])
         self.assertLess(seed42["expected_cost_usd_range"][1], seed42["cap_cost_usd"])
         self.assertLess(both["expected_cost_usd_range"][1], both["cap_cost_usd"])
 
@@ -85,6 +92,10 @@ class EvalPrepGridsTest(unittest.TestCase):
             commands[-1],
         )
         self.assertTrue(document["settings"]["one_warm_vllm_server"])
+        self.assertEqual(138, document["modal_timeout_minutes"])
+        self.assertEqual(8, document["modal_timeout_margin_minutes"])
+        self.assertEqual(9.867, document["cap_cost_usd"])
+        self.assertEqual(9.867, document["worst_case_cost_usd"])
         self.assertLess(document["cautious_upper_cost_usd"], document["cap_cost_usd"])
 
 

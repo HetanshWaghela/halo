@@ -139,7 +139,8 @@ BEAM_SMOKE_BUDGET_USD = 4.0
 BEAM_SMOKE_ENTRY_OVERHEAD_SECONDS = 5.0
 BEAM_SMOKE_BASE_PRIOR_REFERENCE_ROWS = 400
 BEAM_SMOKE_BASE_PRIOR_UPPER_SECONDS = 144.0
-GRID_FALLBACK_TIMEOUT_SECONDS = 110 * 60
+MODAL_TIMEOUT_MARGIN_MINUTES = 8.0
+MODAL_TIMEOUT_MARGIN_SECONDS = int(MODAL_TIMEOUT_MARGIN_MINUTES * 60)
 TEACHER_BEAM_PANELS = frozenset({"gate600u", "gate300"})
 VLLM_LORA_RANKS = (64, 128, 256, 320, 512)
 DATA_INPUT_FILES = (
@@ -1010,19 +1011,37 @@ def require_success(result: subprocess.CompletedProcess, label: str) -> None:
         raise RuntimeError(f"{label} exited {result.returncode}")
 
 
+def process_group_exists(process: subprocess.Popen[Any]) -> bool:
+    try:
+        os.killpg(process.pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
+
+
 def terminate_process_group(process: subprocess.Popen[Any]) -> None:
-    for sig, grace in ((signal.SIGTERM, 10.0), (signal.SIGKILL, 5.0)):
-        if process.poll() is not None:
+    try:
+        os.killpg(process.pid, signal.SIGTERM)
+    except ProcessLookupError:
+        return
+    with suppress(subprocess.TimeoutExpired):
+        process.wait(timeout=10.0)
+    try:
+        os.killpg(process.pid, signal.SIGKILL)
+    except ProcessLookupError:
+        return
+    kill_deadline = time.monotonic() + 5.0
+    while True:
+        remaining = kill_deadline - time.monotonic()
+        if remaining <= 0.0 or not process_group_exists(process):
             return
-        try:
-            os.killpg(process.pid, sig)
-        except ProcessLookupError:
-            return
-        try:
-            process.wait(timeout=grace)
-            return
-        except subprocess.TimeoutExpired:
-            continue
+        if process.poll() is None:
+            with suppress(subprocess.TimeoutExpired):
+                process.wait(timeout=min(0.1, remaining))
+        else:
+            time.sleep(min(0.05, remaining))
 
 
 def run_process_group_logged(
@@ -2552,13 +2571,29 @@ def validate_hard_cap_minutes(value: float | None) -> float | None:
     if value is None:
         return None
     if not isinstance(value, int | float) or isinstance(value, bool):
-        raise ValueError("hard cap minutes must be a positive finite number or zero to disable")
+        raise ValueError("hard cap minutes must be a positive finite number")
     minutes = float(value)
     if minutes == 0.0:
         return None
     if not math.isfinite(minutes) or minutes < 0.0:
-        raise ValueError("hard cap minutes must be a positive finite number or zero to disable")
+        raise ValueError("hard cap minutes must be a positive finite number")
     return minutes * 60.0
+
+
+def required_hard_cap_seconds(value: float | None, label: str) -> float:
+    seconds = validate_hard_cap_minutes(value)
+    if seconds is None:
+        raise ValueError(f"{label} requires a positive hard cap in minutes")
+    return seconds
+
+
+def modal_timeout_seconds(hard_cap_minutes: float, label: str) -> int:
+    return math.ceil(required_hard_cap_seconds(hard_cap_minutes, label) + MODAL_TIMEOUT_MARGIN_SECONDS)
+
+
+def spawn_capped_function(function: Any, label: str, cap_minutes: float, *args: Any, **kwargs: Any) -> Any:
+    timeout = modal_timeout_seconds(cap_minutes, label)
+    return function.with_options(timeout=timeout).spawn(*args, **kwargs)
 
 
 def write_grid_run_outputs(
@@ -2869,14 +2904,14 @@ def beam_smoke(
         volume.commit()
 
 
-@app.function(image=image, gpu="H100", volumes={"/mnt/halo": volume}, timeout=GRID_FALLBACK_TIMEOUT_SECONDS)
+@app.function(image=image, gpu="H100", volumes={"/mnt/halo": volume}, timeout=MODAL_TIMEOUT_MARGIN_SECONDS)
 def evaluate_grid(
     entries: list[dict[str, Any]], run_name: str, commit: str, digest: str, hard_cap_minutes: float = 0.0
 ) -> dict[str, Any]:
     start = time.time()
     monotonic_start = time.monotonic()
-    hard_cap_seconds = validate_hard_cap_minutes(hard_cap_minutes)
-    deadline = monotonic_start + hard_cap_seconds if hard_cap_seconds is not None else None
+    hard_cap_seconds = required_hard_cap_seconds(hard_cap_minutes, "grid evaluation")
+    deadline = monotonic_start + hard_cap_seconds
     for subdir in ("hf", "tmp", "billing"):
         (VOLUME_ROOT / subdir).mkdir(parents=True, exist_ok=True)
     os.chdir("/workspace")
@@ -2961,13 +2996,11 @@ def evaluate_grid(
         volume.commit()
 
 
-@app.function(image=image, gpu="H100", volumes={"/mnt/halo": volume}, timeout=3 * 60 * 60)
+@app.function(image=image, gpu="H100", volumes={"/mnt/halo": volume}, timeout=MODAL_TIMEOUT_MARGIN_SECONDS)
 def evaluate_frozen_public(run_name: str, commit: str, digest: str, hard_cap_minutes: float = 0.0) -> dict[str, Any]:
     start = time.time()
     monotonic_start = time.monotonic()
-    hard_cap_seconds = validate_hard_cap_minutes(hard_cap_minutes)
-    if hard_cap_seconds is None:
-        raise ValueError("frozen-public evaluation requires a positive hard cap in minutes")
+    hard_cap_seconds = required_hard_cap_seconds(hard_cap_minutes, "frozen-public evaluation")
     deadline = monotonic_start + hard_cap_seconds
     for subdir in ("hf", "tmp", "billing"):
         (VOLUME_ROOT / subdir).mkdir(parents=True, exist_ok=True)
@@ -3396,15 +3429,17 @@ def main(
         if not grid:
             raise ValueError("--grid is required in grid mode")
         entries = load_grid(Path(grid))
-        call = evaluate_grid.spawn(entries, run_name, commit, digest, hard_cap_minutes=hard_cap_minutes)
+        call = spawn_capped_function(
+            evaluate_grid, "grid", hard_cap_minutes, entries, run_name, commit, digest, hard_cap_minutes=hard_cap_minutes
+        )
         document = wait_for_detached_call(call, "grid")
         if document is not None:
             print_grid_summary(document)
         return
     if mode == "frozen-public":
-        if not hard_cap_minutes:
-            raise ValueError("--hard-cap-minutes is required in frozen-public mode")
-        call = evaluate_frozen_public.spawn(run_name, commit, digest, hard_cap_minutes=hard_cap_minutes)
+        call = spawn_capped_function(
+            evaluate_frozen_public, "frozen-public", hard_cap_minutes, run_name, commit, digest, hard_cap_minutes=hard_cap_minutes
+        )
         document = wait_for_detached_call(call, "frozen-public")
         if document is not None:
             print_frozen_public_summary(document)

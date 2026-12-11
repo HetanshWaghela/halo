@@ -1,5 +1,7 @@
 import json
 import os
+import shlex
+import signal
 import sys
 import tempfile
 import threading
@@ -84,6 +86,34 @@ class ModalServeTest(unittest.TestCase):
                 self.assertEqual(root / "run-1", created)
                 with self.assertRaisesRegex(RuntimeError, "choose a new run name"):
                     modal_serve.create_fresh_result_root("run-1")
+
+    def test_spawn_capped_function_sets_outer_timeout_and_requires_cap(self):
+        class FakeFunction:
+            def __init__(self):
+                self.timeout = None
+                self.spawn_call = None
+
+            def with_options(self, timeout):
+                self.timeout = timeout
+                return self
+
+            def spawn(self, *args, **kwargs):
+                self.spawn_call = (args, kwargs)
+                return "function-call"
+
+        fake = FakeFunction()
+        result = modal_serve.spawn_capped_function(fake, "grid", 30.0, "entries", "run", hard_cap_minutes=30.0)
+        self.assertEqual("function-call", result)
+        self.assertEqual(38 * 60, fake.timeout)
+        self.assertEqual((("entries", "run"), {"hard_cap_minutes": 30.0}), fake.spawn_call)
+        for missing in (None, 0.0):
+            with self.subTest(missing=missing), self.assertRaisesRegex(ValueError, "positive hard cap"):
+                modal_serve.spawn_capped_function(fake, "grid", missing)
+
+    def test_modal_timeout_is_cap_plus_fixed_margin(self):
+        self.assertEqual(138 * 60, modal_serve.modal_timeout_seconds(130.0, "frozen-public"))
+        self.assertEqual(58 * 60, modal_serve.modal_timeout_seconds(50.0, "grid"))
+        self.assertLessEqual(modal_serve.MODAL_TIMEOUT_MARGIN_MINUTES, 8.0)
 
     def test_frozen_public_command_shape_and_invocations(self):
         self.assertEqual(
@@ -1909,6 +1939,43 @@ class ModalServeTest(unittest.TestCase):
             self.assertLess(modal_serve.time.monotonic() - start, 3.0)
             self.assertTrue(log_path.is_file())
 
+    def test_process_group_deadline_kills_a_child_that_ignores_sigterm(self):
+        def pid_exists(pid: int) -> bool:
+            try:
+                os.kill(pid, 0)
+            except ProcessLookupError:
+                return False
+            return True
+
+        with tempfile.TemporaryDirectory() as directory:
+            pidfile = Path(directory) / "child.pid"
+            log_path = Path(directory) / "public-eval.log"
+            child_code = (
+                "import os,signal,time; "
+                "signal.signal(signal.SIGTERM,signal.SIG_IGN); "
+                "print(os.getpid(),flush=True); time.sleep(30)"
+            )
+            shell_command = (
+                f"{shlex.quote(sys.executable)} -c {shlex.quote(child_code)} "
+                f"> {shlex.quote(str(pidfile))} 2>/dev/null & wait"
+            )
+            child_pid = None
+            try:
+                with self.assertRaisesRegex(modal_serve.EvaluationDeadlineExceeded, "hard time cap"):
+                    modal_serve.run_process_group_logged(
+                        ["bash", "-c", shell_command],
+                        log_path,
+                        os.environ.copy(),
+                        cwd=directory,
+                        timeout=0.05,
+                    )
+                self.assertTrue(pidfile.is_file())
+                child_pid = int(pidfile.read_text(encoding="utf-8").strip())
+                self.assertFalse(pid_exists(child_pid))
+            finally:
+                if child_pid is not None and pid_exists(child_pid):
+                    os.kill(child_pid, signal.SIGKILL)
+
     def test_compile_cache_env_sets_vllm_inductor_and_triton_roots(self):
         env = modal_serve.compile_cache_env(Path("/mnt/halo/vllm-cache/sessions/one"))
         self.assertEqual("/mnt/halo/vllm-cache/sessions/one/vllm", env["VLLM_CACHE_ROOT"])
@@ -1951,8 +2018,9 @@ class DetachedWaitTest(unittest.TestCase):
 
     def test_grid_mode_spawns_instead_of_blocking_remote(self):
         source = Path(modal_serve.__file__).read_text(encoding="utf-8")
-        self.assertIn("evaluate_grid.spawn(", source)
+        self.assertIn("spawn_capped_function(", source)
+        self.assertIn("with_options(timeout=timeout)", source)
         self.assertNotIn("evaluate_grid.remote(", source)
         self.assertIn("grid_root = create_fresh_result_root(run_name)", source)
         self.assertIn("output_root = create_fresh_result_root(run_name)", source)
-        self.assertIn("evaluate_frozen_public.spawn(", source)
+        self.assertNotIn("evaluate_frozen_public.spawn(", source)

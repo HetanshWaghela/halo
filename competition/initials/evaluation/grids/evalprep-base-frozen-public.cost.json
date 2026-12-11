@@ -1,6 +1,6 @@
 {
   "base_revision": "a72c56a64fbff24246ca8ffb44e7e445c1d08631",
-  "cap_cost_usd": 9.29,
+  "cap_cost_usd": 9.867,
   "cautious_upper_cost_usd": 8.02,
   "cautious_upper_minutes": 112.13,
   "cautious_upper_seconds": 6727.8,
@@ -17,8 +17,12 @@
     6018.4,
     6154.1
   ],
-  "hard_cap_behavior": "The in-job deadline stops before the next judges-command invocation or kills the running invocation process group; completed artifacts, frozen-public-summary.json, frozen-public-stopped.json and billing records are written before the job exits nonzero.",
+  "hard_cap_behavior": "The in-job deadline stops before the next judges-command invocation or kills the running invocation process group; completed artifacts, frozen-public-summary.json, frozen-public-stopped.json and billing records are written before the job exits nonzero. The outer Modal function timeout is hard_cap_minutes plus 8 minutes, so worst_case_cost_usd is the full worst-case H100 occupancy cost.",
   "hard_cap_minutes": 130,
+  "modal_timeout_minutes": 138,
+  "modal_timeout_margin_minutes": 8,
+  "worst_case_cost_usd": 9.867,
+  "worst_case_cost_basis": "(hard_cap_minutes + modal_timeout_margin_minutes) x cost_rate_usd_per_h100_hour / 60",
   "invocations": [
     {
       "command": "bash submission/eval_public.sh nvidia/NVIDIA-Nemotron-3.5-Bolt-E2B-BF16 42"

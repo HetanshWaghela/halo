@@ -353,19 +353,19 @@ def scored_items_path(summary_path: Path) -> Path | None:
 def recompute_visible_scores(rows: dict[tuple[str, int, str], dict[str, Any]]) -> dict[str, Any]:
     contract = frozen_panel_contract()
     targets: dict[str, dict[str, str]] = {}
-    checked_files = 0
+    checked_panels = 0
     checked_rows = 0
     mismatches = []
-    missing_files = 0
+    missing_panels = 0
     for key, row in sorted(rows.items()):
         path = scored_items_path(row["path"])
         if path is None:
-            missing_files += 1
+            missing_panels += 1
             continue
         panel = key[2]
         if panel not in targets:
             targets[panel] = {item["id"]: item["target"] for item in load_rows(contract[panel]["path"])}
-        checked_files += 1
+        checked_panels += 1
         for line_number, item in enumerate(read_jsonl(path), 1):
             ranked = visible_ranked_candidates(
                 list(item.get("ranked") or []),
@@ -381,13 +381,26 @@ def recompute_visible_scores(rows: dict[tuple[str, int, str], dict[str, Any]]) -
                     break
         if len(mismatches) >= 10:
             break
+    if mismatches:
+        first = mismatches[0]
+        raise ValueError(
+            "row-level visible score recheck found "
+            f"at least {len(mismatches)} mismatches; first {first['path']}:{first['line']} id {first['id']}"
+        )
     return {
-        "files_with_scored_items": checked_files,
-        "files_without_scored_items": missing_files,
+        "panels_with_scored_items": checked_panels,
+        "panels_without_scored_items": missing_panels,
         "rows_recomputed": checked_rows,
         "mismatches": mismatches,
         "scorer": "score_item after visible_ranked_candidates",
     }
+
+
+def visible_recheck_markdown(label: str, recheck: dict[str, Any]) -> str:
+    return (
+        f"{label} recomputed {recheck['rows_recomputed']} rows in {recheck['panels_with_scored_items']} panels; "
+        f"{recheck['panels_without_scored_items']} panels had no scored-items.jsonl."
+    )
 
 
 def build_comparison(tail_root: Path, base_root: Path) -> dict[str, Any]:
@@ -396,6 +409,15 @@ def build_comparison(tail_root: Path, base_root: Path) -> dict[str, Any]:
     tail_aggregate = aggregate_rows(tail_rows)
     base_aggregate = aggregate_rows(base_rows)
     markdown, table_data = comparison_tables(tail_aggregate, base_aggregate)
+    tail_recheck = recompute_visible_scores(tail_rows)
+    base_recheck = recompute_visible_scores(base_rows)
+    markdown += (
+        "\nRow-level visible-score recheck: "
+        + visible_recheck_markdown("tail", tail_recheck)
+        + " "
+        + visible_recheck_markdown("base", base_recheck)
+        + "\n"
+    )
     return {
         "schema": 1,
         "kind": "frozen-tail-against-base-comparison",
@@ -414,8 +436,8 @@ def build_comparison(tail_root: Path, base_root: Path) -> dict[str, Any]:
                 }
                 for panel, info in frozen_panel_contract().items()
             },
-            "tail_visible_score_recheck": recompute_visible_scores(tail_rows),
-            "base_visible_score_recheck": recompute_visible_scores(base_rows),
+            "tail_visible_score_recheck": tail_recheck,
+            "base_visible_score_recheck": base_recheck,
         },
         "tables": table_data,
         "markdown": markdown,
