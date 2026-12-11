@@ -168,7 +168,8 @@ def student_exact(row):
         "target_sha256": sha256_text(row["target"]),
         "draws": [],
         "ranked": [{"text": row["target"]}],
-        "candidates": [],
+        "candidates": [{"text": row["target"], "count": 1, "seqlogprob": -0.1}],
+        "pool": {"samples": 0, "letter_valid_samples": 0, "letter_mismatch_samples": 0},
         "scores": {"exact_words@1": True},
         "sampler": {"draws": 0, "exact_constraint": True, "seed": 42},
         "beam": {"beam_width": 32},
@@ -210,6 +211,26 @@ def test_student_artifact_metadata_is_pinned():
     wrong_draws["sampler"]["draws"] = 64
     with pytest.raises(ValueError, match="128 draws"):
         validate_student_pool_artifact([row], [wrong_draws])
+
+
+def test_student_exact_artifact_rejects_failed_empty_or_sample_counted_rows():
+    row = gate300_rows()[0]
+
+    failed = student_exact(row)
+    failed["failed"] = True
+    with pytest.raises(ValueError, match="row failed"):
+        validate_student_exact_artifact([row], [failed])
+
+    empty = student_exact(row)
+    empty["candidates"] = []
+    with pytest.raises(ValueError, match="non-empty candidate list"):
+        validate_student_exact_artifact([row], [empty])
+
+    for key in ("samples", "letter_valid_samples", "letter_mismatch_samples"):
+        counted = student_exact(row)
+        counted["pool"][key] = 1
+        with pytest.raises(ValueError, match="sample counts"):
+            validate_student_exact_artifact([row], [counted])
 
 
 def test_teacher_identity_is_pinned():

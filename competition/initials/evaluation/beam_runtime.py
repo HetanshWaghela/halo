@@ -45,6 +45,15 @@ BASE_MODEL = "nvidia/NVIDIA-Nemotron-3.5-Bolt-E2B-BF16"
 BASE_REVISION = "a72c56a64fbff24246ca8ffb44e7e445c1d08631"
 
 
+class EvaluationDeadlineExceeded(RuntimeError):
+    """The job-level evaluation deadline fired."""
+
+
+def reject_evaluation_deadline_passed(deadline: float | None, phase: str) -> None:
+    if deadline is not None and time.monotonic() >= deadline:
+        raise EvaluationDeadlineExceeded(f"evaluation hard time cap fired before {phase}")
+
+
 @dataclass(frozen=True)
 class BeamOptions:
     beam_width: int = 32
@@ -721,6 +730,7 @@ def evaluate_beam_panel(
     training_recipe: str | None,
     data_version: str,
     processed_manifest_sha256: str,
+    deadline: float | None = None,
 ) -> dict[str, Any]:
     input_sha256 = sha256_file(Path(panel["path"]))
     if input_sha256 != str(panel["sha256"]).lower():
@@ -752,10 +762,14 @@ def evaluate_beam_panel(
         memory_store = MemoryStore(Path(store_path))
     items = []
     for position, row in enumerate(rows, 1):
+        reject_evaluation_deadline_passed(deadline, f"{panel['panel']} row {position}/{len(rows)}")
         started = time.monotonic()
         try:
             memory_entries = row_memory_entries(memory_store, row) if memory_store is not None else None
             item = generate_beam_item(row, session, seed, options, examples, memory_entries=memory_entries)
+            reject_evaluation_deadline_passed(deadline, f"{panel['panel']} row {position}/{len(rows)} completion")
+        except EvaluationDeadlineExceeded:
+            raise
         except Exception as error:  # noqa: BLE001 - one bad row must not forfeit the rest of a paid panel
             wall = time.monotonic() - started
             traceback.print_exc()

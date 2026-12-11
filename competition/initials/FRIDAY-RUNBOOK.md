@@ -106,14 +106,16 @@ modal volume get initials-halo-runs \
 shasum -a 256 ../out/friday-volume-checks/friday-typing-14336-u.jsonl
 ```
 
-The `shasum` command must print `e842424e70adaba81b4aeb2be75be0567729726f2fde941befb0b1cc17a99ee5`. Stream mode appends a completion line to stdout, so the hash has to be measured on the downloaded file.
+The hash command must print `e842424e70adaba81b4aeb2be75be0567729726f2fde941befb0b1cc17a99ee5`. Do not pipe stdout from `modal volume get` into `shasum`; download the file first and hash the downloaded bytes.
 
 A person must read `/Users/Hetansh/halo-comp/research-r10/replayfix/out2/prompt-sample-30.jsonl` before the 09:00 answer spend. A wrong-speaker prompt, a rule that cannot be satisfied, or evaluation wording in a prompt blocks GPU 1.
 
 Materialize the four scaled adapters in the shared volume. The CPU Modal helper reads only the pinned parent adapter and writes `/mnt/halo/adapters/round10/scale-adapters.manifest.json` plus the four adapter directories.
 
 ```bash
-modal run competition/initials/scripts/modal_scale_adapters.py \
+mkdir -p ../out/friday-guarded
+/Users/Hetansh/halo-comp/bin/modal_guarded.sh ../out/friday-guarded/scale-adapters.log \
+  run competition/initials/scripts/modal_scale_adapters.py \
   --expected-input-weight-sha256 5f10b98083f5491228872d306c53e8152a34a576d58b224130c532b094e8a8b0
 ```
 
@@ -124,7 +126,8 @@ Stop condition: a parent-hash mismatch, an incomplete existing output, or a diff
 ### Base answers for the replay prompts
 
 ```bash
-modal run --detach competition/initials/scripts/modal_replay_answers.py \
+/Users/Hetansh/halo-comp/bin/modal_guarded.sh ../out/friday-guarded/base-answers.log \
+  run --detach competition/initials/scripts/modal_replay_answers.py \
   --run-name friday-replay-base \
   --prompt-sha256 d24361f853ee83519398e415f1fb3d968630fe2e820f5d5689efc16ce837ba41
 ```
@@ -138,7 +141,7 @@ Reads:
 Writes under `/mnt/halo/instruction-replay/friday-replay-base/`:
 
 - `instruction-replay-answers.jsonl`;
-- `instruction-replay-answers.dropped.jsonl`;
+- `instruction-replay-answers-dropped.jsonl`;
 - `instruction-replay-answers.manifest.json`;
 - `replay-answers-summary.json`;
 - prompt-build, server and answer logs.
@@ -156,10 +159,12 @@ Stop conditions:
 Launch this grid after the adapter materialization command has finished. It can run in parallel with the base-answer job if Modal capacity allows; it does not read the answers.
 
 ```bash
-modal run --detach competition/initials/scripts/modal_serve.py \
+/Users/Hetansh/halo-comp/bin/modal_guarded.sh ../out/friday-guarded/gpu1-scale-pools.log \
+  run --detach competition/initials/scripts/modal_serve.py \
   --mode grid \
   --grid competition/initials/evaluation/grids/adapter-scale-round10.grid.json \
-  --run-name friday-gpu1-scale-pools
+  --run-name friday-gpu1-scale-pools \
+  --hard-cap-minutes 55
 ```
 
 Reads:
@@ -180,7 +185,7 @@ The seen-AAC pool artifact is:
 /mnt/halo/results/friday-gpu1-scale-pools/initials-v3-checkpoint-13252-filter-draws128-temperature1-topp1-rank-seqlogprob-data-v3/gate300-aac/scored-items.jsonl
 ```
 
-Cost: the pre-run estimate is 997 seconds, $1.1883. The GPU 1 planning cap is $3.50. Stop the grid if its billed time approaches 49 minutes or if any scale adapter fails `adapter_config.json` validation; do not substitute a new scale point during the run.
+Cost: the cold-cache first-run planning case is 1,628.28 seconds, 27.14 GPU-minutes and $1.94. The warm-cache comparison is 997.19 seconds, 16.62 GPU-minutes and $1.188 when the data and vLLM fixed costs are not paid. Do not treat 997 seconds as the expected first-run cost. The GPU 1 planning cap is $3.50. The launch passes `--hard-cap-minutes 55`: inside the job the loop stops before the next row, panel or entry once 55 minutes have elapsed, kills an in-flight panel command, writes completed entries plus `grid-stopped.json`, and exits nonzero. Keep the human stop near 49 minutes as the earlier operating stop, and stop if any scale adapter fails `adapter_config.json` validation; do not substitute a new scale point during the run.
 
 Decision use: the best scale point is only a floor measurement. It is adopted alone only if its instruction drop is at most 3.0 points and dev typing loss is at most 1.0 point.
 
@@ -289,18 +294,24 @@ The typed adoption checks are the round-10 checks: overall instruction drop at m
 
 ## GPU 2 at 10:00
 
-Run the five-row real-adapter smoke in the foreground and chain the merged grid only when the smoke exits 0. The smoke uses the merged grid as its cost grid and raises before the full grid when its extrapolation exceeds the internal $4 beam budget.
+Run the five-row real-adapter smoke in the foreground, verify that its guarded log records `modal exit=0`, and only then launch the merged grid. The guard intentionally writes the Modal status into the log; do not rely on the wrapper's shell exit status. The smoke uses the merged grid as its cost grid, measures base-prior candidate rescoring on the smoke rows, adds that measured per-candidate cost at the merged grid's candidate-count upper bound, and raises before the full grid when its extrapolation exceeds the internal $4 beam budget.
 
 ```bash
-modal run competition/initials/scripts/modal_serve.py \
+/Users/Hetansh/halo-comp/bin/modal_guarded.sh ../out/friday-guarded/gpu2-beam-smoke.log \
+  run competition/initials/scripts/modal_serve.py \
   --mode beam-smoke \
   --grid competition/initials/evaluation/grids/friday-beam-smoke-round10.grid.json \
   --cost-grid competition/initials/evaluation/grids/friday-beam-merged-round10.grid.json \
-  --run-name friday-gpu2-beam-smoke \
-&& modal run --detach competition/initials/scripts/modal_serve.py \
+  --run-name friday-gpu2-beam-smoke
+
+grep -q 'modal exit=0' ../out/friday-guarded/gpu2-beam-smoke.log
+
+/Users/Hetansh/halo-comp/bin/modal_guarded.sh ../out/friday-guarded/gpu2-beam-merged.log \
+  run --detach competition/initials/scripts/modal_serve.py \
   --mode grid \
   --grid competition/initials/evaluation/grids/friday-beam-merged-round10.grid.json \
-  --run-name friday-gpu2-beam
+  --run-name friday-gpu2-beam \
+  --hard-cap-minutes 75
 ```
 
 The merged grid is one Modal job with 11 entries:
@@ -339,7 +350,7 @@ The seen-gate diagnostic artifact is:
 
 Every beam artifact stores the full `candidates` list with sequence scores where the search returned them. Use those artifacts for the later CPU calibration fit; Friday schedules no calibration GPU job.
 
-Cost: the static planning range in `friday-beam-merged-round10.cost.json` is $0.65 to $3.39. The smoke's measured extrapolation is authoritative. The hard planning caps are $5.00 for GPU 2 and $3.00 for the marginal capability entries. Stop before launch if the smoke fails or projects over budget. After launch, stop the job if billing approaches 70 H100-minutes or if the exact entries finish with artifact errors.
+Cost: the static planning range in `friday-beam-merged-round10.cost.json` is $0.65 to $3.39. The smoke's measured extrapolation now includes the measured base-prior rescoring term at the candidate-count upper bound; it is the launch projection, not a billing measurement. The hard planning caps are $5.00 for GPU 2 and $3.00 for the marginal capability entries. Stop before launch if the smoke fails or projects over budget. The merged launch passes `--hard-cap-minutes 75`: inside the job the loop stops before the next row or entry once 75 minutes have elapsed, writes completed entries plus `grid-stopped.json`, and exits nonzero. Keep the human stop near 70 H100-minutes as the earlier operating stop. If `gate600u` or seen `gate300` has a nonzero `failed_rows.count`, the merged entry stops before teacher use and the teacher validator rejects those artifacts; do not use them as teacher inputs.
 
 ## GPU 3 at 11:30
 
@@ -544,7 +555,7 @@ modal volume get initials-halo-runs \
 shasum -a 256 "$KLB/build/replay-block.downloaded.jsonl"
 ```
 
-The printed hash must equal the value in `competition/initials/recipes/initials-v4-klrescue.data-sha256.json` and in `$KLB/build/kl-block.manifest.json`.
+The printed hash must equal the value in `competition/initials/recipes/initials-v4-klrescue.data-sha256.json` and in `$KLB/build/kl-block.manifest.json`. Do not pipe stdout from `modal volume get` into `shasum`; download the file first and hash the downloaded bytes.
 
 ### Run the 5-step smoke
 

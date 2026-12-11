@@ -279,10 +279,11 @@ def pool_for_item(
     candidates: list[dict[str, Any]], target: str, draws: list[str], ranked: list[dict[str, Any]]
 ) -> dict[str, Any]:
     index = target_index(candidates, target)
-    valid_samples = sum(int(candidate.get("count", 0)) for candidate in candidates)
+    counted_samples = sum(int(candidate.get("count", 0)) for candidate in candidates)
     wanted = normalize_words(target)
     top3 = any(normalize_words(str(row.get("text", ""))) == wanted for row in ranked[:3])
-    samples = max(len(draws), valid_samples)
+    samples = len(draws)
+    valid_samples = min(counted_samples, samples) if samples else 0
     return {
         "target_index": index,
         "target_in_pool": index >= 0,

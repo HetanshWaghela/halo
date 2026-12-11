@@ -49,10 +49,18 @@ class RerankTest(unittest.TestCase):
         scored = read_jsonl(root / "out" / "scored-items.jsonl")
         return summary, scored[0]
 
-    def test_beam_pool_mismatch_samples_floor_at_zero(self) -> None:
-        pool = pool_for_item([{"text": "beam answer", "count": 2}], "target", [], [])
-        self.assertEqual(2, pool["samples"])
+    def test_exact_pool_counts_zero_samples_under_the_frozen_contract(self) -> None:
+        pool = pool_for_item([{"text": "beam answer", "count": 1}], "target", [], [])
+        self.assertEqual(0, pool["samples"])
+        self.assertEqual(0, pool["letter_valid_samples"])
         self.assertEqual(0, pool["letter_mismatch_samples"])
+        self.assertEqual(1, pool["unique_candidates"])
+
+    def test_sampling_pool_counts_valid_letters_and_mismatches(self) -> None:
+        pool = pool_for_item([{"text": "sample answer", "count": 1}], "target", ["sample answer", "bad"], [])
+        self.assertEqual(2, pool["samples"])
+        self.assertEqual(1, pool["letter_valid_samples"])
+        self.assertEqual(1, pool["letter_mismatch_samples"])
 
     def test_candidate_features_target_index_and_pool_stats(self) -> None:
         port = self.start_server()

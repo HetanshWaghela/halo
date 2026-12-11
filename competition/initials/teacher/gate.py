@@ -572,6 +572,14 @@ def validate_student_exact_artifact(
         row = rows[ids.index(row_id)]
         artifact = artifacts[row_id]
         _artifact_common_checks(row, artifact, row_id, name)
+        if artifact.get("failed"):
+            raise ValueError(f"{name}:{row_id}: exact-search row failed and must not be used as a teacher input")
+        candidates = artifact.get("candidates")
+        if not isinstance(candidates, list) or not candidates:
+            raise ValueError(f"{name}:{row_id}: exact-search artifact must have a non-empty candidate list")
+        pool = artifact.get("pool") if isinstance(artifact.get("pool"), dict) else {}
+        if any(pool.get(key) != 0 for key in ("samples", "letter_valid_samples", "letter_mismatch_samples")):
+            raise ValueError(f"{name}:{row_id}: exact-search pool sample counts must all be zero")
         if artifact.get("draws") != []:
             raise ValueError(f"{name}:{row_id}: exact-search artifact must have empty draws")
         sampler = artifact.get("sampler") if isinstance(artifact.get("sampler"), dict) else {}

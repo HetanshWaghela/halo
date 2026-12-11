@@ -103,6 +103,9 @@ class BeamEvalIntegrationTest(unittest.TestCase):
         self.assertEqual("seqlogprob", item["rank"]["mode"])
         self.assertEqual(0, item["target_index"])
         self.assertEqual(len(item["candidates"]), item["pool"]["unique_candidates"])
+        self.assertEqual(0, item["pool"]["samples"])
+        self.assertEqual(0, item["pool"]["letter_valid_samples"])
+        self.assertEqual(0, item["pool"]["letter_mismatch_samples"])
         self.assertEqual(2, item["beam"]["returned_candidates"])
 
 

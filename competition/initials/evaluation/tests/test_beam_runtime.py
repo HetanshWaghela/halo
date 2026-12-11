@@ -51,7 +51,7 @@ def fake_result(constraint_letters: str, initial_hit: bool = False) -> dict:
             "target_in_top3": hit,
             "target_in_pool_not_top3": False,
             "unique_candidates": len(candidates),
-            "letter_valid_samples": len(candidates),
+            "letter_valid_samples": 0,
             "letter_mismatch_samples": 0,
             "samples": 0,
         },
@@ -122,6 +122,8 @@ class BeamRuntimeTest(unittest.TestCase):
         first = result["candidates"][0]
         self.assertEqual("beam", result["decode"]["mode"])
         self.assertEqual(4, result["beam"]["beam_width"])
+        self.assertEqual(0, result["pool"]["samples"])
+        self.assertEqual(0, result["pool"]["letter_valid_samples"])
         self.assertEqual(0, result["pool"]["letter_mismatch_samples"])
         self.assertAlmostEqual(
             sequence_logprob(model, [2], first["beam_token_ids"]),
@@ -312,6 +314,54 @@ class BeamRuntimeTest(unittest.TestCase):
         self.assertTrue(any(banned for banned in bans[1:]), bans)
         self.assertNotIn(target, set().union(*bans[1:]) if len(bans) > 1 else set())
         self.assertEqual("i ne , coffee n", result["steps"][0]["letters"])
+
+    def test_beam_panel_deadline_fires_when_a_row_finishes_late(self):
+        row = fixture_row()
+        message_row = {
+            "id": row["id"],
+            "messages": [
+                {"role": "user", "content": row["prompt"]},
+                {"role": "assistant", "content": row["target"]},
+            ],
+            "meta": {"letters": row["letters"], "group": row["group"], "wording": row["wording"]},
+        }
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            input_path = root / "rows.jsonl"
+            write_jsonl(input_path, [message_row])
+            panel = {
+                "panel": "dev",
+                "path": input_path,
+                "sha256": modal_serve.sha256_file(input_path),
+                "rows": 1,
+                "source": "test",
+                "version": "v1",
+            }
+
+            def slow_generate(*args, **kwargs):
+                beam_runtime.time.sleep(0.03)
+                return {}
+
+            session = type("Session", (), {"system": "test-system"})()
+            with (
+                patch.object(beam_runtime, "generate_beam_item", slow_generate),
+                self.assertRaisesRegex(beam_runtime.EvaluationDeadlineExceeded, "row 1/1 completion"),
+            ):
+                beam_runtime.evaluate_beam_panel(
+                    panel,
+                    root / "out",
+                    session,
+                    42,
+                    BeamOptions(),
+                    None,
+                    "",
+                    [],
+                    None,
+                    "v1",
+                    "m" * 64,
+                    deadline=beam_runtime.time.monotonic() + 0.01,
+                )
+            self.assertFalse((root / "out" / "summary.json").exists())
 
     def test_panel_row_failure_is_recorded_and_the_panel_continues(self):
         row = fixture_row()
