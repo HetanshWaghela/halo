@@ -19,7 +19,7 @@ import competition.initials.evaluation.beam_search as beam_search
 import competition.initials.evaluation.letter_fsa as letter_fsa
 import competition.initials.scripts.modal_teacher_gate as teacher_gate
 from competition.initials.evaluation.jsonl import sha256_file
-from competition.initials.scripts import modal_teacher_gate, modal_teacher_tranche
+from competition.initials.scripts import modal_teacher_gate, modal_teacher_prefetch, modal_teacher_tranche
 
 ROOT = Path(__file__).resolve().parents[1]
 BRANCH = Path(__file__).resolve().parents[3]
@@ -285,7 +285,7 @@ class TestFinalizationBinding:
 
 class TestTeacherPinning:
     def test_friday_entrypoints_do_not_accept_teacher_overrides(self):
-        for entrypoint in (modal_teacher_gate.main, modal_teacher_tranche.main):
+        for entrypoint in (modal_teacher_gate.main, modal_teacher_prefetch.main, modal_teacher_tranche.main):
             signature = inspect.signature(entrypoint.info.raw_f)
             assert "model_id" not in signature.parameters
             assert "revision" not in signature.parameters
