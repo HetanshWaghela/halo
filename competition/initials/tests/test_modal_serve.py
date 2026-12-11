@@ -489,6 +489,10 @@ class ModalServeTest(unittest.TestCase):
         self.assertEqual("05c2471f4d3e28c7f60ec9b08f555976b43f82b1c5ea03fde92455d45cfb3371", panel["sha256"])
         self.assertTrue(str(panel["path"]).endswith("competition/initials/evaluation/validation/gate600u.jsonl"))
         self.assertTrue(Path(panel["path"]).is_file())
+        seen = modal_serve.panel_input("gate300")
+        self.assertEqual(300, seen["rows"])
+        self.assertEqual("ce450a546f23697c6fa5f8b8e7ce5be3ebacb0209642a3ff9550bd3c8a9cf5a1", seen["sha256"])
+        self.assertTrue(str(seen["path"]).endswith("competition/initials/evaluation/validation/gate300.jsonl"))
         self.assertEqual(524, modal_serve.panel_input("val-long-u")["rows"])
 
     def test_grid_rejects_unknown_option_and_bad_values(self):
@@ -1502,17 +1506,33 @@ class ModalServeTest(unittest.TestCase):
                 },
                 "data_version": "v3",
             },
+            {
+                "position": 3,
+                "panels": ["dev", "turk-noise"],
+                "options": {
+                    "decode": "beam",
+                    "row_limit": 50,
+                    "wording": "",
+                    "correction_sim": "none",
+                    "correction_max_steps": 0,
+                    "repair_words": 0,
+                    "repair_sim": "none",
+                    "repair_max_steps": 0,
+                    "slip": "on",
+                },
+                "data_version": "v3",
+            },
         ]
-        rows = {"dev": 500, "turk": 253, "name-rows": 351}
+        rows = {"dev": 500, "turk": 253, "turk-noise": 253, "name-rows": 351}
 
         def fake_panel_input(panel, processed_dir=None, data_version="v1"):
             return {"panel": panel, "path": Path(f"/unused/{panel}.jsonl"), "sha256": "x", "rows": rows[panel]}
 
         with mock.patch.object(modal_serve, "panel_input", fake_panel_input):
             estimate = modal_serve.beam_smoke_search_upper_bound(expanded, {"v3": Path("/unused")})
-        self.assertEqual(300 + 100, estimate["searches"])
-        self.assertEqual(2, len(estimate["entries"]))
-        self.assertEqual([300, 100], [entry["search_upper_bound"] for entry in estimate["entries"]])
+        self.assertEqual(300 + 100 + 200, estimate["searches"])
+        self.assertEqual(3, len(estimate["entries"]))
+        self.assertEqual([300, 100, 200], [entry["search_upper_bound"] for entry in estimate["entries"]])
 
     def test_beam_smoke_cost_estimate_uses_row_mean_fixed_costs_and_budget(self):
         estimate = modal_serve.beam_smoke_cost_estimate(

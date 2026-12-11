@@ -1,0 +1,542 @@
+# Friday runbook
+
+This runbook is the exact Friday operating sequence for branch `r10-friday`. No GPU job has been launched while preparing it. Every cost figure is a planning cap or an estimate; the billing JSON under `/mnt/halo/billing/` is the measurement.
+
+One integration limit is explicit: the merged code cannot put the base-answer job and the scale/pool grid in one vLLM server process. The scale and pool entries do share one warm vLLM session inside `friday-gpu1-scale-pools`; the base answers use the separate warm session inside `modal_replay_answers.py`.
+
+## Fixed names and hashes
+
+Run every command from the repository root:
+
+```bash
+cd /Users/Hetansh/halo-comp/research-r10/integrate/repo
+```
+
+Use this Python for local validation because the host `python3` does not have the Modal or test dependencies:
+
+```bash
+PY=/Users/Hetansh/halo-comp/research-r10/fsa-merge/.venv/bin/python
+```
+
+| name | value |
+|---|---|
+| parent adapter | `/mnt/halo/checkpoints/a31c3df9b3e1/initials-v3/checkpoint-13252` |
+| parent adapter weight sha256 | `5f10b98083f5491228872d306c53e8152a34a576d58b224130c532b094e8a8b0` |
+| replay prompt sha256 | `d24361f853ee83519398e415f1fb3d968630fe2e820f5d5689efc16ce837ba41` |
+| typing file sha256 | `e842424e70adaba81b4aeb2be75be0567729726f2fde941befb0b1cc17a99ee5` |
+| existing replay sha256 | `f75412170514a8d13888a3a57b614b81d64814ecbe14c9cde441dd274fec8b17` |
+| base-answer run | `friday-replay-base` |
+| GPU 1 grid run | `friday-gpu1-scale-pools` |
+| GPU 2 smoke run | `friday-gpu2-beam-smoke` |
+| GPU 2 merged run | `friday-gpu2-beam` |
+| tail training run | `friday-instruction-tail` |
+| tail screen run | `friday-tail-screens` |
+| teacher gate run | `teacher-gate-r10-v1` |
+
+The pool artifact tag is:
+
+```text
+initials-v3-checkpoint-13252-filter-draws128-temperature1-topp1-rank-seqlogprob-data-v3
+```
+
+The exact-search gate artifact tag is:
+
+```text
+initials-v3-checkpoint-13252-beam-rank-seqlogprob-data-v3
+```
+
+The tail screen tags are:
+
+```text
+initials-v3-checkpoint-13252-filter-draws32-temperature1-topp1-rank-seqlogprob-general-instruction-data-v3
+friday-instruction-tail-checkpoint-512-filter-draws32-temperature1-topp1-rank-seqlogprob-general-instruction-data-v3
+friday-instruction-tail-checkpoint-1024-filter-draws32-temperature1-topp1-rank-seqlogprob-general-instruction-data-v3
+```
+
+## 08:00 CPU checks and volume bootstrap
+
+The worktree must be clean before the KL-rescue launcher will run. The Friday training launchers also read the committed checkout, so commit the runbook and grid changes before the first Modal command.
+
+```bash
+git status --porcelain
+```
+
+Run the static grid checks. They parse every grid, expand duplicate-sensitive output tags, resolve repository paths, verify every validation-panel sha256 against `validation-panels.manifest.json`, check that the first 300 rows of `gate600u` are byte-identical to `gate300u`, and check the Friday entry shapes.
+
+```bash
+mkdir -p ../out/friday-static-checks
+$PY -m competition.initials.scripts.check_friday_grids \
+  --grid competition/initials/evaluation/grids/adapter-scale-round10.grid.json \
+  --kind scale \
+  --json-out ../out/friday-static-checks/adapter-scale-round10.check.json
+$PY -m competition.initials.scripts.check_friday_grids \
+  --grid competition/initials/evaluation/grids/friday-beam-smoke-round10.grid.json \
+  --kind beam-smoke \
+  --json-out ../out/friday-static-checks/friday-beam-smoke-round10.check.json
+$PY -m competition.initials.scripts.check_friday_grids \
+  --grid competition/initials/evaluation/grids/friday-beam-merged-round10.grid.json \
+  --kind beam-merged \
+  --json-out ../out/friday-static-checks/friday-beam-merged-round10.check.json
+$PY -m competition.initials.scripts.check_friday_grids \
+  --grid competition/initials/evaluation/grids/friday-tail-screen-round10.grid.json \
+  --kind tail-screen \
+  --json-out ../out/friday-static-checks/friday-tail-screen-round10.check.json
+```
+
+The accepted output lines are:
+
+```text
+valid grid=competition/initials/evaluation/grids/adapter-scale-round10.grid.json kind=scale entries=11 covered_rows=3175 search_upper_bound=None
+valid grid=competition/initials/evaluation/grids/friday-beam-smoke-round10.grid.json kind=beam-smoke entries=1 covered_rows=5 search_upper_bound=5
+valid grid=competition/initials/evaluation/grids/friday-beam-merged-round10.grid.json kind=beam-merged entries=11 covered_rows=3053 search_upper_bound=3955
+capability_search_upper_bound=2655
+valid grid=competition/initials/evaluation/grids/friday-tail-screen-round10.grid.json kind=tail-screen entries=3 covered_rows=9072 search_upper_bound=None
+```
+
+Upload the pinned typing file. The `/longdata` directory does not exist before this command; Modal creates it.
+
+```bash
+modal volume put initials-halo-runs \
+  /Users/Hetansh/halo-comp/data-friday/friday-typing-14336-u.jsonl \
+  /longdata/friday-typing-14336-u.jsonl
+modal volume get initials-halo-runs /longdata/friday-typing-14336-u.jsonl - | shasum -a 256
+```
+
+The second command must print `e842424e70adaba81b4aeb2be75be0567729726f2fde941befb0b1cc17a99ee5`.
+
+A person must read `/Users/Hetansh/halo-comp/research-r10/replayfix/out2/prompt-sample-30.jsonl` before the 09:00 answer spend. A wrong-speaker prompt, a rule that cannot be satisfied, or evaluation wording in a prompt blocks GPU 1.
+
+Materialize the four scaled adapters in the shared volume. The CPU Modal helper reads only the pinned parent adapter and writes `/mnt/halo/adapters/round10/scale-adapters.manifest.json` plus the four adapter directories.
+
+```bash
+modal run competition/initials/scripts/modal_scale_adapters.py \
+  --expected-input-weight-sha256 5f10b98083f5491228872d306c53e8152a34a576d58b224130c532b094e8a8b0
+```
+
+Stop condition: a parent-hash mismatch, an incomplete existing output, or a differing existing output stops the command. Do not delete an existing scaled adapter unless its receipt and input hash have been inspected.
+
+## GPU 1 at 09:00
+
+### Base answers for the replay prompts
+
+```bash
+modal run --detach competition/initials/scripts/modal_replay_answers.py \
+  --run-name friday-replay-base \
+  --prompt-sha256 d24361f853ee83519398e415f1fb3d968630fe2e820f5d5689efc16ce837ba41
+```
+
+Reads:
+
+- the regenerated rule and plain prompts, rebuilt in the Modal container and required to hash to `d24361f853ee83519398e415f1fb3d968630fe2e820f5d5689efc16ce837ba41` before the server starts;
+- `/mnt/halo/data-cache/raw/nemotron-tokenizer/`;
+- the base model `nvidia/NVIDIA-Nemotron-3.5-Bolt-E2B-BF16` at revision `a72c56a64fbff24246ca8ffb44e7e445c1d08631`.
+
+Writes under `/mnt/halo/instruction-replay/friday-replay-base/`:
+
+- `instruction-replay-answers.jsonl`;
+- `instruction-replay-answers.dropped.jsonl`;
+- `instruction-replay-answers.manifest.json`;
+- `replay-answers-summary.json`;
+- prompt-build, server and answer logs.
+
+Cost: the estimate is 15 to 20 minutes, $1.12 to $1.47. The Modal timeout is 90 minutes, a hard cost ceiling of about $6.44 at $4.29 per H100-hour.
+
+Stop conditions:
+
+- the rebuilt prompt hash differs from the pinned value;
+- more than 10 percent of answer candidates hit the length cap in `instruction-replay-answers.manifest.json` under `verification.candidate_drops.length_cap` divided by `verification.candidates`;
+- the full run does not write 1,528 answer rows plus dropped rows accounting for all 1,528 prompts.
+
+### Scaling screens and student pools
+
+Launch this grid after the adapter materialization command has finished. It can run in parallel with the base-answer job if Modal capacity allows; it does not read the answers.
+
+```bash
+modal run --detach competition/initials/scripts/modal_serve.py \
+  --mode grid \
+  --grid competition/initials/evaluation/grids/adapter-scale-round10.grid.json \
+  --run-name friday-gpu1-scale-pools
+```
+
+Reads:
+
+- the parent adapter and the four materialized adapters;
+- the v3 processed-data cache;
+- the pinned validation files `gate600u.jsonl` and `gate300-aac.jsonl` from the repository copy mounted at `/workspace`.
+
+Writes `/mnt/halo/results/friday-gpu1-scale-pools/grid-summary.json`, one output directory per grid entry, and a `grid-friday-gpu1-scale-pools-*.json` billing record. The teacher-pool artifact is:
+
+```text
+/mnt/halo/results/friday-gpu1-scale-pools/initials-v3-checkpoint-13252-filter-draws128-temperature1-topp1-rank-seqlogprob-data-v3/gate600u/scored-items.jsonl
+```
+
+The seen-AAC pool artifact is:
+
+```text
+/mnt/halo/results/friday-gpu1-scale-pools/initials-v3-checkpoint-13252-filter-draws128-temperature1-topp1-rank-seqlogprob-data-v3/gate300-aac/scored-items.jsonl
+```
+
+Cost: the pre-run estimate is 997 seconds, $1.1883. The GPU 1 planning cap is $3.50. Stop the grid if its billed time approaches 49 minutes or if any scale adapter fails `adapter_config.json` validation; do not substitute a new scale point during the run.
+
+Decision use: the best scale point is only a floor measurement. It is adopted alone only if its instruction drop is at most 3.0 points and dev typing loss is at most 1.0 point.
+
+## Tail arm A as soon as the base answers exist
+
+First confirm that the answer manifest is complete:
+
+```bash
+modal volume get initials-halo-runs \
+  /instruction-replay/friday-replay-base/instruction-replay-answers.manifest.json -
+```
+
+Then launch the integrated validate-assemble-hash-train job:
+
+```bash
+modal run --detach competition/initials/scripts/modal_instruction_tail.py \
+  --run-name friday-instruction-tail \
+  --answer-run-name friday-replay-base \
+  --initial-adapter /mnt/halo/checkpoints/a31c3df9b3e1/initials-v3/checkpoint-13252 \
+  --prompt-sha256 d24361f853ee83519398e415f1fb3d968630fe2e820f5d5689efc16ce837ba41 \
+  --typing-path /mnt/halo/longdata/friday-typing-14336-u.jsonl \
+  --existing-replay-path /mnt/halo/distill/sd-v1/general-sd.jsonl
+```
+
+Reads the answer manifest and answers, the uploaded typing file, the existing replay, `competition/initials/data/general_prompts.jsonl`, the Nemotron tokenizer, the recipe `competition/initials/recipes/initials-v3-instruction-tail.yaml`, and the parent adapter. The recipe is 1,024 steps at learning rate `3.5e-5`, with checkpoints at 512 and 1,024.
+
+Writes:
+
+- training checkpoints under `/mnt/halo/checkpoints/<commit-prefix>/initials-v3-instruction-tail/`;
+- stable published adapters at `/mnt/halo/adapters/round10/friday-instruction-tail/checkpoint-512` and `/mnt/halo/adapters/round10/friday-instruction-tail/checkpoint-1024`;
+- `/mnt/halo/instruction-tail/friday-instruction-tail/tail-run-receipt.json`;
+- `/mnt/halo/instruction-tail/friday-instruction-tail/tail.manifest.json`;
+- `/mnt/halo/instruction-tail/friday-instruction-tail/published-adapters.json`;
+- `/mnt/halo/instruction-tail/friday-instruction-tail/instruction-tail-summary.json`;
+- an `instruction-tail-friday-instruction-tail-*.json` billing record.
+
+Cost: the Modal timeout is 90 minutes, a hard cost ceiling of about $6.44. The GPU 4 planning cap for tail training plus screens is $8.00. Stop the arm if input validation fails, if `tail.manifest.json` does not report literal `over1024: 0`, or if either published adapter is missing or hash-mismatched.
+
+### 512 and 1,024 checkpoint screens
+
+Run the three-entry screen grid after the tail job publishes both adapters. Entry 1 is the v3-main reference needed by `decide_tail.py`; entries 2 and 3 are the two tail checkpoints.
+
+```bash
+modal run --detach competition/initials/scripts/modal_serve.py \
+  --mode grid \
+  --grid competition/initials/evaluation/grids/friday-tail-screen-round10.grid.json \
+  --run-name friday-tail-screens
+```
+
+Each entry screens `val-long-u`, `val-everyday-u` and `val-short-u` at 32 draws, temperature 1.0, top-p 1.0, `filter` decode and `seqlogprob` ranking, and also runs the one-seed 298-item instruction screen. The output root is `/mnt/halo/results/friday-tail-screens/`.
+
+Cost: GPU 4 is planned at $6.50 to $7.50 including tail training, with a hard planning stop at $8.00. Kill the arm at checkpoint 512 if its instruction drop is still above 7.0 points or typing is down more than 2.0 points.
+
+Download the three entry artifacts for the local decision:
+
+```bash
+mkdir -p ../out/friday-tail-decision
+modal volume get initials-halo-runs \
+  /results/friday-tail-screens/initials-v3-checkpoint-13252-filter-draws32-temperature1-topp1-rank-seqlogprob-general-instruction-data-v3 \
+  ../out/friday-tail-decision/reference
+modal volume get initials-halo-runs \
+  /results/friday-tail-screens/friday-instruction-tail-checkpoint-512-filter-draws32-temperature1-topp1-rank-seqlogprob-general-instruction-data-v3 \
+  ../out/friday-tail-decision/tail-512
+modal volume get initials-halo-runs \
+  /results/friday-tail-screens/friday-instruction-tail-checkpoint-1024-filter-draws32-temperature1-topp1-rank-seqlogprob-general-instruction-data-v3 \
+  ../out/friday-tail-decision/tail-1024
+```
+
+Run the decision for the recipe-complete checkpoint:
+
+```bash
+set +e
+$PY competition/initials/scripts/decide_tail.py \
+  --tail-entry ../out/friday-tail-decision/tail-1024 \
+  --reference-entry ../out/friday-tail-decision/reference \
+  --general-input competition/initials/data/general_instruction_prompts.jsonl \
+  --json-out ../out/friday-tail-decision/decision-1024.json \
+  --text-out ../out/friday-tail-decision/decision-1024.md
+code1024=$?
+set -e
+```
+
+Exit 0 means adopt; exit 1 means do not adopt. Also run the checkpoint-512 diagnostic decision:
+
+```bash
+set +e
+$PY competition/initials/scripts/decide_tail.py \
+  --tail-entry ../out/friday-tail-decision/tail-512 \
+  --reference-entry ../out/friday-tail-decision/reference \
+  --general-input competition/initials/data/general_instruction_prompts.jsonl \
+  --json-out ../out/friday-tail-decision/decision-512.json \
+  --text-out ../out/friday-tail-decision/decision-512.md
+code512=$?
+set -e
+```
+
+The typed adoption checks are the round-10 checks: overall instruction drop at most 4.0, held-out-family drop no worse than v3 main, typing point drop at most 1.0, and typing lower bound above -2.0. The long-sentence win claim requires +4.0 or more on `val-long-u` with the lower bound above zero. The claim is descriptive and stays outside the adoption gate. `val-long-u` has 524 service rows, so treat it as a guard; it does not prove transfer to long everyday sentences.
+
+## GPU 2 at 10:00
+
+Run the five-row real-adapter smoke in the foreground and chain the merged grid only when the smoke exits 0. The smoke uses the merged grid as its cost grid and raises before the full grid when its extrapolation exceeds the internal $4 beam budget.
+
+```bash
+modal run competition/initials/scripts/modal_serve.py \
+  --mode beam-smoke \
+  --grid competition/initials/evaluation/grids/friday-beam-smoke-round10.grid.json \
+  --cost-grid competition/initials/evaluation/grids/friday-beam-merged-round10.grid.json \
+  --run-name friday-gpu2-beam-smoke \
+&& modal run --detach competition/initials/scripts/modal_serve.py \
+  --mode grid \
+  --grid competition/initials/evaluation/grids/friday-beam-merged-round10.grid.json \
+  --run-name friday-gpu2-beam
+```
+
+The merged grid is one Modal job with 11 entries:
+
+1. exact search, beam 32, first 50 rows of dev and the three typing validation panels;
+2. the same exact search at beam 16;
+3. full-row exact search, beam 32, on `gate600u` and seen `gate300`;
+4. base-prior 0.15 sweep;
+5. base-prior 0.25 sweep;
+6. monotone correction, at most 2 actions, on 50 Turk plus 50 dev rows;
+7. monotone correction, at most 2 actions, on the 351 name rows;
+8. private memory as prompt evidence on 50 Turk plus 50 dev rows;
+9. private memory as bonus 2.0 evidence on 50 Turk plus 50 dev rows;
+10. private memory as prompt evidence on the 351 name rows;
+11. private memory as bonus 2.0 evidence on the 351 name rows.
+
+The slip tier is absent because its GPU test is Saturday work. The drop order is the two base-prior entries, then the name-row correction entry, then the slip tier. Since the slip tier is already absent, an over-budget grid after the first two drops means the capability evidence is reduced rather than reordered.
+
+Writes:
+
+- smoke summary `/mnt/halo/results/friday-gpu2-beam-smoke/smoke-summary.json`;
+- merged-grid summary `/mnt/halo/results/friday-gpu2-beam/grid-summary.json`;
+- per-entry `per-item.jsonl` and `scored-items.jsonl` artifacts.
+
+The teacher exact artifact is the full `gate600u` file from entry 3:
+
+```text
+/mnt/halo/results/friday-gpu2-beam/initials-v3-checkpoint-13252-beam-rank-seqlogprob-data-v3/gate600u/scored-items.jsonl
+```
+
+The seen-gate diagnostic artifact is:
+
+```text
+/mnt/halo/results/friday-gpu2-beam/initials-v3-checkpoint-13252-beam-rank-seqlogprob-data-v3/gate300/scored-items.jsonl
+```
+
+Every beam artifact stores the full `candidates` list with sequence scores where the search returned them. Use those artifacts for the later CPU calibration fit; Friday schedules no calibration GPU job.
+
+Cost: the static planning range in `friday-beam-merged-round10.cost.json` is $0.65 to $3.39. The smoke's measured extrapolation is authoritative. The hard planning caps are $5.00 for GPU 2 and $3.00 for the marginal capability entries. Stop before launch if the smoke fails or projects over budget. After launch, stop the job if billing approaches 70 H100-minutes or if the exact entries finish with artifact errors.
+
+## GPU 3 at 11:30
+
+Warm the teacher snapshot on CPU before attaching the H100:
+
+```bash
+PYTHONPATH=. modal run competition/initials/scripts/modal_teacher_prefetch.py
+```
+
+Run the five-row smoke first. It loads the real teacher, searches five real rows, writes `/mnt/halo/teacher-gate/teacher-gate-r10-smoke/verdict.json` with status `smoke_complete`, and exits nonzero on an error or cap. The smoke verdict is operational evidence only; it cannot be finalized into a teacher pass.
+
+```bash
+PYTHONPATH=. modal run competition/initials/scripts/modal_teacher_gate.py \
+  --gate-rows competition/initials/evaluation/validation/gate300u.jsonl \
+  --student-exact /mnt/halo/results/friday-gpu2-beam/initials-v3-checkpoint-13252-beam-rank-seqlogprob-data-v3/gate600u/scored-items.jsonl \
+  --student-pools /mnt/halo/results/friday-gpu1-scale-pools/initials-v3-checkpoint-13252-filter-draws128-temperature1-topp1-rank-seqlogprob-data-v3/gate600u/scored-items.jsonl \
+  --fallback-rows competition/initials/evaluation/validation/gate600u.jsonl \
+  --diagnostic-rows competition/initials/evaluation/validation/gate300.jsonl \
+  --diagnostic-student-exact /mnt/halo/results/friday-gpu2-beam/initials-v3-checkpoint-13252-beam-rank-seqlogprob-data-v3/gate300/scored-items.jsonl \
+  --run-name teacher-gate-r10-smoke \
+  --smoke \
+  --smoke-rows 5 \
+  --max-seconds 900 \
+  --max-cost-usd 1.07
+```
+
+Run the full gate against the real GPU 1 and GPU 2 artifacts only after the smoke exits 0:
+
+```bash
+PYTHONPATH=. modal run --detach competition/initials/scripts/modal_teacher_gate.py \
+  --gate-rows competition/initials/evaluation/validation/gate300u.jsonl \
+  --student-exact /mnt/halo/results/friday-gpu2-beam/initials-v3-checkpoint-13252-beam-rank-seqlogprob-data-v3/gate600u/scored-items.jsonl \
+  --student-pools /mnt/halo/results/friday-gpu1-scale-pools/initials-v3-checkpoint-13252-filter-draws128-temperature1-topp1-rank-seqlogprob-data-v3/gate600u/scored-items.jsonl \
+  --fallback-rows competition/initials/evaluation/validation/gate600u.jsonl \
+  --diagnostic-rows competition/initials/evaluation/validation/gate300.jsonl \
+  --diagnostic-student-exact /mnt/halo/results/friday-gpu2-beam/initials-v3-checkpoint-13252-beam-rank-seqlogprob-data-v3/gate300/scored-items.jsonl \
+  --run-name teacher-gate-r10-v1 \
+  --model-id google/gemma-4-26B-A4B-it \
+  --revision 4d7ae4984b7db7de8f8457170b3f1a419ee76d52 \
+  --max-seconds 3776 \
+  --max-cost-usd 4.50
+```
+
+The 600-row exact artifact is valid for the 300-row comparison because the first 300 ids of `gate600u` are the `gate300u` ids in the same order. The pool artifact must cover all 600 fallback ids.
+
+Writes under `/mnt/halo/teacher-gate/teacher-gate-r10-v1/`:
+
+- `teacher-blind-top3-predictions.jsonl`;
+- `teacher-rerank-scoring-predictions.jsonl` when the fallback runs;
+- `teacher-aac-diagnostic-predictions.jsonl`;
+- copied input manifests;
+- `verdict.json`.
+
+The blind pass rule is +30 net hits with exact McNemar p below 0.05, at least +8 net on everyday and service, non-negative net on the 40 human-written everyday rows, at least +10 net on the 190 non-SODA rows, at least 15 teacher hits absent from the student's 128-draw pool, and at most 5 bad style rows in 50. The `gate600u` rerank is a scoring test with the +72 bar. Seen `gate300` and its 75 AAC rows are diagnostic only.
+
+Cost: the cap is 3,776 seconds, 62.93 H100-minutes, $4.50. Stop at the cap, at the 25-row exact-search projection over 35 minutes, or when the artifact pairing validation fails. Do not launch a second teacher on Friday.
+
+The H100 run ends in `style_review_required` after the exact generation and diagnostics. It does not generate the decisional style sample. Generate the 50 primary replies through the pinned HF Inference Providers route (`deepinfra`, approved model revision verified before the first request):
+
+```bash
+HFSTYLE=/Users/Hetansh/halo-comp/data-friday/teacher-style
+mkdir -p "$HFSTYLE"
+$PY -m competition.initials.scripts.teacher_hosted_style \
+  --gate-rows competition/initials/evaluation/validation/gate300u.jsonl \
+  --output "$HFSTYLE/style-primary.jsonl" \
+  --review-template "$HFSTYLE/review-primary-template.json" \
+  --max-cost-usd 0.50
+```
+
+The command writes the sample and a review template, prints token use and the estimated provider cost, and refuses if the provider estimate crosses $0.50. Stop if the provider is not live, the Hub revision differs from `4d7ae4984b7db7de8f8457170b3f1a419ee76d52`, any row fails, or the cost cap trips. Copy the template to `review-primary.json`, keep its `sample_sha256` unchanged, fill `bad_count`, `bad_row_ids` drawn only from the 50 sampled row ids, `reviewer` and `notes`, then finalize the primary read:
+
+```bash
+PYTHONPATH=. modal run competition/initials/scripts/modal_teacher_gate.py \
+  --finalize-only \
+  --run-name teacher-gate-r10-v1 \
+  --style-sample "$HFSTYLE/style-primary.jsonl" \
+  --style-review "$HFSTYLE/review-primary.json"
+```
+
+Finalization copies the hosted sample into the run directory, validates its 50 row ids, messages, model, revision, provider, seeds and decoding metadata against the sealed panel, and refuses a partial or changed generation. If the finalized verdict passes, the teacher branch may continue. If it fails for accuracy, stop; no repair is allowed.
+
+If every accuracy check passed and only the style check failed, reopen the one repair slot. This is a CPU bookkeeping call, not another H100 generation:
+
+```bash
+PYTHONPATH=. modal run competition/initials/scripts/modal_teacher_gate.py \
+  --repair-style-only \
+  --run-name teacher-gate-r10-v1
+```
+
+Then generate and read the one repaired hosted sample:
+
+```bash
+$PY -m competition.initials.scripts.teacher_hosted_style \
+  --gate-rows competition/initials/evaluation/validation/gate300u.jsonl \
+  --output "$HFSTYLE/style-repair.jsonl" \
+  --review-template "$HFSTYLE/review-repair-template.json" \
+  --prompt-repair \
+  --max-cost-usd 0.50
+```
+
+Copy the repair template to `review-repair.json`, fill it under the same hash and row-id rules, and finalize the repaired sample:
+
+```bash
+PYTHONPATH=. modal run competition/initials/scripts/modal_teacher_gate.py \
+  --finalize-only \
+  --run-name teacher-gate-r10-v1 \
+  --style-prompt-repair \
+  --style-sample "$HFSTYLE/style-repair.jsonl" \
+  --style-review "$HFSTYLE/review-repair.json"
+```
+
+No second repair is allowed. The 11:15 IST rule is absolute: if the hardened gate has not passed its re-review by then, skip every teacher spend on Friday.
+
+## Conditional KL rescue
+
+Use the round-10 trigger, not the older lane wording: run the rescue only if the best tail's instruction drop is above 4.0 points, or above 3.5 points when Friday still has at least $8.00 of slack. Adopt it only if the same evaluation puts instruction drop at 3.5 or less, it beats the tail by at least 1.0 instruction point, and typing loss is at most 1.5 points. The older `research-r10/klrescue/report.md` says trigger above 3.5 and adopt at 3.0 or less; the newer plan overrides those numbers. The operational sequence below is the report's sequence: build the block, smoke, then run.
+
+### Build and freeze the block
+
+Download the inputs locally:
+
+```bash
+KLB=/Users/Hetansh/halo-comp/data-friday/kl-block
+mkdir -p "$KLB/inputs" "$KLB/build"
+modal volume get initials-halo-runs \
+  /instruction-replay/friday-replay-base/instruction-replay-answers.jsonl \
+  "$KLB/inputs/instruction-replay-answers.jsonl"
+modal volume get initials-halo-runs \
+  /distill/sd-v1/general-sd.jsonl \
+  "$KLB/inputs/general-sd.jsonl"
+modal volume get initials-halo-runs \
+  /data-cache/raw/nemotron-tokenizer \
+  "$KLB/inputs/nemotron-tokenizer"
+```
+
+Build exactly 4,800 rows and write the recipe hash sidecar:
+
+```bash
+$PY -m competition.initials.data.build_kl_block \
+  --verified-answers "$KLB/inputs/instruction-replay-answers.jsonl" \
+  --existing-replay "$KLB/inputs/general-sd.jsonl" \
+  --general-check competition/initials/data/general_prompts.jsonl \
+  --tokenizer-dir "$KLB/inputs/nemotron-tokenizer" \
+  --output-dir "$KLB/build" \
+  --recipe competition/initials/recipes/initials-v4-klrescue.yaml
+```
+
+Expected output starts with `rows=4800`. The builder also rewrites `competition/initials/recipes/initials-v4-klrescue.data-sha256.json` from its placeholder to the real block hash. Commit that freeze before launch because the Modal launcher refuses a dirty checkout:
+
+```bash
+git add competition/initials/recipes/initials-v4-klrescue.data-sha256.json
+git commit -m "Freeze the KL rescue replay block"
+```
+
+Upload the block and verify its hash:
+
+```bash
+modal volume put initials-halo-runs \
+  "$KLB/build/replay-block.jsonl" \
+  /data/processed-v4/replay-block.jsonl
+modal volume get initials-halo-runs /data/processed-v4/replay-block.jsonl - | shasum -a 256
+```
+
+The printed hash must equal the value in `competition/initials/recipes/initials-v4-klrescue.data-sha256.json` and in `$KLB/build/kl-block.manifest.json`.
+
+### Run the 5-step smoke
+
+Read the published checkpoint-1024 adapter hash and launch the smoke. If the decision selected checkpoint 512 instead, replace both occurrences of `checkpoint-1024` with `checkpoint-512` and read that hash.
+
+```bash
+TAIL_ADAPTER_SHA=$(modal volume get initials-halo-runs \
+  /instruction-tail/friday-instruction-tail/published-adapters.json - \
+  | python3 -c 'import json,sys; d=json.load(sys.stdin); print(next(x["sha256"]["adapter_model.safetensors"] for x in d["checkpoints"] if x["path"].endswith("checkpoint-1024")))')
+modal run --detach competition/initials/scripts/modal_app.py \
+  --mode klrescue-smoke \
+  --recipe competition/initials/recipes/initials-v4-klrescue.yaml \
+  --initial-adapter /mnt/halo/adapters/round10/friday-instruction-tail/checkpoint-1024 \
+  --expected-adapter-hash "$TAIL_ADAPTER_SHA"
+```
+
+The smoke consumes the first 80 rows at batch 8 by accumulation 2 and writes a timestamped `initials-v4-klrescue-smoke-<timestamp>` directory under `/mnt/halo/checkpoints/<commit-prefix>/`. Its hard timeout is 30 minutes, about $2.15.
+
+Stop conditions: the first `distillation_loss` must be finite and positive; the receipt must be complete; there must be no adapter hash mismatch, row-count failure or rendered-length failure. If the smoke OOMs, retry it once with `--gradient-checkpointing` appended, and use the same flag for the full run.
+
+### Run the full rescue
+
+```bash
+modal run --detach competition/initials/scripts/modal_app.py \
+  --mode klrescue \
+  --recipe competition/initials/recipes/initials-v4-klrescue.yaml \
+  --initial-adapter /mnt/halo/adapters/round10/friday-instruction-tail/checkpoint-1024 \
+  --expected-adapter-hash "$TAIL_ADAPTER_SHA"
+```
+
+The full run is 300 steps. Its output is `checkpoint-300` under `/mnt/halo/checkpoints/<commit-prefix>/initials-v4-klrescue-<timestamp>/`, with `klrescue-receipt.json` in the same directory. The timeout is 55 minutes, about $3.93. Use only the `checkpoint-300` named by a completed receipt.
+
+The rescue adapter still needs the same validation and instruction screen before adoption. Do not treat a completed training receipt as a quality pass.
+
+## Artifact checks before handoff
+
+At the end of Friday, download the small summaries needed for the report:
+
+```bash
+mkdir -p ../out/friday-summaries
+modal volume get initials-halo-runs /results/friday-gpu1-scale-pools/grid-summary.json ../out/friday-summaries/gpu1-grid-summary.json
+modal volume get initials-halo-runs /results/friday-gpu2-beam-smoke/smoke-summary.json ../out/friday-summaries/gpu2-smoke-summary.json
+modal volume get initials-halo-runs /results/friday-gpu2-beam/grid-summary.json ../out/friday-summaries/gpu2-grid-summary.json
+modal volume get initials-halo-runs /instruction-tail/friday-instruction-tail/instruction-tail-summary.json ../out/friday-summaries/instruction-tail-summary.json
+modal volume get initials-halo-runs /teacher-gate/teacher-gate-r10-v1/verdict.json ../out/friday-summaries/teacher-verdict.json
+```
+
+A Friday artifact is not evidence unless its summary or manifest exists, its input hashes match the pinned values above, and its billing record exists under `/mnt/halo/billing/`.

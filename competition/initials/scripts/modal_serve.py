@@ -102,6 +102,7 @@ PANEL_KEYS = {
     "imagine-test": "imagine-test",
     "spanish": "spanish-original-test",
     "turk": "turk",
+    "gate300": "gate300",
     "gate300u": "gate300u",
     "gate600u": "gate600u",
     "gate300-aac": "gate300-aac",
@@ -109,7 +110,15 @@ PANEL_KEYS = {
     "val-everyday-u": "val-everyday-u",
     "val-short-u": "val-short-u",
 }
-REPO_VALIDATION_PANELS = {"gate300u", "gate600u", "gate300-aac", "val-long-u", "val-everyday-u", "val-short-u"}
+REPO_VALIDATION_PANELS = {
+    "gate300",
+    "gate300u",
+    "gate600u",
+    "gate300-aac",
+    "val-long-u",
+    "val-everyday-u",
+    "val-short-u",
+}
 VALIDATION_PANEL_MANIFEST = Path("competition/initials/evaluation/validation/validation-panels.manifest.json")
 EXACT_METRICS = ("exact_words@1", "exact_words@3", "exact_words@5")
 PROCESSED_CACHE_ROOT = VOLUME_ROOT / "processed-cache"
@@ -2054,6 +2063,8 @@ def beam_smoke_search_upper_bound(expanded: list[dict[str, Any]], processed_dirs
             searches += rows * int(options.correction_max_steps)
         if options.repair_sim == "strategy1":
             searches += rows * 2 * int(options.repair_max_steps)
+        if options.slip == "on":
+            searches += rows
         entries.append(
             {
                 "position": entry["position"],

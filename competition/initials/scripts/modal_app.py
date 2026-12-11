@@ -12,6 +12,7 @@ from pathlib import Path
 
 import modal
 
+from competition.initials.scripts.modal_checkpoints import link_checkpoints
 from competition.initials.scripts.recipe_pins import data_hash_pin_path
 
 _HERE = Path(__file__).resolve()
@@ -395,17 +396,6 @@ def beam_panel_path(panel: str) -> str:
         write_jsonl(output, rows)
         return str(output)
     raise ValueError("panel must be an existing file, dev, tm1, taskmaster1-test, tm1-cai or turk-corrected")
-
-
-def link_checkpoints(commit: str) -> Path:
-    """Point the recipes' checkpoint folder at the run volume, so a crash keeps every saved step."""
-    target = Path("/mnt/halo/checkpoints") / commit[:12]
-    target.mkdir(parents=True, exist_ok=True)
-    link = Path("/tmp/initials-checkpoints")
-    if link.is_symlink() or link.exists():
-        link.unlink()
-    link.symlink_to(target, target_is_directory=True)
-    return target
 
 
 @app.function(image=image, gpu="H100", volumes={"/mnt/halo": volume}, timeout=24 * 3600)

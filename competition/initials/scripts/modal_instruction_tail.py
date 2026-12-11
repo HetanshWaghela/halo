@@ -9,15 +9,60 @@ from typing import Any
 
 import modal
 
-from competition.initials.evaluation.jsonl import write_json
+from competition.initials.evaluation.jsonl import sha256_file, write_json
 from competition.initials.scripts import modal_serve
+from competition.initials.scripts.modal_checkpoints import link_checkpoints
 from competition.initials.scripts.modal_replay_answers import TOKENIZER_DIR, ensure_tokenizer_files
 from competition.initials.scripts.run_instruction_tail import run_integrated_tail
+
+TAIL_OUTPUT_NAME = "initials-v3-instruction-tail"
+TAIL_PUBLISH_STEPS = (512, 1024)
+
+
+def adapter_file_hashes(path: Path) -> dict[str, str]:
+    hashes = {}
+    for name in ("adapter_config.json", "adapter_model.safetensors"):
+        file_path = path / name
+        if not file_path.is_file():
+            raise FileNotFoundError(f"tail checkpoint is missing {name}: {path}")
+        hashes[name] = sha256_file(file_path)
+    return hashes
+
+
+def publish_tail_checkpoint(source: Path, target: Path) -> dict[str, object]:
+    source_hashes = adapter_file_hashes(source)
+    if target.exists():
+        try:
+            target_hashes = adapter_file_hashes(target)
+        except (FileNotFoundError, ValueError) as error:
+            raise ValueError(
+                f"published tail checkpoint is incomplete; remove it before retrying: {target}"
+            ) from error
+        if target_hashes != source_hashes:
+            raise ValueError(
+                f"published tail checkpoint differs from the new run; remove it before retrying: {target}"
+            )
+        reused = True
+        copied = {"files": 0, "bytes": 0}
+    else:
+        copied = modal_serve.copy_tree_atomic(source, target)
+        reused = False
+    output_hashes = adapter_file_hashes(target)
+    if output_hashes != source_hashes:
+        raise ValueError(f"published tail checkpoint hash mismatch: {target}")
+    return {
+        "source": str(source),
+        "path": str(target),
+        "reused": reused,
+        "copied": copied,
+        "sha256": output_hashes,
+    }
+
 
 app = modal.App("initials-instruction-tail")
 
 
-@app.function(image=modal_serve.image, gpu="H100", volumes={"/mnt/halo": modal_serve.volume}, timeout=4 * 60 * 60)
+@app.function(image=modal_serve.image, gpu="H100", volumes={"/mnt/halo": modal_serve.volume}, timeout=90 * 60)
 def run_instruction_tail_modal(
     run_name: str,
     commit: str,
@@ -32,6 +77,7 @@ def run_instruction_tail_modal(
     os.chdir("/workspace")
     run_name = modal_serve.clean_name(run_name, "run name")
     output_dir = Path("/tmp/initials-data/instruction-tail")
+    checkpoint_root = link_checkpoints(commit)
     ensure_tokenizer_files()
     answer_dir = (
         modal_serve.VOLUME_ROOT / "instruction-replay" / modal_serve.clean_name(answer_run_name, "answer run name")
@@ -50,8 +96,21 @@ def run_instruction_tail_modal(
         Path(initial_adapter),
         prompt_sha256,
     )
+    training_root = checkpoint_root / TAIL_OUTPUT_NAME
+    publish_root = modal_serve.VOLUME_ROOT / "adapters" / "round10" / run_name
+    published = [
+        publish_tail_checkpoint(training_root / f"checkpoint-{step}", publish_root / f"checkpoint-{step}")
+        for step in TAIL_PUBLISH_STEPS
+    ]
+    publish_manifest = {
+        "schema": 1,
+        "kind": "instruction-tail-published-adapters",
+        "run_name": run_name,
+        "checkpoints": published,
+    }
     persist_dir = modal_serve.VOLUME_ROOT / "instruction-tail" / run_name
     persist_dir.mkdir(parents=True, exist_ok=True)
+    write_json(persist_dir / "published-adapters.json", publish_manifest)
     for name in ("tail-run-receipt.json", "tail.manifest.json"):
         shutil.copy2(output_dir / name, persist_dir / name)
     document = {
@@ -62,9 +121,22 @@ def run_instruction_tail_modal(
         "image_digest": digest,
         "receipt": receipt,
         "persist_dir": str(persist_dir),
+        "checkpoint_root": str(checkpoint_root),
+        "published_adapters": published,
         "billed_seconds": int(time.time() - start) + 1,
     }
     write_json(persist_dir / "instruction-tail-summary.json", document)
+    modal_serve.billing_record(
+        "instruction-tail",
+        run_name,
+        {
+            "run_name": run_name,
+            "commit": commit,
+            "image_digest": digest,
+            "billed_seconds": document["billed_seconds"],
+            "returncode": 0,
+        },
+    )
     modal_serve.volume.commit()
     return document
 

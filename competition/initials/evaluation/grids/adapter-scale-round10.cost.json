@@ -1,9 +1,6 @@
 {
   "adapter_materialization_commands": [
-    "python -m competition.initials.scripts.scale_adapter --input /mnt/halo/checkpoints/a31c3df9b3e1/initials-v3/checkpoint-13252 --output /mnt/halo/adapters/round10/initials-v3-checkpoint-13252-uniform075 --lambda 0.75",
-    "python -m competition.initials.scripts.scale_adapter --input /mnt/halo/checkpoints/a31c3df9b3e1/initials-v3/checkpoint-13252 --output /mnt/halo/adapters/round10/initials-v3-checkpoint-13252-uniform085 --lambda 0.85",
-    "python -m competition.initials.scripts.scale_adapter --input /mnt/halo/checkpoints/a31c3df9b3e1/initials-v3/checkpoint-13252 --output /mnt/halo/adapters/round10/initials-v3-checkpoint-13252-upper-mlp15-34-060 --lambda 0.6 --upper-mlp-layers 15-34",
-    "python -m competition.initials.scripts.scale_adapter --input /mnt/halo/checkpoints/a31c3df9b3e1/initials-v3/checkpoint-13252 --output /mnt/halo/adapters/round10/initials-v3-checkpoint-13252-upper-mlp15-34-075 --lambda 0.75 --upper-mlp-layers 15-34"
+    "modal run competition/initials/scripts/modal_scale_adapters.py --expected-input-weight-sha256 5f10b98083f5491228872d306c53e8152a34a576d58b224130c532b094e8a8b0"
   ],
   "calculation": {
     "instruction_seconds_per_scale": 39.268038748832865,
@@ -35,7 +32,7 @@
     "The instruction screen is the committed 298-row instruction-only subset of general_prompts.jsonl at one seed (42).",
     "Scaling screens deliberately use 32 draws; 128 draws appear only in the gate/student-pool entry.",
     "The student-pool entry writes grid-format scored-items artifacts for gate600u and the 75 seen-gate AAC rows.",
-    "Adapter artifacts are inputs to the grid and must be materialized with scale_adapter.py before launch."
+    "Adapter artifacts are inputs to the grid and must be materialized in the shared volume with modal_scale_adapters.py before launch."
   ],
   "schema": 1,
   "work": {
@@ -47,5 +44,10 @@
     "scales": 5,
     "student_pool_draws": 128,
     "student_pool_rows": 675
+  },
+  "parent_adapter": {
+    "path": "/mnt/halo/checkpoints/a31c3df9b3e1/initials-v3/checkpoint-13252",
+    "adapter_config_sha256": "d2c239523cb0ab5078e6471693dacc006b721c01f434493d7e1fa30c49557410",
+    "adapter_model_sha256": "5f10b98083f5491228872d306c53e8152a34a576d58b224130c532b094e8a8b0"
   }
 }

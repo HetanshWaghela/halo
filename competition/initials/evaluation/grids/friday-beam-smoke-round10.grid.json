@@ -1,0 +1,18 @@
+{
+  "schema": 1,
+  "runs": [
+    {
+      "model": "checkpoints/a31c3df9b3e1/initials-v3/checkpoint-13252",
+      "panels": [
+        "dev"
+      ],
+      "row-limit": 5,
+      "general": false,
+      "repeats": 1,
+      "decode": "beam",
+      "rank": "seqlogprob",
+      "beam-width": 32,
+      "data-version": "v3"
+    }
+  ]
+}

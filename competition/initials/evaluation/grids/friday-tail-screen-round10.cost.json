@@ -1,0 +1,28 @@
+{
+  "schema": 1,
+  "grid": "friday-tail-screen-round10.grid.json",
+  "estimate_kind": "pre-run planning allocation from PLAN-V4-FRIDAY, not a measured grid estimate",
+  "h100_hour_usd": 4.29,
+  "work": {
+    "entries": 3,
+    "validation_rows_per_entry": 3024,
+    "draws_per_row": 32,
+    "validation_draws_total": 290304,
+    "instruction_items_per_entry": 298
+  },
+  "estimate": {
+    "tail_training_cost_usd_range": [
+      1.12,
+      1.47
+    ],
+    "gpu4_total_cost_usd_range": [
+      6.5,
+      7.5
+    ],
+    "gpu4_hard_cap_usd": 8.0
+  },
+  "stop_conditions": [
+    "Kill checkpoint-512 for an arm if its instruction drop is still above 7.0 or typing is down more than 2.0 points.",
+    "Do not run the checkpoint-1024 decision as an adoption candidate unless its entry has all three validation panels and the instruction artifact."
+  ]
+}

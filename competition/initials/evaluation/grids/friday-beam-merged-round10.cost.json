@@ -1,0 +1,84 @@
+{
+  "schema": 1,
+  "grid": "friday-beam-merged-round10.grid.json",
+  "smoke_grid": "friday-beam-smoke-round10.grid.json",
+  "estimate_kind": "pre-run static planning estimate; the chained five-row beam smoke replaces it with a measured row time before launch",
+  "h100_hour_usd": 4.29,
+  "work": {
+    "entries": 11,
+    "exact_validation_rows": 400,
+    "teacher_artifact_rows": 900,
+    "base_prior_rows": 400,
+    "correction_control_rows": 100,
+    "correction_name_rows": 351,
+    "memory_control_rows": 200,
+    "memory_name_rows": 702,
+    "row_search_upper_bound": 3955,
+    "capability_row_search_upper_bound": 2655
+  },
+  "planning_inputs": {
+    "beam_row_seconds_range": [
+      0.05,
+      0.5
+    ],
+    "base_prior_extra_scoring_minutes_range": [
+      0.8,
+      2.4
+    ],
+    "shared_data_load_and_entry_overhead_minutes_range": [
+      5.0,
+      12.0
+    ],
+    "basis": "review-exact-search reported 0.05 to 0.5 seconds per beam row and 2 to 6 minutes of added base-prior scoring per 1,000 rows; this grid has 400 base-prior rows"
+  },
+  "estimate": {
+    "total_minutes_range": [
+      9.1,
+      47.36
+    ],
+    "total_cost_usd_range": [
+      0.65,
+      3.39
+    ],
+    "marginal_capability_minutes_range": [
+      3.01,
+      24.53
+    ],
+    "marginal_capability_cost_usd_range": [
+      0.22,
+      1.76
+    ],
+    "gpu2_hard_cap_usd": 5.0,
+    "capability_hard_cap_usd": 3.0
+  },
+  "drop_order": [
+    {
+      "position": 1,
+      "group": "base-prior-sweep",
+      "grid_positions": [
+        4,
+        5
+      ],
+      "row_searches_removed": 400
+    },
+    {
+      "position": 2,
+      "group": "correction-name-rows",
+      "grid_positions": [
+        7
+      ],
+      "row_searches_removed": 1053
+    },
+    {
+      "position": 3,
+      "group": "slip-tier",
+      "grid_positions": [],
+      "note": "already absent from Friday because its GPU test is Saturday work"
+    }
+  ],
+  "notes": [
+    "The beam-smoke cost projection is authoritative on Friday. Do not launch the merged grid if it projects over budget.",
+    "Base-prior rescoring is not represented as a row search in the static count; the estimate above carries a separate 0.8 to 2.4 minute allowance.",
+    "Every entry writes per-item and scored-items artifacts with every returned candidate score for the later CPU calibration fit."
+  ]
+}
