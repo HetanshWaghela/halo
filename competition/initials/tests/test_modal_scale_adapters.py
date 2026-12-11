@@ -25,6 +25,7 @@ class ModalScaleAdaptersTest(unittest.TestCase):
         self.assertEqual(
             [
                 "initials-v3-checkpoint-13252-uniform075",
+                "initials-v3-checkpoint-13252-uniform080",
                 "initials-v3-checkpoint-13252-uniform085",
                 "initials-v3-checkpoint-13252-upper-mlp15-34-060",
                 "initials-v3-checkpoint-13252-upper-mlp15-34-075",
@@ -40,7 +41,7 @@ class ModalScaleAdaptersTest(unittest.TestCase):
             self.make_parent(parent)
             expected = sha256_file(parent / ADAPTER_WEIGHTS)
             first = modal_scale_adapters.materialize_scale_adapters_in_volume(parent, output, expected)
-            self.assertEqual(4, len(first["outputs"]))
+            self.assertEqual(len(modal_scale_adapters.SCALE_SPECS), len(first["outputs"]))
             self.assertTrue(all(not item["reused"] for item in first["outputs"]))
             second = modal_scale_adapters.materialize_scale_adapters_in_volume(parent, output, expected)
             self.assertTrue(all(item["reused"] for item in second["outputs"]))

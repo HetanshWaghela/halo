@@ -17,7 +17,7 @@ STATIC_PANEL_ROWS = {
     "turk": 253,
     "name-rows": 1_710,
 }
-GRID_KINDS = ("scale", "beam-smoke", "beam-merged", "beam-lean", "tail-screen", "tail-confirm")
+GRID_KINDS = ("scale", "beam-smoke", "beam-merged", "beam-lean", "tail-screen", "tail-confirm", "scale-confirm")
 MEMORY_CONTROL_STORE = "/workspace/competition/initials/evaluation/memory-control-store.json"
 
 
@@ -322,6 +322,46 @@ def check_tail_confirm_grid(expanded: list[dict[str, Any]]) -> None:
         raise ValueError("tail confirmation must include a published instruction-tail checkpoint")
 
 
+SCALE_CONFIRM_PANELS = ["val-long-u", "val-everyday-u", "val-short-u"]
+
+
+def check_scale_confirm_grid(expanded: list[dict[str, Any]]) -> None:
+    """Round-13 confirmation of inference-time adapter scaling on parent-unseen panels."""
+    typing = [entry for entry in expanded if not entry["general"]]
+    general = [entry for entry in expanded if entry["general"]]
+    if any(entry["panels"] for entry in general):
+        raise ValueError("scale-confirm general entries must not carry typing panels")
+    for entry in typing:
+        options = entry["options"]
+        if entry["panels"][-3:] != SCALE_CONFIRM_PANELS:
+            raise ValueError("every scale-confirm typing entry must end with the three parent-unseen panels in order")
+        if (
+            options["decode"] != "filter"
+            or options["rank"] != "seqlogprob"
+            or options["draws"] != 32
+            or float(options["temperature"]) != 1.0
+            or float(options["top_p"]) != 1.0
+            or entry["data_version"] != "v3"
+            or entry["repeats"] != 1
+        ):
+            raise ValueError("scale-confirm typing entries must be one-seed v3 filter screens with 32 draws")
+    models = sorted({str(entry["model"]) for entry in typing})
+    expected = {
+        "checkpoints/a31c3df9b3e1/initials-v3/checkpoint-13252",
+        "adapters/round10/initials-v3-checkpoint-13252-uniform080",
+        "adapters/round10/initials-v3-checkpoint-13252-uniform085",
+    }
+    if {volume_relative(model) for model in models} != expected:
+        raise ValueError("scale-confirm typing must cover the v3 reference and the 0.80 and 0.85 scaled adapters")
+    general_models = {volume_relative(str(entry["model"])) for entry in general}
+    if general_models != expected - {"checkpoints/a31c3df9b3e1/initials-v3/checkpoint-13252"}:
+        raise ValueError("scale-confirm general checks must cover exactly the 0.80 and 0.85 scaled adapters")
+    if any(entry["repeats"] != 3 for entry in general):
+        raise ValueError("scale-confirm general checks must use three repeats")
+    if any(entry["options"]["decode"] == "beam" for entry in expanded):
+        raise ValueError("the scale-confirm grid must not contain beam entries")
+
+
 def check_grid(path: Path, kind: str) -> dict[str, Any]:
     validation_info = validation_panel_info()
     expanded, model_paths = expand_checked_grid(path)
@@ -337,6 +377,8 @@ def check_grid(path: Path, kind: str) -> dict[str, Any]:
         check_tail_screen_grid(expanded)
     elif kind == "tail-confirm":
         check_tail_confirm_grid(expanded)
+    elif kind == "scale-confirm":
+        check_scale_confirm_grid(expanded)
     else:
         raise ValueError(f"unknown grid kind {kind!r}")
     counts = [entry_search_counts(entry, validation_info) for entry in expanded]
