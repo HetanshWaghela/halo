@@ -56,6 +56,8 @@ def verified_row(index, kind):
             "letters": "",
             "model": BASE_MODEL,
             "model_revision": BASE_REVISION,
+            "rule_binding": kind == "rule",
+            "verification": {"binding": kind == "rule"} if kind == "rule" else {},
         },
     }
     if checks:
@@ -299,6 +301,16 @@ class TailAssemblerTest(unittest.TestCase):
             selected, stats = verified_replay_rows(path, rule_cap=1, plain_cap=0, seed=42, renderer=SmallRenderer())
             self.assertEqual([], selected)
             self.assertEqual(1, stats["wrong_base_provenance_dropped"])
+
+    def test_rule_rows_without_a_binding_flag_are_dropped(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "verified.jsonl"
+            row = verified_row(1, "rule")
+            del row["meta"]["rule_binding"]
+            write_jsonl(path, [row])
+            selected, stats = verified_replay_rows(path, rule_cap=1, plain_cap=0, seed=42, renderer=SmallRenderer())
+            self.assertEqual([], selected)
+            self.assertEqual(1, stats["missing_binding_flag_dropped"])
 
 
 if __name__ == "__main__":

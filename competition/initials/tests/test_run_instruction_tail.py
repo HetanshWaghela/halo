@@ -46,6 +46,7 @@ def answer_row(index, kind, binding=False):
             "model": BASE_MODEL,
             "model_revision": BASE_REVISION,
             "rule_binding": binding,
+            "verification": {"binding": binding} if kind == "rule" else {},
         },
     }
     if checks:

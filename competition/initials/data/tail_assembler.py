@@ -263,6 +263,10 @@ def validate_answer_rows_match_prompts(
             recorded = str((row.get("meta") or {}).get("prompt_sha256") or row.get("prompt_sha256") or "")
             if recorded != expected_hash:
                 raise ValueError(f"{source}:{index}: {rid!r} has a prompt-hash mismatch")
+            if str((prompt.get("meta") or {}).get("prompt_kind")) == "rule":
+                verification = (row.get("meta") or {}).get("verification") or row.get("verification") or {}
+                if not isinstance(verification, dict) or not isinstance(verification.get("binding"), bool):
+                    raise ValueError(f"{source}:{index}: {rid!r} has no boolean rule-binding result")
             if source.name == "answers":
                 messages = row.get("messages") or []
                 if not messages or messages[0].get("content") != prompt["messages"][0]["content"]:
@@ -295,6 +299,9 @@ def verified_replay_rows(
             stats["over1024_dropped"] += 1
             continue
         if kind == "rule":
+            if not isinstance(meta.get("rule_binding"), bool):
+                stats["missing_binding_flag_dropped"] += 1
+                continue
             checks = meta.get("checks")
             if not isinstance(checks, list):
                 stats["missing_checks_dropped"] += 1
