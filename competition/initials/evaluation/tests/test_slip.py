@@ -64,6 +64,11 @@ class SlipLetterFSATest(unittest.TestCase):
         self.assertTrue(self.fsa.accepting(state))
 
     def test_acceptance_matches_alignment_over_tiny_language(self):
+        for token in (".A", "can't"):
+            self.tokenizer.ids[token] = len(self.tokenizer.tokens)
+            self.ids[token] = len(self.tokenizer.tokens)
+            self.tokenizer.tokens.append(token)
+        self.fsa = SlipLetterFSA(self.tokenizer)
         end = self.ids["<turn|>"]
         pieces = list(range(4, len(self.tokenizer.tokens)))
         total = 0
@@ -81,7 +86,57 @@ class SlipLetterFSATest(unittest.TestCase):
                         self.fsa.accepting(state),
                         (letters, text),
                     )
-        self.assertEqual(1995, total)
+        self.assertEqual(4095, total)
+
+    def test_digit_runs_stay_exact_beside_a_slip(self):
+        for token in ("2", "0"):
+            self.tokenizer.ids[token] = len(self.tokenizer.tokens)
+            self.ids[token] = len(self.tokenizer.tokens)
+            self.tokenizer.tokens.append(token)
+        self.fsa = SlipLetterFSA(self.tokenizer)
+        state = self.run_tokens("s 20 c", ["▁dog", "2", "0", "▁cat", "<turn|>"])
+        self.assertTrue(self.fsa.accepting(state))
+        edit = slip_alignment("s 20 c", "dog 20 cat")
+        self.assertEqual("neighbour", edit.kind)
+        self.assertIsNone(self.run_tokens("s 20 c", ["▁dog", "2", "▁cat", "<turn|>"]))
+        self.assertIsNone(self.run_tokens("s 20 c", ["▁dog", "2", "0", "0", "▁cat", "<turn|>"]))
+
+    def test_edit_can_start_inside_a_mixed_punctuation_token(self):
+        self.tokenizer.ids[".A"] = len(self.tokenizer.tokens)
+        self.ids[".A"] = len(self.tokenizer.tokens)
+        self.tokenizer.tokens.append(".A")
+        self.fsa = SlipLetterFSA(self.tokenizer)
+        state = self.run_tokens("c . s", ["c", ".A", "<turn|>"])
+        self.assertTrue(self.fsa.accepting(state))
+        edit = slip_alignment("c . s", "c.A")
+        self.assertEqual("neighbour", edit.kind)
+        self.assertEqual((2, 2), (edit.typed_index, edit.output_index))
+
+    def test_edit_can_start_after_an_apostrophe_inside_one_token(self):
+        self.tokenizer.ids["can't"] = len(self.tokenizer.tokens)
+        self.ids["can't"] = len(self.tokenizer.tokens)
+        self.tokenizer.tokens.append("can't")
+        self.fsa = SlipLetterFSA(self.tokenizer)
+        state = self.run_tokens("c r", ["can't", "<turn|>"])
+        self.assertTrue(self.fsa.accepting(state))
+        edit = slip_alignment("c r", "can't")
+        self.assertEqual("neighbour", edit.kind)
+        self.assertEqual((1, 1), (edit.typed_index, edit.output_index))
+        state = self.run_tokens("c", ["can't", "<turn|>"])
+        self.assertTrue(self.fsa.accepting(state))
+        self.assertEqual("dropped", slip_alignment("c", "can't").kind)
+
+    def test_dropped_letter_can_sit_between_exact_digit_runs(self):
+        for token in ("2", "0", "▁A", "▁3"):
+            self.tokenizer.ids[token] = len(self.tokenizer.tokens)
+            self.ids[token] = len(self.tokenizer.tokens)
+            self.tokenizer.tokens.append(token)
+        self.fsa = SlipLetterFSA(self.tokenizer)
+        state = self.run_tokens("20 30", ["2", "0", "▁A", "▁3", "0", "<turn|>"])
+        self.assertTrue(self.fsa.accepting(state))
+        edit = slip_alignment("20 30", "20 A 30")
+        self.assertEqual("dropped", edit.kind)
+        self.assertEqual((1, 1), (edit.typed_index, edit.output_index))
 
     def test_exact_word_slots_do_not_use_slip(self):
         self.assertFalse(slip_supported("can i", {0}))

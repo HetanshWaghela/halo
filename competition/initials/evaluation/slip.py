@@ -6,7 +6,7 @@ from functools import cache
 from typing import Any
 
 from ._compat import letters_for
-from .letter_fsa import ALPHA, BOUNDARY, PIECE_ALPHA, PIECE_SPACE_ALPHA, LetterFSA, LetterState
+from .letter_fsa import ALPHA, BOUNDARY, LetterFSA, LetterState
 from .text_units import normalize_words
 
 try:
@@ -214,87 +214,89 @@ class SlipLetterFSA:
         if not isinstance(state, SlipState) or state.owner is not self:
             raise ValueError("state was not created by this SlipLetterFSA")
 
-    def _next_symbol_index(self, state: LetterState) -> int | None:
-        if state.phase == BOUNDARY:
-            return state.index if state.index <= len(state.program.symbols) else None
-        closed = self.engine._close_open_unit(state)
-        return closed.index if closed is not None else None
-
-    def _initial_letter(self, state: LetterState, token_id: int) -> str | None:
-        kind = self.engine.pieces.kinds[token_id]
-        if kind == PIECE_ALPHA:
-            if state.phase == ALPHA:
-                return None
-        elif kind != PIECE_SPACE_ALPHA:
-            return None
-        body = self.engine.pieces.bodies[token_id]
-        if not body or not _is_letter(body[0]):
-            return None
-        return _fold_one(body[0])
-
     def _program(self, symbols: list[str]) -> Any:
         key = tuple(symbols)
         if key not in self._programs:
             self._programs[key] = self.engine.start(" ".join(symbols)).program
         return self._programs[key]
 
-    def _retry(self, state: LetterState, symbols: list[str], token_id: int, edit: SlipEdit) -> _Hypothesis | None:
+    def _retry_text(self, state: LetterState, symbols: list[str], text: str, edit: SlipEdit) -> _Hypothesis | None:
         variant = replace(state, program=self._program(symbols))
-        next_state = self.engine.advance(variant, token_id)
+        next_state = self.engine._advance_text(variant, text)
         if next_state is None:
             return None
         return _Hypothesis(next_state, edit)
 
     def _edited_hypotheses(self, state: LetterState, token_id: int) -> set[_Hypothesis]:
-        output_letter = self._initial_letter(state, token_id)
-        closed = self.engine._close_open_unit(state)
-        index = self._next_symbol_index(state)
-        if (
-            output_letter is None
-            or closed is None
-            or closed.tail != 0
-            or index is None
-            or index > len(state.program.symbols)
-        ):
+        if self.engine.pieces.byte_values[token_id] is not None:
+            return set()
+        text = self.engine.pieces.texts[token_id]
+        if not any(_is_letter(char) for char in text):
+            return set()
+        flushed = self.engine._flush_bytes(state)
+        if flushed is None:
             return set()
         symbols = list(state.program.symbols)
         output: set[_Hypothesis] = set()
-        if (
-            index < len(symbols)
-            and _single_letter(symbols[index])
-            and neighbouring_keys(symbols[index], output_letter)
-        ):
-            changed = list(symbols)
-            changed[index] = output_letter
-            hypothesis = self._retry(
-                state,
-                changed,
-                token_id,
-                SlipEdit("neighbour", index, index, symbols[index], output_letter),
-            )
-            if hypothesis is not None:
-                output.add(hypothesis)
-        if index + 1 < len(symbols) and _single_letter(symbols[index]) and symbols[index] == symbols[index + 1]:
-            changed = list(symbols)
-            typed = changed.pop(index)
-            hypothesis = self._retry(
-                state,
-                changed,
-                token_id,
-                SlipEdit("doubled", index, index, typed, None),
-            )
-            if hypothesis is not None:
-                output.add(hypothesis)
-        changed = list(symbols)
-        changed.insert(index, output_letter)
-        hypothesis = self._retry(
-            state,
-            changed,
-            token_id,
-            SlipEdit("dropped", index, index, None, output_letter),
-        )
-        if hypothesis is not None:
-            output.add(hypothesis)
+        prefix_state = flushed
+        for position, char in enumerate(text):
+            if prefix_state is None:
+                break
+            if _is_letter(char):
+                closed = self.engine._close_open_unit(prefix_state)
+                index = closed.index if closed is not None else None
+                output_letter = _fold_one(char)
+                if (
+                    closed is not None
+                    and closed.tail == 0
+                    and index is not None
+                    and index <= len(symbols)
+                    and closed.phase == BOUNDARY
+                    and prefix_state.phase != ALPHA
+                    and output_letter is not None
+                ):
+                    suffix = text[position:]
+                    if (
+                        index < len(symbols)
+                        and _single_letter(symbols[index])
+                        and neighbouring_keys(symbols[index], output_letter)
+                    ):
+                        changed = list(symbols)
+                        changed[index] = output_letter
+                        hypothesis = self._retry_text(
+                            closed,
+                            changed,
+                            suffix,
+                            SlipEdit("neighbour", index, index, symbols[index], output_letter),
+                        )
+                        if hypothesis is not None:
+                            output.add(hypothesis)
+                    if (
+                        index + 1 < len(symbols)
+                        and _single_letter(symbols[index])
+                        and symbols[index] == symbols[index + 1]
+                    ):
+                        changed = list(symbols)
+                        typed = changed.pop(index)
+                        hypothesis = self._retry_text(
+                            closed,
+                            changed,
+                            suffix,
+                            SlipEdit("doubled", index, index, typed, None),
+                        )
+                        if hypothesis is not None:
+                            output.add(hypothesis)
+                    changed = list(symbols)
+                    changed.insert(index, output_letter)
+                    hypothesis = self._retry_text(
+                        closed,
+                        changed,
+                        suffix,
+                        SlipEdit("dropped", index, index, None, output_letter),
+                    )
+                    if hypothesis is not None:
+                        output.add(hypothesis)
+            prefix_state = self.engine._advance_text(prefix_state, char)
         return output
 
 
