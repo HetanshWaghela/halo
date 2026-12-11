@@ -11,7 +11,7 @@ import modal
 
 from competition.initials.data.tail_assembler import PINNED_EXISTING_REPLAY_SHA256, PINNED_TYPING_SHA256
 from competition.initials.evaluation.jsonl import sha256_file, write_json
-from competition.initials.scripts import modal_serve
+from competition.initials.scripts import modal_app, modal_serve
 from competition.initials.scripts.modal_checkpoints import link_checkpoints
 from competition.initials.scripts.modal_replay_answers import TOKENIZER_DIR, ensure_tokenizer_files
 from competition.initials.scripts.run_instruction_tail import run_integrated_tail
@@ -123,7 +123,8 @@ def persist_tail_outputs(output_dir: Path, persist_dir: Path, checkpoint_output:
 app = modal.App("initials-instruction-tail")
 
 
-@app.function(image=modal_serve.image, gpu="H100", volumes={"/mnt/halo": modal_serve.volume}, timeout=90 * 60)
+# Training needs the Halo training image (as the v3 run used); the vLLM serving image lacks its model classes.
+@app.function(image=modal_app.image, gpu="H100", volumes={"/mnt/halo": modal_app.volume}, timeout=90 * 60)
 def run_instruction_tail_modal(
     run_name: str,
     commit: str,
@@ -206,7 +207,7 @@ def run_instruction_tail_modal(
             "returncode": 0,
         },
     )
-    modal_serve.volume.commit()
+    modal_app.volume.commit()
     return document
 
 
@@ -229,10 +230,10 @@ def main(
         raise ValueError("pass --answer-sha256 from the completed base-answer manifest")
     if not expected_tail_sha256:
         raise ValueError("pass --expected-tail-sha256 from the reviewed CPU dry run")
-    document = run_instruction_tail_modal.remote(
+    call = run_instruction_tail_modal.spawn(
         run_name,
         modal_serve.repo_commit(),
-        modal_serve.image_digest(),
+        modal_app.image_digest(),
         answer_run_name,
         initial_adapter,
         prompt_sha256,
@@ -243,6 +244,30 @@ def main(
         existing_replay_sha256,
         expected_tail_sha256,
     )
+    document = wait_for_tail_result(call)
+    if document is None:
+        return
     print(
         json.dumps({"persist_dir": document["persist_dir"], "tail": document["receipt"]["outputs"]["tail"]}, indent=2)
     )
+
+
+def wait_for_tail_result(call: Any, attempts: int = 60, poll_seconds: float = 600.0) -> dict[str, Any] | None:
+    """Wait for the spawned job without letting a dropped client connection cancel it.
+
+    `modal run --detach` keeps a spawned call running after the local entrypoint returns, but an
+    exception raised locally stops the app and cancels the call (11 Dec: a client-side
+    `ConnectionError: Deadline exceeded` cancelled arm A at step 953 of 1,024). So every local error
+    is caught here and the entrypoint returns normally; the receipt on the volume is the result.
+    """
+    print(f"function_call_id={call.object_id}", flush=True)
+    for attempt in range(1, attempts + 1):
+        try:
+            return call.get(timeout=poll_seconds)
+        except TimeoutError:
+            print(f"tail job still running after wait {attempt}", flush=True)
+        except Exception as error:  # noqa: BLE001 - a local client error must never cancel the remote job
+            print(f"local wait {attempt} failed ({type(error).__name__}: {error}); the job keeps running", flush=True)
+            time.sleep(30)
+    print("result not collected locally; the detached job keeps running; read the receipt on the volume", flush=True)
+    return None

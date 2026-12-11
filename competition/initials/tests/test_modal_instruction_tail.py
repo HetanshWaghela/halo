@@ -161,3 +161,49 @@ class ModalInstructionTailTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TailTrainingImageTest(unittest.TestCase):
+    def test_tail_trains_on_the_halo_training_image_not_the_serving_image(self):
+        source = (Path(__file__).resolve().parents[1] / "scripts" / "modal_instruction_tail.py").read_text(
+            encoding="utf-8"
+        )
+        self.assertIn(
+            '@app.function(image=modal_app.image, gpu="H100", volumes={"/mnt/halo": modal_app.volume}', source
+        )
+        self.assertNotIn("image=modal_serve.image", source)
+        self.assertIn("modal_app.image_digest()", source)
+
+
+class TailWaitTest(unittest.TestCase):
+    def wait(self):
+        return import_modal_instruction_tail().wait_for_tail_result
+
+    def test_a_local_connection_error_does_not_escape_and_later_result_is_returned(self):
+        class Call:
+            object_id = "fc-test"
+
+            def __init__(self):
+                self.calls = 0
+
+            def get(self, timeout):
+                self.calls += 1
+                if self.calls == 1:
+                    raise ConnectionError("Deadline exceeded")
+                if self.calls == 2:
+                    raise TimeoutError()
+                return {"persist_dir": "/mnt/halo/instruction-tail/x"}
+
+        with patch("time.sleep"):
+            document = self.wait()(Call(), attempts=5, poll_seconds=0.01)
+        self.assertEqual({"persist_dir": "/mnt/halo/instruction-tail/x"}, document)
+
+    def test_persistent_local_errors_return_none_instead_of_raising(self):
+        class Call:
+            object_id = "fc-test"
+
+            def get(self, timeout):
+                raise ConnectionError("Deadline exceeded")
+
+        with patch("time.sleep"):
+            self.assertIsNone(self.wait()(Call(), attempts=3, poll_seconds=0.01))
