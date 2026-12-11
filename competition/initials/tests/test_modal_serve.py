@@ -73,6 +73,52 @@ class ModalServeTest(unittest.TestCase):
         self.assertEqual("gemma4", command[command.index("--tool-call-parser") + 1])
         self.assertEqual("raw_logprobs", command[command.index("--logprobs-mode") + 1])
 
+    def test_create_fresh_result_root_refuses_existing_outputs(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            with mock.patch.object(modal_serve, "RESULTS_ROOT", root):
+                created = modal_serve.create_fresh_result_root("run-1")
+                self.assertEqual(root / "run-1", created)
+                with self.assertRaisesRegex(RuntimeError, "choose a new run name"):
+                    modal_serve.create_fresh_result_root("run-1")
+
+    def test_frozen_public_command_shape_and_invocations(self):
+        self.assertEqual(
+            ["bash", "submission/eval_public.sh", modal_serve.BASE_MODEL, "42"],
+            modal_serve.eval_public_command("plain", 42),
+        )
+        self.assertEqual(
+            ["bash", "submission/eval_public.sh", modal_serve.BASE_MODEL, "17", "instructed"],
+            modal_serve.eval_public_command("instructed", 17),
+        )
+        self.assertEqual(
+            [("plain", 42), ("plain", 17), ("plain", 73), ("instructed", 42), ("instructed", 17), ("instructed", 73)],
+            modal_serve.frozen_public_invocations(),
+        )
+        with self.assertRaises(ValueError):
+            modal_serve.eval_public_command("few-shot", 42)
+
+    def test_frozen_public_output_document_records_failure_without_overwriting(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            with mock.patch.object(modal_serve, "RESULTS_ROOT", root):
+                fresh = modal_serve.create_fresh_result_root("frozen-test")
+                with mock.patch.object(modal_serve, "billing_record"):
+                    document = modal_serve.write_frozen_public_outputs(
+                        fresh,
+                        "frozen-test",
+                        "c" * 40,
+                        "sha256:image",
+                        [],
+                        {},
+                        0.0,
+                        125.0,
+                        failure="RuntimeError('boom')",
+                    )
+                self.assertEqual("frozen-public-evaluation", document["kind"])
+                self.assertEqual("RuntimeError('boom')", document["failure"])
+                self.assertTrue((fresh / "frozen-public-summary.json").is_file())
+
     def test_adapter_server_command_keeps_required_lora_order(self):
         adapter = Path("/mnt/halo/checkpoints/abc123/initials-pilot-a/checkpoint-75")
         command = modal_serve.vllm_launch_command(8123, [("adapter", adapter)])
@@ -1818,3 +1864,6 @@ class DetachedWaitTest(unittest.TestCase):
         source = Path(modal_serve.__file__).read_text(encoding="utf-8")
         self.assertIn("evaluate_grid.spawn(", source)
         self.assertNotIn("evaluate_grid.remote(", source)
+        self.assertIn("grid_root = create_fresh_result_root(run_name)", source)
+        self.assertIn("output_root = create_fresh_result_root(run_name)", source)
+        self.assertIn("evaluate_frozen_public.spawn(", source)

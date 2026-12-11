@@ -6,6 +6,7 @@ import math
 import os
 import re
 import shutil
+import signal
 import socket
 import subprocess
 import sys
@@ -720,6 +721,19 @@ def clean_name(value: str, field: str) -> str:
     return cleaned
 
 
+def create_fresh_result_root(run_name: str) -> Path:
+    """Create a run root atomically and refuse every existing output root."""
+    root = RESULTS_ROOT / clean_name(run_name, "run name")
+    RESULTS_ROOT.mkdir(parents=True, exist_ok=True)
+    try:
+        root.mkdir()
+    except FileExistsError as error:
+        raise RuntimeError(
+            f"result root already exists; choose a new run name instead of overwriting: {root}"
+        ) from error
+    return root
+
+
 def parse_panels(value: str | list[str]) -> list[str]:
     panels = value if isinstance(value, list) else [part.strip() for part in value.split(",")]
     panels = [panel for panel in panels if panel]
@@ -994,6 +1008,42 @@ def run_logged(
 def require_success(result: subprocess.CompletedProcess, label: str) -> None:
     if result.returncode:
         raise RuntimeError(f"{label} exited {result.returncode}")
+
+
+def terminate_process_group(process: subprocess.Popen[Any]) -> None:
+    for sig, grace in ((signal.SIGTERM, 10.0), (signal.SIGKILL, 5.0)):
+        if process.poll() is not None:
+            return
+        try:
+            os.killpg(process.pid, sig)
+        except ProcessLookupError:
+            return
+        try:
+            process.wait(timeout=grace)
+            return
+        except subprocess.TimeoutExpired:
+            continue
+
+
+def run_process_group_logged(
+    command: list[str], log_path: Path, env: dict[str, str], cwd: str = "/workspace", timeout: float | None = None
+) -> int:
+    log_path.parent.mkdir(parents=True, exist_ok=True)
+    print("command=" + " ".join(command), flush=True)
+    with log_path.open("ab") as log:
+        process = subprocess.Popen(
+            command,
+            cwd=cwd,
+            env=env,
+            stdout=log,
+            stderr=subprocess.STDOUT,
+            start_new_session=True,
+        )
+        try:
+            return process.wait(timeout=timeout)
+        except subprocess.TimeoutExpired as error:
+            terminate_process_group(process)
+            raise EvaluationDeadlineExceeded(f"evaluation hard time cap fired inside {log_path.name}") from error
 
 
 def spanish_build_command() -> list[str]:
@@ -2561,6 +2611,103 @@ def write_grid_run_outputs(
     return document
 
 
+FROZEN_PUBLIC_VARIANTS = ("plain", "instructed")
+
+
+def frozen_public_invocations() -> list[tuple[str, int]]:
+    return [(variant, seed) for variant in FROZEN_PUBLIC_VARIANTS for seed in REPEAT_SEEDS]
+
+
+def eval_public_command(variant: str, seed: int) -> list[str]:
+    if variant not in FROZEN_PUBLIC_VARIANTS:
+        raise ValueError(f"unknown frozen public prompt variant {variant!r}")
+    command = ["bash", "submission/eval_public.sh", BASE_MODEL, str(seed)]
+    if variant != "plain":
+        command.append(variant)
+    return command
+
+
+def frozen_public_work_dir(output_root: Path, variant: str, seed: int) -> Path:
+    model_slug = BASE_MODEL.replace("/", "-")
+    return output_root / "evaluations" / f"frozen-{variant}-{model_slug}-seed-{seed}"
+
+
+def frozen_public_stopped(
+    error: EvaluationDeadlineExceeded,
+    run_name: str,
+    commit: str,
+    digest: str,
+    hard_cap_minutes: float,
+    monotonic_start: float,
+    records: list[dict[str, Any]],
+) -> dict[str, Any]:
+    return {
+        "reason": "hard_time_cap",
+        "message": str(error),
+        "run_name": run_name,
+        "commit": commit,
+        "image_digest": digest,
+        "hard_cap_minutes": float(hard_cap_minutes),
+        "elapsed_seconds": time.monotonic() - monotonic_start,
+        "completed_invocations": len(records),
+        "completed_invocation_labels": [str(record["label"]) for record in records],
+        "marker": "frozen-public-stopped.json",
+    }
+
+
+def write_frozen_public_outputs(
+    output_root: Path,
+    run_name: str,
+    commit: str,
+    digest: str,
+    records: list[dict[str, Any]],
+    stage_times: dict[str, float],
+    start: float,
+    hard_cap_minutes: float,
+    stopped: dict[str, Any] | None = None,
+    failure: str | None = None,
+) -> dict[str, Any]:
+    billed = math.ceil(time.time() - start)
+    document: dict[str, Any] = {
+        "schema": 1,
+        "kind": "frozen-public-evaluation",
+        "run_name": run_name,
+        "commit": commit,
+        "image_digest": digest,
+        "model": BASE_MODEL,
+        "base_revision": BASE_REVISION,
+        "seeds": list(REPEAT_SEEDS),
+        "prompt_variants": list(FROZEN_PUBLIC_VARIANTS),
+        "invocations": records,
+        "stage_times": stage_times,
+        "hard_cap_minutes": float(hard_cap_minutes),
+        "billed_seconds": billed,
+    }
+    if stopped is not None:
+        document["stopped"] = stopped
+        write_json(output_root / "frozen-public-stopped.json", stopped)
+    if failure is not None:
+        document["failure"] = failure
+    write_json(output_root / "frozen-public-summary.json", document)
+    billing_record(
+        "frozen-public",
+        run_name,
+        {
+            "run_name": run_name,
+            "commit": commit,
+            "image_digest": digest,
+            "billed_seconds": billed,
+            "invocations": records,
+            "stage_times": stage_times,
+            "hard_cap_minutes": hard_cap_minutes,
+            "stopped": stopped,
+            "failure": failure,
+            "returncode": 2 if stopped is not None or failure is not None else 0,
+        },
+    )
+    return document
+
+
 app = modal.App("initials-serve")
 volume = modal.Volume.from_name(VOLUME_NAME, create_if_missing=True, version=2)
 image = (
@@ -2738,8 +2885,7 @@ def evaluate_grid(
     beam_entries = [entry for entry in expanded if str(entry["options"].get("decode")) == "beam"]
     server_entries = [entry for entry in expanded if str(entry["options"].get("decode")) != "beam"]
     adapters, max_rank = grid_adapters(server_entries)
-    grid_root = RESULTS_ROOT / run_name
-    grid_root.mkdir(parents=True, exist_ok=True)
+    grid_root = create_fresh_result_root(run_name)
     data_versions = sorted({entry["data_version"] for entry in expanded})
     print(f"commit={commit}", flush=True)
     print(f"serve_image_digest={digest}", flush=True)
@@ -2810,6 +2956,127 @@ def evaluate_grid(
             )
         if failed:
             raise RuntimeError(f"{len(failed)} grid entries failed; the others finished: {', '.join(failed)}")
+        return document
+    finally:
+        volume.commit()
+
+
+@app.function(image=image, gpu="H100", volumes={"/mnt/halo": volume}, timeout=3 * 60 * 60)
+def evaluate_frozen_public(run_name: str, commit: str, digest: str, hard_cap_minutes: float = 0.0) -> dict[str, Any]:
+    start = time.time()
+    monotonic_start = time.monotonic()
+    hard_cap_seconds = validate_hard_cap_minutes(hard_cap_minutes)
+    if hard_cap_seconds is None:
+        raise ValueError("frozen-public evaluation requires a positive hard cap in minutes")
+    deadline = monotonic_start + hard_cap_seconds
+    for subdir in ("hf", "tmp", "billing"):
+        (VOLUME_ROOT / subdir).mkdir(parents=True, exist_ok=True)
+    os.chdir("/workspace")
+    run_name = clean_name(run_name, "run name")
+    output_root = create_fresh_result_root(run_name)
+    print(f"commit={commit}", flush=True)
+    print(f"serve_image_digest={digest}", flush=True)
+    print(f"results={output_root} hard_cap_minutes={hard_cap_minutes}", flush=True)
+    records: list[dict[str, Any]] = []
+    stage_times: dict[str, float] = {}
+    stopped = None
+    failure = None
+    try:
+        try:
+            server_start = time.monotonic()
+            with vllm_server([], output_root / "vllm.server.log", deadline=deadline) as endpoint:
+                stage_times["vllm_ready"] = print_timing("vllm-ready", server_start)
+                for variant, seed in frozen_public_invocations():
+                    label = f"{variant}-seed-{seed}"
+                    reject_evaluation_deadline_passed(deadline, f"frozen public evaluation {label}")
+                    work_dir = frozen_public_work_dir(output_root, variant, seed)
+                    log_path = output_root / f"{label}.log"
+                    if work_dir.exists() or log_path.exists():
+                        raise RuntimeError(f"frozen public output already exists for {label}: {work_dir}")
+                    command = eval_public_command(variant, seed)
+                    env = subprocess_env()
+                    env.update(
+                        {
+                            "VLLM_SERVER_URL": endpoint,
+                            "INITIALS_EVAL_ROOT": str(output_root / "evaluations"),
+                        }
+                    )
+                    invocation_start = time.monotonic()
+                    returncode = run_process_group_logged(
+                        command,
+                        log_path,
+                        env,
+                        timeout=seconds_until_deadline(deadline),
+                    )
+                    elapsed = time.monotonic() - invocation_start
+                    if returncode:
+                        raise RuntimeError(f"{label} public evaluation exited {returncode}; inspect {log_path}")
+                    aggregate_path = work_dir / "aggregate-summary.json"
+                    if not aggregate_path.is_file():
+                        raise FileNotFoundError(f"{label} did not write {aggregate_path}")
+                    aggregate = json.loads(aggregate_path.read_text(encoding="utf-8"))
+                    if int(aggregate.get("seed", -1)) != seed:
+                        raise RuntimeError(f"{label} aggregate seed mismatch: {aggregate.get('seed')}")
+                    if aggregate.get("prompt_variant") != variant:
+                        raise RuntimeError(
+                            f"{label} aggregate prompt variant mismatch: {aggregate.get('prompt_variant')}"
+                        )
+                    if aggregate.get("panel_suite") != "frozen":
+                        raise RuntimeError(f"{label} aggregate panel suite mismatch: {aggregate.get('panel_suite')}")
+                    if aggregate.get("model_arg") != BASE_MODEL or aggregate.get("served_model") != BASE_MODEL:
+                        raise RuntimeError(f"{label} aggregate model mismatch")
+                    totals = aggregate.get("totals", {}).get("all", {})
+                    records.append(
+                        {
+                            "label": label,
+                            "prompt_variant": variant,
+                            "seed": seed,
+                            "command": command,
+                            "log_path": str(log_path),
+                            "work_dir": str(work_dir),
+                            "aggregate_summary": str(aggregate_path),
+                            "wall_seconds": elapsed,
+                            "exact_words@3": {
+                                "micro_rate": totals.get("micro_rate"),
+                                "equal_weight_rate": totals.get("equal_weight_rate"),
+                                "hits": totals.get("hits"),
+                                "items": totals.get("items"),
+                            },
+                        }
+                    )
+                    print(
+                        f"frozen_public_entry={label} seconds={elapsed:.3f} "
+                        f"equal_weight={100.0 * float(totals.get('equal_weight_rate') or 0.0):.4f}",
+                        flush=True,
+                    )
+            reject_evaluation_deadline_passed(deadline, "frozen public completion")
+        except EvaluationDeadlineExceeded as error:
+            stopped = frozen_public_stopped(
+                error, run_name, commit, digest, hard_cap_minutes, monotonic_start, records
+            )
+        except Exception as error:
+            failure = repr(error)
+            traceback.print_exc()
+        document = write_frozen_public_outputs(
+            output_root,
+            run_name,
+            commit,
+            digest,
+            records,
+            stage_times,
+            start,
+            hard_cap_minutes,
+            stopped=stopped,
+            failure=failure,
+        )
+        print(f"modal_billed_seconds={document['billed_seconds']}", flush=True)
+        if stopped is not None:
+            raise RuntimeError(
+                f"frozen public hard time cap fired after {stopped['elapsed_seconds']:.1f} seconds; "
+                "completed invocations and frozen-public-stopped.json were written"
+            )
+        if failure is not None:
+            raise RuntimeError(f"frozen public evaluation failed after writing partial artifacts: {failure}")
         return document
     finally:
         volume.commit()
@@ -3027,6 +3294,16 @@ def print_grid_summary(document: dict[str, Any]) -> None:
         print(f"{entry['position']:>8}  {entry['tag']:<40}  {entry['seed']:>5}  {entry['wall_seconds']:>8.1f}")
 
 
+def print_frozen_public_summary(document: dict[str, Any]) -> None:
+    print(f"frozen public invocations={len(document['invocations'])} billed_seconds={document['billed_seconds']}")
+    print("variant      seed   seconds  equal_weight_exact_words@3")
+    for row in document["invocations"]:
+        rate = row["exact_words@3"]["equal_weight_rate"]
+        print(
+            f"{row['prompt_variant']:<12}  {row['seed']:>4}  {row['wall_seconds']:>8.1f}  {100.0 * float(rate):.4f}%"
+        )
+
+
 def print_pick_summary(document: dict[str, Any]) -> None:
     best = document["best"]
     metric = document["metric"]
@@ -3124,6 +3401,14 @@ def main(
         if document is not None:
             print_grid_summary(document)
         return
+    if mode == "frozen-public":
+        if not hard_cap_minutes:
+            raise ValueError("--hard-cap-minutes is required in frozen-public mode")
+        call = evaluate_frozen_public.spawn(run_name, commit, digest, hard_cap_minutes=hard_cap_minutes)
+        document = wait_for_detached_call(call, "frozen-public")
+        if document is not None:
+            print_frozen_public_summary(document)
+        return
     if mode == "beam-smoke":
         if not grid or not cost_grid:
             raise ValueError("--grid and --cost-grid are required in beam-smoke mode")
@@ -3142,4 +3427,4 @@ def main(
         document = distill.remote(run_name, commit, digest, parse_pool(pool))
         print_distill_summary(document)
         return
-    raise ValueError("mode must be preflight, eval, grid, beam-smoke, pick or distill")
+    raise ValueError("mode must be preflight, eval, grid, frozen-public, beam-smoke, pick or distill")
