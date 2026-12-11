@@ -156,6 +156,7 @@ class CleanRerunTest(unittest.TestCase):
         self.assertIn("aggregate-summary.json", eval_text)
         self.assertIn("equal-weight aggregates", eval_text)
         self.assertIn("HEADLINE-EQUAL-WEIGHT", eval_text)
+        self.assertIn("--tool-call-parser gemma4", eval_text)
         self.assertIn("PYTHON_BIN=${PYTHON_BIN:-python3}", eval_text)
         self.assertIn("40-character lowercase immutable public adapter commit", eval_text)
 

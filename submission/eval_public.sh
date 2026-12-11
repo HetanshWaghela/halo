@@ -144,6 +144,8 @@ PY
     --host 127.0.0.1
     --port "$PORT"
     --logprobs-mode raw_logprobs
+    --enable-auto-tool-choice
+    --tool-call-parser gemma4
   )
   if [ "$IS_ADAPTER" = true ]; then
     SERVER_COMMAND+=(
