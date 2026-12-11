@@ -17,15 +17,28 @@ from competition.initials.scripts.run_instruction_tail import run_integrated_tai
 
 TAIL_OUTPUT_NAME = "initials-v3-instruction-tail"
 TAIL_PUBLISH_STEPS = (512, 1024)
+TAIL_ARTIFACT_NAMES = (
+    "tail.jsonl",
+    "tail-replay.jsonl",
+    "tail-loop-review.jsonl",
+    "tail-run-receipt.json",
+    "tail.manifest.json",
+)
+CHECKPOINT_ADAPTER_FILES = ("adapter_config.json", "adapter_model.safetensors", "adapter_model.bin")
+CHECKPOINT_WEIGHT_FILES = ("adapter_model.safetensors", "adapter_model.bin")
+TAIL_CHECKPOINT_SUBDIR = TAIL_OUTPUT_NAME
 
 
 def adapter_file_hashes(path: Path) -> dict[str, str]:
     hashes = {}
-    for name in ("adapter_config.json", "adapter_model.safetensors"):
+    for name in CHECKPOINT_ADAPTER_FILES:
         file_path = path / name
-        if not file_path.is_file():
-            raise FileNotFoundError(f"tail checkpoint is missing {name}: {path}")
-        hashes[name] = sha256_file(file_path)
+        if file_path.is_file():
+            hashes[name] = sha256_file(file_path)
+    if "adapter_config.json" not in hashes:
+        raise FileNotFoundError(f"tail checkpoint is missing adapter_config.json: {path}")
+    if not any(name in hashes for name in CHECKPOINT_WEIGHT_FILES):
+        raise FileNotFoundError(f"tail checkpoint has none of {CHECKPOINT_WEIGHT_FILES}: {path}")
     return hashes
 
 
@@ -59,6 +72,53 @@ def publish_tail_checkpoint(source: Path, target: Path) -> dict[str, object]:
     }
 
 
+def copy_checkpoint_tree(source: Path, destination: Path) -> list[str]:
+    source = Path(source)
+    destination = Path(destination)
+    if not source.is_dir():
+        raise FileNotFoundError(f"training checkpoint does not exist: {source}")
+    if not (source / "adapter_config.json").is_file():
+        raise ValueError(f"training checkpoint has no adapter_config.json: {source}")
+    if not any((source / name).is_file() for name in CHECKPOINT_WEIGHT_FILES):
+        raise ValueError(f"training checkpoint has none of {CHECKPOINT_WEIGHT_FILES}: {source}")
+    destination.mkdir(parents=True, exist_ok=True)
+    copied = []
+    for name in CHECKPOINT_ADAPTER_FILES:
+        adapter_file = source / name
+        if adapter_file.is_file():
+            shutil.copy2(adapter_file, destination / name)
+            copied.append(name)
+    shutil.copytree(
+        source,
+        destination,
+        dirs_exist_ok=True,
+        ignore=shutil.ignore_patterns(*CHECKPOINT_ADAPTER_FILES),
+    )
+    return copied
+
+
+def persist_tail_outputs(output_dir: Path, persist_dir: Path, checkpoint_output: Path) -> dict[str, Any]:
+    output_dir = Path(output_dir)
+    persist_dir = Path(persist_dir)
+    checkpoint_output = Path(checkpoint_output)
+    persist_dir.mkdir(parents=True, exist_ok=True)
+    artifacts = {}
+    for name in TAIL_ARTIFACT_NAMES:
+        source = output_dir / name
+        if not source.is_file():
+            raise FileNotFoundError(f"assembled tail artifact is missing: {source}")
+        destination = persist_dir / name
+        shutil.copy2(source, destination)
+        artifacts[name] = str(destination)
+    checkpoints = {}
+    for step in TAIL_PUBLISH_STEPS:
+        source = checkpoint_output / f"checkpoint-{step}"
+        destination = persist_dir / "checkpoints" / f"checkpoint-{step}"
+        adapter_files = copy_checkpoint_tree(source, destination)
+        checkpoints[str(step)] = {"path": str(destination), "adapter_files": adapter_files}
+    return {"artifacts": artifacts, "checkpoints": checkpoints}
+
+
 app = modal.App("initials-instruction-tail")
 
 
@@ -78,6 +138,7 @@ def run_instruction_tail_modal(
     run_name = modal_serve.clean_name(run_name, "run name")
     output_dir = Path("/tmp/initials-data/instruction-tail")
     checkpoint_root = link_checkpoints(commit)
+    print(f"checkpoints={checkpoint_root}", flush=True)
     ensure_tokenizer_files()
     answer_dir = (
         modal_serve.VOLUME_ROOT / "instruction-replay" / modal_serve.clean_name(answer_run_name, "answer run name")
@@ -109,10 +170,8 @@ def run_instruction_tail_modal(
         "checkpoints": published,
     }
     persist_dir = modal_serve.VOLUME_ROOT / "instruction-tail" / run_name
-    persist_dir.mkdir(parents=True, exist_ok=True)
+    persistence = persist_tail_outputs(output_dir, persist_dir, training_root)
     write_json(persist_dir / "published-adapters.json", publish_manifest)
-    for name in ("tail-run-receipt.json", "tail.manifest.json"):
-        shutil.copy2(output_dir / name, persist_dir / name)
     document = {
         "schema": 1,
         "kind": "instruction-tail-integrated-modal-run",
@@ -123,6 +182,7 @@ def run_instruction_tail_modal(
         "persist_dir": str(persist_dir),
         "checkpoint_root": str(checkpoint_root),
         "published_adapters": published,
+        "persistence": persistence,
         "billed_seconds": int(time.time() - start) + 1,
     }
     write_json(persist_dir / "instruction-tail-summary.json", document)
