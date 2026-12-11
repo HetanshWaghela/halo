@@ -26,7 +26,7 @@ The headline metric is exact words@3 equal-weighted across the dev, tm1-cai and 
 bash submission/reproduce.sh
 ```
 
-The command trains on one H100. Before publication, `INITIALS_DATA_REVISION` inside the script must be set to the immutable public dataset commit. A clean chained re-run has not yet been measured, so the manifest leaves its minutes empty.
+The command trains on one H100. Before publication, `INITIALS_DATA_REVISION` inside the script must be set to the immutable public dataset commit. The manifest records 194 minutes by summing the original parent and tail component runs. No clean chained re-run has been measured.
 
 ## What it builds on
 
@@ -35,7 +35,7 @@ The command trains on one H100. Before publication, `INITIALS_DATA_REVISION` ins
 
 ## Limits
 
-The adapter is a research text-prediction component, not a complete communication aid and not a medical device. It needs a constrained decoder to guarantee that suggestions fit the typed letters. Exact search costs about 1 to 8 seconds per sentence on one H100 and is not the default path. Frozen-test, fresh-item, checkpoint-1,024 capability, public-writeup, X-post, artifact-upload and offline-laptop evidence are still incomplete in this draft.
+The adapter is a research text-prediction component, not a complete communication aid and not a medical device. It needs a constrained decoder to guarantee that suggestions fit the typed letters. Exact search costs about 1 to 8 seconds per sentence on one H100 and is not the default path. Comparative frozen-test, fresh-item, checkpoint-1,024 capability, public-writeup, X-post, artifact-upload and offline-laptop evidence are still incomplete in this draft.
 
 ## Acknowledgment
 

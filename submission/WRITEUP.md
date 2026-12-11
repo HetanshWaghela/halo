@@ -104,8 +104,8 @@ The first training approach, training hard for typing alone, did not work well e
 
 ## Limits and remaining work
 
-The largest missing evidence is evaluation on the shipped checkpoint. Typing is still a one-seed screen. The memory, correction and exact-search numbers were measured on the parent v3, not on checkpoint 1,024. The sealed fresh set has not been run.
+The largest missing evidence is comparative and feature-level evaluation on the shipped checkpoint. The validation typing screen still used one seed, although the frozen adapter rows now have three seeds. The plain and few-shot base rows are missing under the frozen shape. The memory, correction and exact-search numbers were measured on the parent v3, not on checkpoint 1,024. The sealed fresh set has not been run.
 
 [PENDING: fresh set]
 
-The release package therefore separates what is known from what is still open. The adapter artifact, training data hash, training commit, step count and three-seed general check are receipt-backed. The typing result is promising but incomplete. The engine results show why the interaction design matters, but they are not yet evidence about the final adapter. The next responsible step is not another training run. It is the pending evaluation of checkpoint 1,024, followed by public release only if those results do not contradict the present evidence.
+The release package therefore separates what is known from what is still open. The adapter artifact, training data hash, training commit, step count and three-seed general check are receipt-backed. The typing result is promising but incomplete. The engine results show why the interaction design matters, but they are not yet evidence about the final adapter. The next responsible step is not another training run. It is the missing comparative, fresh-item and checkpoint-1,024 capability evaluation, followed by public release only if those results do not contradict the present evidence.
