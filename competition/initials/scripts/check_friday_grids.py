@@ -17,7 +17,7 @@ STATIC_PANEL_ROWS = {
     "turk": 253,
     "name-rows": 1_710,
 }
-GRID_KINDS = ("scale", "beam-smoke", "beam-merged", "tail-screen")
+GRID_KINDS = ("scale", "beam-smoke", "beam-merged", "tail-screen", "tail-confirm")
 
 
 def validation_panel_info() -> dict[str, dict[str, Any]]:
@@ -218,6 +218,38 @@ def check_tail_screen_grid(expanded: list[dict[str, Any]]) -> None:
         raise ValueError("tail screen entry 3 must be the published checkpoint-1024 adapter")
 
 
+def check_tail_confirm_grid(expanded: list[dict[str, Any]]) -> None:
+    if len(expanded) != 6:
+        raise ValueError(f"tail confirmation grid must expand to 6 entries, got {len(expanded)}")
+    for entry in expanded:
+        options = entry["options"]
+        if entry["panels"] != []:
+            raise ValueError("tail confirmation entries must not rerun typing panels")
+        if not entry["general"] or entry.get("general_input") != "all":
+            raise ValueError("tail confirmation entries must run the full general panel")
+        if entry["repeats"] != 3:
+            raise ValueError("tail confirmation entries must use three repeats")
+        if (
+            options["decode"] != "filter"
+            or options["rank"] != "seqlogprob"
+            or options["draws"] != 32
+            or float(options["temperature"]) != 1.0
+            or float(options["top_p"]) != 1.0
+            or entry["data_version"] != "v3"
+        ):
+            raise ValueError("tail confirmations must use the round-11 v3 evaluation settings")
+    seeds = sorted(entry["seed"] for entry in expanded)
+    if seeds != [17, 17, 42, 42, 73, 73]:
+        raise ValueError(f"tail confirmation must cover seeds 42, 17 and 73 for both models, got {seeds}")
+    models = {str(entry["model"]) for entry in expanded}
+    if len(models) != 2 or not any(
+        model.endswith("checkpoints/a31c3df9b3e1/initials-v3/checkpoint-13252") for model in models
+    ):
+        raise ValueError("tail confirmation must pair one tail checkpoint with the v3-main reference")
+    if not any("friday-instruction-tail/checkpoint-" in model for model in models):
+        raise ValueError("tail confirmation must include a published instruction-tail checkpoint")
+
+
 def check_grid(path: Path, kind: str) -> dict[str, Any]:
     validation_info = validation_panel_info()
     expanded, model_paths = expand_checked_grid(path)
@@ -229,6 +261,8 @@ def check_grid(path: Path, kind: str) -> dict[str, Any]:
         check_beam_merged_grid(expanded)
     elif kind == "tail-screen":
         check_tail_screen_grid(expanded)
+    elif kind == "tail-confirm":
+        check_tail_confirm_grid(expanded)
     else:
         raise ValueError(f"unknown grid kind {kind!r}")
     counts = [entry_search_counts(entry, validation_info) for entry in expanded]
