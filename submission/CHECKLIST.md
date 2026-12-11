@@ -8,13 +8,13 @@ Status: single-winner package. The shipped adapter is instruction-tail checkpoin
 - The adapter config, weights and trainer state were downloaded once each and verified by SHA-256.
 - The training receipt records commit `5ca849c30945167365a9aee0962268028f74052c`, step 1,024 of 1,024 and 952 billed Modal seconds.
 - The exact frozen evaluation panels are committed in `competition/initials/evaluation/frozen/` with the hashes used by the frozen run.
-- `eval_public.sh` uses those frozen panels, starts vLLM when no endpoint is supplied and supports the instructed few-shot base row.
+- `eval_public.sh` uses those frozen panels, starts vLLM when no endpoint is supplied and supports the instructed few-shot base row. The checkpoint-1,024 frozen rows are measured at seeds 42, 17 and 73; the three-seed headline mean is 62.62 percent.
 - The CPU preparation path has been run against the staged bytes. It reproduced the exact prompt hash, tail layout, tail hash, parent training-file hash, parent replay hash and parent manifest hash.
 
 ## Evidence gates before publication
 
 1. Fill `[PENDING: capability re-run on 1,024]` in `MODEL-CARD.md`, `WRITEUP.md` and `REPRODUCE.md` with measurements made on checkpoint 1,024. Do not present the parent-v3 memory, correction or exact-search numbers as final-adapter measurements.
-2. Fill `[PENDING: frozen test, 3 seeds]` with exactly three frozen-test seeds. Keep the panel names, row counts and seed IDs beside the result.
+2. Fill `[PENDING: plain and few-shot base rows, 3 seeds]` with the plain base and instructed few-shot base rows at seeds 42, 17 and 73. Keep the panel names, row counts and seed IDs beside the result.
 3. Fill `[PENDING: fresh set]` after the fresh-set run. Do not train on or select against that set.
 4. If any new result contradicts the current evidence, stop and reassess. Do not edit the decision after the fact without recording why.
 5. Upload the complete dataset and record the immutable commit in `REPRODUCE.md`, `submission.yaml` and `reproduce.sh`. The current marker is `[PENDING: dataset upload and immutable commit]`.
@@ -27,7 +27,7 @@ Status: single-winner package. The shipped adapter is instruction-tail checkpoin
 
 The dataset repository `hetanshwaghela/initials-data` already exists and is public because `replay/general-sd.jsonl` is already pinned there. Do not change its visibility and do not pass `--delete`; the existing replay file must remain.
 
-After the participant approves publication, assemble the complete tree in a new empty directory. Replace only the two input directory paths:
+After the participant approves publication, assemble the complete tree in a new empty directory. Replace only the two input directory paths. `TAIL_ARTIFACT_DIR` must already contain six files: the typing rows, regenerated replay prompts, selected answers, dropped answers, answer manifest and assembled `tail.jsonl`.
 
 ```bash
 PROCESSED_V3_DIR=<path-to-processed-v3>
@@ -43,7 +43,7 @@ cp submission/DATASET-CARD.md "$STAGE/README.md"
 python submission/write_dataset_manifest.py "$STAGE"
 ```
 
-On the measured staging inputs this command writes a manifest for 17 files totaling about 238.3 MB. The expected central hashes are:
+On the measured staging inputs this command writes a manifest that records 17 payload files totaling 238,266,341 bytes. The upload tree also contains the written `manifest.json` itself, so it has 18 files in all. The expected central hashes are:
 
 | file | rows | SHA-256 |
 |---|---:|---|
@@ -71,7 +71,7 @@ hf download hetanshwaghela/initials-data tail/tail.jsonl \
   --local-dir /tmp/initials-data-pin-check
 ```
 
-Compare `tail/tail.jsonl` with SHA-256 `cf82ed9b80b9c53e9235dd9b55013e2e0b133e19e1d5d29890488bc57cc7bf73` and spot-check the other files against `manifest.json`. Then write the commit into `INITIALS_DATA_REVISION` in `submission/reproduce.sh`.
+Compare `tail/tail.jsonl` with SHA-256 `cf82ed9b80b9c53e9235dd9b55013e2e0b133e19e1d5d29890488bc57cc7bf73` and spot-check the other files against `manifest.json`. Then replace `__PUBLIC_DATASET_REVISION__` in `submission/reproduce.sh` with the immutable commit.
 
 ## Adapter upload commands
 
@@ -113,14 +113,34 @@ hf repos tag create hetanshwaghela/initials-nemotron-e2b-firstletters-lora check
 
 ## Artifact, writeup and post repositories
 
-The planned public artifact dataset is `hetanshwaghela/initials-artifacts`. It should hold training receipts, evaluation summaries, immutable result manifests and, if the participant approves them, redacted trajectories. Do not upload it until the frozen and fresh evidence is final.
+The planned public artifact dataset is `hetanshwaghela/initials-artifacts`. Do not upload it until the frozen and fresh evidence is final. Its card is `submission/ARTIFACT-CARD.md`, copied to `README.md` in the upload tree.
+
+Stage these exact evidence groups:
+
+- `training/`: `adapter-receipts.json`, `published-adapters.json`, `tail-run-receipt.json`, `tail.manifest.json` and `instruction-tail-summary.json` from the instruction-tail receipts.
+- `validation/`: `grid-summary.json` and `tail1024-seed42-evaluation-summary.json`, `tail1024-seed17-evaluation-summary.json` and `tail1024-seed73-evaluation-summary.json` from the checkpoint-confirmation receipts.
+- `frozen/`: one compressed work directory for each required frozen run: `base-plain-seed-42.tar.gz`, `base-plain-seed-17.tar.gz`, `base-plain-seed-73.tar.gz`, `base-instructed-seed-42.tar.gz`, `base-instructed-seed-17.tar.gz`, `base-instructed-seed-73.tar.gz`, `adapter-plain-seed-42.tar.gz`, `adapter-plain-seed-17.tar.gz` and `adapter-plain-seed-73.tar.gz`. Each archive must contain `aggregate-summary.json`, every panel `summary.json` and every panel manifest from that run.
+- `fresh/`: the sealed fresh-set aggregate and panel summaries after that run exists.
+- `reproduction/`: the clean-checkout `receipt.json`, the printed original and reproduced adapter-weight hashes, and the training log after the one-H100 verification run.
+- `scrub/`: the final secret-scan and text-scan reports.
+- `trajectories/`: only the redacted archives the participant approves. Leave the directory out if none are approved.
+
+The command shape is:
 
 ```bash
+ARTIFACT_STAGE=$(mktemp -d /tmp/initials-hf-artifacts.XXXXXX)
+mkdir -p "$ARTIFACT_STAGE/training" "$ARTIFACT_STAGE/validation" "$ARTIFACT_STAGE/frozen" \
+  "$ARTIFACT_STAGE/fresh" "$ARTIFACT_STAGE/reproduction" "$ARTIFACT_STAGE/scrub"
+cp submission/ARTIFACT-CARD.md "$ARTIFACT_STAGE/README.md"
+# Copy the files listed above, then inspect the tree before upload.
 hf repos create hetanshwaghela/initials-artifacts --repo-type dataset --public --exist-ok
-hf upload hetanshwaghela/initials-artifacts <artifacts-staging-dir> . \
+hf upload hetanshwaghela/initials-artifacts "$ARTIFACT_STAGE" . \
   --repo-type dataset \
   --commit-message "Publish submission evidence artifacts"
+hf datasets info hetanshwaghela/initials-artifacts --format json
 ```
+
+Record the artifact commit in `competition/submission.yaml` if the artifact URL needs a revision-qualified form. Do not upload again after the cutoff.
 
 The planned writeup Space is `hetanshwaghela/initials-aac-writeup`. Publish the human-reviewed writeup there only after the participant approves it. Post the X link only after the participant writes or approves the post.
 

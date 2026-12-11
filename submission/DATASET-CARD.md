@@ -64,7 +64,7 @@ The training data has two parts. The v3 parent trained on `parent/train.jsonl` a
 | `eval/frozen/turk.jsonl` | 253 | frozen uncorrected Turk paper panel |
 | `eval/frozen/turk-corrected.jsonl` | 253 | frozen corrected Turk panel |
 | `eval/frozen/frozen-panels.manifest.json` | not applicable | panel row counts, hashes and training-label provenance |
-| `manifest.json` | not applicable | byte counts, row counts and SHA-256 values for the repository files and card |
+| `manifest.json` | not applicable | byte counts, row counts and SHA-256 values for the other repository files and card |
 
 `tail.jsonl` is assembled from the typing rows, selected verified instruction answers and existing general replay rows. It is included so a reader can inspect the exact row order seen by the trainer. The reproduction script can also rebuild it from the input files and the public code.
 
