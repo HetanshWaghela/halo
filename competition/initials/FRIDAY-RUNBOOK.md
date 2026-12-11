@@ -99,10 +99,14 @@ Upload the pinned typing file. The `/longdata` directory does not exist before t
 modal volume put initials-halo-runs \
   /Users/Hetansh/halo-comp/data-friday/friday-typing-14336-u.jsonl \
   /longdata/friday-typing-14336-u.jsonl
-modal volume get initials-halo-runs /longdata/friday-typing-14336-u.jsonl - | shasum -a 256
+mkdir -p ../out/friday-volume-checks
+modal volume get initials-halo-runs \
+  /longdata/friday-typing-14336-u.jsonl \
+  ../out/friday-volume-checks/friday-typing-14336-u.jsonl
+shasum -a 256 ../out/friday-volume-checks/friday-typing-14336-u.jsonl
 ```
 
-The second command must print `e842424e70adaba81b4aeb2be75be0567729726f2fde941befb0b1cc17a99ee5`.
+The `shasum` command must print `e842424e70adaba81b4aeb2be75be0567729726f2fde941befb0b1cc17a99ee5`. Stream mode appends a completion line to stdout, so the hash has to be measured on the downloaded file.
 
 A person must read `/Users/Hetansh/halo-comp/research-r10/replayfix/out2/prompt-sample-30.jsonl` before the 09:00 answer spend. A wrong-speaker prompt, a rule that cannot be satisfied, or evaluation wording in a prompt blocks GPU 1.
 
@@ -488,7 +492,10 @@ Upload the block and verify its hash:
 modal volume put initials-halo-runs \
   "$KLB/build/replay-block.jsonl" \
   /data/processed-v4/replay-block.jsonl
-modal volume get initials-halo-runs /data/processed-v4/replay-block.jsonl - | shasum -a 256
+modal volume get initials-halo-runs \
+  /data/processed-v4/replay-block.jsonl \
+  "$KLB/build/replay-block.downloaded.jsonl"
+shasum -a 256 "$KLB/build/replay-block.downloaded.jsonl"
 ```
 
 The printed hash must equal the value in `competition/initials/recipes/initials-v4-klrescue.data-sha256.json` and in `$KLB/build/kl-block.manifest.json`.
@@ -498,9 +505,12 @@ The printed hash must equal the value in `competition/initials/recipes/initials-
 Read the published checkpoint-1024 adapter hash and launch the smoke. If the decision selected checkpoint 512 instead, replace both occurrences of `checkpoint-1024` with `checkpoint-512` and read that hash.
 
 ```bash
-TAIL_ADAPTER_SHA=$(modal volume get initials-halo-runs \
-  /instruction-tail/friday-instruction-tail/published-adapters.json - \
-  | python3 -c 'import json,sys; d=json.load(sys.stdin); print(next(x["sha256"]["adapter_model.safetensors"] for x in d["checkpoints"] if x["path"].endswith("checkpoint-1024")))')
+mkdir -p ../out/friday-tail-decision
+modal volume get initials-halo-runs \
+  /instruction-tail/friday-instruction-tail/published-adapters.json \
+  ../out/friday-tail-decision/published-adapters.json
+TAIL_ADAPTER_SHA=$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print(next(x["sha256"]["adapter_model.safetensors"] for x in d["checkpoints"] if x["path"].endswith("checkpoint-1024")))' \
+  ../out/friday-tail-decision/published-adapters.json)
 modal run --detach competition/initials/scripts/modal_app.py \
   --mode klrescue-smoke \
   --recipe competition/initials/recipes/initials-v4-klrescue.yaml \
