@@ -12,13 +12,12 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-import pytest
 import torch
 from peft import LoraConfig, get_peft_model
 from torch.nn.functional import log_softmax
 
 if sys.platform == "darwin" and importlib.util.find_spec("triton") is None:
-    pytest.skip("triton has no macOS arm64 wheel for the CPU distillation imports", allow_module_level=True)
+    raise unittest.SkipTest("triton has no macOS arm64 wheel for the CPU distillation imports")
 
 import halo.trainers.distillation.teacher_distillation as teacher_distillation
 from competition.initials.scripts.modal_app import materialize_klrescue_recipe
