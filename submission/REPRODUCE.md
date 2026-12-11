@@ -13,26 +13,28 @@ The tail artifacts are staged but not uploaded, so there is no immutable public 
 From a clean checkout of the submission branch on the public Halo image that matches `base_commit`, Halo 1.3.0, on one H100:
 
 ```bash
-INITIALS_DATA_REVISION=<final-immutable-dataset-commit> bash submission/reproduce.sh
+bash submission/reproduce.sh
 ```
 
-Before the dataset upload, the same script can validate the data path against the local staged tail directory and a local processed v3 directory:
+The script's default `__PUBLIC_DATASET_REVISION__` placeholder must be replaced with the immutable public dataset commit before publication. Until then, a pre-publication data check can use the already published replay commit and local copies of the parent and tail files:
 
 ```bash
+PYTHON_BIN=<python-with-the-checkout-dependencies> \
+INITIALS_DATA_REVISION=14ad8d3ead15a3655a5fbe29ddbdead893006747 \
 INITIALS_TAIL_ARTIFACT_DIR=<path-to-staging>/hf-dataset/tail \
 INITIALS_PARENT_DATA_DIR=<path-to-processed-v3> \
 INITIALS_PREPARE_ONLY=1 \
 bash submission/reproduce.sh
 ```
 
-`INITIALS_REPRODUCE_ROOT` chooses the work directory. The default is `/tmp/initials-reproduce-checkpoint-1024`. Outputs stay outside the repository. The command needs no private token after the dataset and base model files are public.
+`INITIALS_REPRODUCE_ROOT` chooses the work directory. The default is `/tmp/initials-reproduce-checkpoint-1024`. Outputs stay outside the repository. The command needs no private token after the dataset and base model files are public. `INITIALS_DATA_REVISION` remains available as an audit override, but the final script must not depend on it.
 
 ## What the script does
 
 1. Downloads or copies the four tail input artifacts and verifies their exact SHA-256 values.
-2. Downloads the already public self-distilled replay file and the three tokenizer files and verifies their exact SHA-256 values.
+2. Downloads the self-distilled replay file from the pinned dataset revision and the three tokenizer files from the pinned base-model revision, then verifies their exact SHA-256 values.
 3. Regenerates the 1,528 instruction-replay prompts from the committed builder and checks the exact prompt hash.
-4. Rebuilds the 16,384-row tail. The assembler validates the input hashes, generated-answer manifest, row layout, exclusions, duplicate identifiers and rendered length. It must report 1,300 rule rows, 127 plain rows, 256 long existing replay rows, 365 ordinary existing replay rows, `layout_valid=True` and `over1024=0`.
+4. Rebuilds the 16,384-row tail. The assembler validates the input hashes, generated-answer manifest, row layout, exclusions, duplicate identifiers and rendered length. It must report 1,300 rule rows, 127 plain rows, 256 long existing replay rows, 365 ordinary existing replay rows, `layout_valid=True` and `over1024=0`. The answer manifest keeps the original `/mnt/halo` paths as provenance. The script stages the same relative paths under `volume-inputs` in the reproduction work directory, so the assembler verifies those public bytes and never reads `/mnt/halo`.
 5. Checks the assembled tail SHA-256.
 6. Downloads or copies the exact processed v3 parent files and verifies their hashes. The default path does not rebuild the 200,000-row parent data from 1.7 GB of source archives. Set `INITIALS_REBUILD_PARENT_DATA=1` only for a source-build audit.
 7. Trains the v3 parent, verifies the parent adapter copy and ordered data manifest, runs the adapter restore check and trains exactly 1,024 tail steps through `train_chain.py`.
@@ -56,7 +58,7 @@ bash submission/reproduce.sh
 | existing self-distilled replay | 12,030 | `af40d15af19bb5617cd05d499eabdfa25990bdae9564b2520d4631c2eaab1232` |
 | assembled tail | 16,384 | `cf82ed9b80b9c53e9235dd9b55013e2e0b133e19e1d5d29890488bc57cc7bf73` |
 
-The existing replay URL is pinned to dataset commit `14ad8d3ead15a3655a5fbe29ddbdead893006747`. The tail files must be pinned to the final dataset commit before publication.
+The existing replay bytes are already public at dataset commit `14ad8d3ead15a3655a5fbe29ddbdead893006747`, which is why the pre-publication CPU check can use that revision. The final reproduction uses the same replay bytes through the complete dataset commit; that commit must replace `__PUBLIC_DATASET_REVISION__` before publication.
 
 ## Recipe and code pins
 
@@ -106,7 +108,7 @@ No GPU training was run during this package preparation. The original integrated
 
 Do not use evaluation to decide which adapter to ship. The decision is already made and checkpoint 1,024 is the only production artifact. Evaluation measures the reproduced or published adapter.
 
-For the frozen typing benchmark, run `submission/eval_public.sh` once for each model and seed. The script starts one vLLM server itself when `VLLM_SERVER_URL` is unset. It uses the frozen panels committed in `competition/initials/evaluation/frozen/`; the first five panels use every row and the Taskmaster-1 panel is limited to the first 1,000 rows. A complete model and seed evaluates 3,143 rows with 128 draws.
+For the frozen typing benchmark, run `submission/eval_public.sh` once for each model and seed. The script starts one vLLM server itself when `VLLM_SERVER_URL` is unset. It uses the frozen panels committed in `competition/initials/evaluation/frozen/`; the first five panels use every row and the Taskmaster-1 panel is limited to the first 1,000 rows. A complete model and seed evaluates 3,143 rows with 128 draws. The rows carry the same wording and near-duplicate labels as a relabeling against the pinned parent training files, so evaluation does not need the 200,000-row training file. It writes one `aggregate-summary.json` per run with micro and equal-weight all, new and strict exact-words@3 aggregates beside the per-panel summaries. The headline subset is equal-weighted across dev, tm1-cai and turk-corrected.
 
 ```bash
 bash submission/eval_public.sh nvidia/NVIDIA-Nemotron-3.5-Bolt-E2B-BF16 42
@@ -114,7 +116,9 @@ bash submission/eval_public.sh <public-adapter-repo> 42
 bash submission/eval_public.sh nvidia/NVIDIA-Nemotron-3.5-Bolt-E2B-BF16 42 instructed
 ```
 
-The third command is the few-shot instructed base row. Replace 42 with 17 and 73 for the other seeds. The measured Modal cost of the same frozen panel shape is about 956 seconds of evaluation per model and seed, plus server startup. One model and seed stays far below the two-hour evaluation limit.
+The first command is the plain base row. The third command is the few-shot instructed base row. Replace 42 with 17 and 73 for the other seeds. The measured Modal evaluation time for this frozen panel shape on checkpoint 1,024 was 958.982, 945.431 and 964.407 seconds at seeds 42, 17 and 73, mean 956.273 seconds, excluding server startup. At the project ledger rate of $4.29 per H100-hour, the mean compute cost is about $1.14 per model and seed and $3.42 for three seeds.
+
+The few-shot row has no frozen-panel measurement yet. Its rows, draw count and maximum-token bounds are identical and its shared example prefix is cacheable, so the planning estimate is the same measured shape cost, about $1.14 per seed. That figure is an estimate, not a measurement. Two measured server startups for the same serving image took 253.175 and 396.444 seconds, about $0.30 to $0.47 at the same rate. The planning total for one standalone model and seed is therefore about $1.43 to $1.62 including startup. One model and seed stays far below the two-hour evaluation limit.
 
 The frozen-panel hashes are:
 
@@ -127,7 +131,9 @@ The frozen-panel hashes are:
 | `tm3.jsonl` | 503 | `302e996df77d89660915268a9dabad81158445414ba5a601dd007e94c82cee2c` |
 | `tm1.jsonl` | first 1,000 of 8,552 | `5a79cf850f17bdd5c202230404ab8717895547427708022faa2e94413736074e` |
 
-[PENDING: frozen test, 3 seeds]
+The checkpoint-1,024 plain rows are measured at seeds 42, 17 and 73. Exact words@3 equal-weighted across dev, tm1-cai and corrected Turk was 62.19, 63.01 and 62.66, mean 62.62 percent.
+
+[PENDING: plain and few-shot base rows, 3 seeds]
 
 For the independent general check, serve the base model with the adapter and use the exact data-seed list 42, 17, 73. Compare the adapter with the unadapted base under the same serving settings. Do not train or select on the fresh set.
 

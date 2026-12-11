@@ -13,7 +13,7 @@ tags:
 
 This model is for the White Circle Halo Competition and was trained with Halo.
 
-Release status: this card documents one shipped adapter, instruction-tail checkpoint 1,024. The adapter bytes and training receipts are verified. The capability re-runs and final frozen-test evidence are still pending and are marked exactly where they belong.
+Release status: this card documents one shipped adapter, instruction-tail checkpoint 1,024. The adapter bytes and training receipts are verified. The frozen typing test has run for the adapter at three seeds. The capability re-runs, plain-base comparison and fresh-set evidence are still pending and are marked exactly where they belong.
 
 ## What the model does
 
@@ -69,9 +69,9 @@ These rows use the three unseen validation panels, filter decoding, 32 draws, te
 | v3 parent | 37.60% (197/524) | 62.00% (620/1,000) | 60.80% (912/1,500) | 53.47% |
 | shipped tail checkpoint 1,024 | 38.74% (203/524) | 61.60% (616/1,000) | 60.47% (907/1,500) | 53.60% |
 
-The shipped adapter is 0.13 points above the parent on the equal-weight mean and 1.14 points above it on the long panel in this one seed. It is slightly below the parent on the everyday and short panels. One seed is not enough evidence for a final typing claim.
+The shipped adapter is 0.13 points above the parent on the equal-weight mean and 1.14 points above it on the long panel in this one seed. It is slightly below the parent on the everyday and short panels.
 
-[PENDING: frozen test, 3 seeds]
+The frozen test has run for checkpoint 1,024 at seeds 42, 17 and 73 with filter decoding, 128 draws, temperature 1.0, top-p 1.0 and sequence log-probability ranking. On the headline frozen panels dev, tm1-cai and corrected Turk, exact words@3 equal-weighted across panels was 62.19 at seed 42, 63.01 at seed 17 and 62.66 at seed 73. The three-seed mean is 62.62 percent. The plain base model has not run under this exact frozen shape, so this is not yet a comparative result.
 
 ## General-capability results
 
@@ -100,15 +100,15 @@ The following measurements used the unscaled v3 parent, not the shipped checkpoi
 
 ## Remaining evaluation
 
-[PENDING: frozen test, 3 seeds]
+[PENDING: plain and few-shot base rows]
 
 [PENDING: fresh set]
 
-The frozen-test run is expected to supply three-seed typing evidence on the frozen panels. The fresh-set run is separate and tests generalization to items not used during development. Until those rows are filled, this card must not be read as claiming either result.
+The base rows are needed before the frozen typing result can show the adapter's gain. The fresh-set run is separate and tests generalization to items not used during development. Until those rows are filled, this card must not be read as claiming either result.
 
 ## Limitations
 
-- Typing evidence on checkpoint 1,024 is one seed. It is not a final three-seed typing confirmation.
+- The frozen typing evidence covers checkpoint 1,024 at three seeds, but the plain and few-shot base rows under the same frozen shape are missing.
 - The capability extras were measured on the parent v3. They may transfer to checkpoint 1,024 because it is a continuation of that parent, but that transfer is not yet measured.
 - One general-check seed, seed 42, is marginally above the evaluation runner's default 2.0-point instruction threshold even though the pre-registered three-seed gate passes.
 - First-letter prediction can suggest the wrong word. The user interface must make correction easy and must not treat a prediction as user intent.

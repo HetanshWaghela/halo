@@ -153,6 +153,20 @@ class CleanRerunTest(unittest.TestCase):
         self.assertIn("--prompt-variant", eval_text)
         self.assertIn("--seed", eval_text)
         self.assertIn("MODEL_OR_ADAPTER", eval_text)
+        self.assertIn("aggregate-summary.json", eval_text)
+        self.assertIn("equal-weight aggregates", eval_text)
+        self.assertIn("HEADLINE-EQUAL-WEIGHT", eval_text)
+        self.assertIn("PYTHON_BIN=${PYTHON_BIN:-python3}", eval_text)
+
+        reproduce_text = (ROOT / "submission" / "reproduce.sh").read_text(encoding="utf-8")
+        self.assertIn("__PUBLIC_DATASET_REVISION__", reproduce_text)
+        self.assertNotIn("INITIALS_DATA_REVISION:-main", reproduce_text)
+        self.assertIn('REPLAY_URL="$DATA_BASE_URL/replay/general-sd.jsonl"', reproduce_text)
+        self.assertIn("not main", reproduce_text)
+        self.assertIn("PYTHON_BIN=${PYTHON_BIN:-python3}", reproduce_text)
+
+        self.assertIn("decoder_extra_letter_feature", submission["extra"])
+        self.assertIn("[PENDING: Round-19", submission["extra"]["decoder_extra_letter_feature"])
 
 
 if __name__ == "__main__":

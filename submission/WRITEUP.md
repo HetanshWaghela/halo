@@ -4,7 +4,7 @@ Team lead: @HetanshWaghela
 
 ## Platforms used
 
-Training and evaluation used Halo on Modal H100 capacity. Hugging Face hosted the base model and dataset artifacts. vLLM served the base model and adapters for evaluation. No other partner platform was used.
+Modal ran the Halo H100 training and GPU evaluation. The shipped parent-plus-tail training chain billed 11,555 Modal seconds, and the final frozen evaluation grid billed 4,023 seconds. Hugging Face hosted the base model and dataset artifacts. vLLM served the base model and adapters for evaluation. No other partner platform was used.
 
 ## The problem
 
@@ -33,7 +33,22 @@ The typing screen used the three unseen validation panels, filter decoding, 32 d
 
 The shipped adapter is 0.13 points ahead on the equal-weight mean and 1.14 points ahead on long rows. It is slightly behind on the other two panels. Because the screen used one seed, it is not a final typing confirmation.
 
-[PENDING: frozen test, 3 seeds]
+The frozen test has run for checkpoint 1,024 at seeds 42, 17 and 73. The headline panels are dev, tm1-cai and corrected Turk. Exact words@3, equal-weighted across those three panels, was 62.19 at seed 42, 63.01 at seed 17 and 62.66 at seed 73. The three-seed mean is 62.62 percent.
+
+| frozen panel | mean exact words@3 over seeds 42, 17 and 73 |
+|---|---:|
+| dev | 51.33% |
+| tm1-cai | 64.19% |
+| corrected Turk | 72.33% |
+| headline mean | 62.62% |
+
+This package treats the other committed frozen panels as diagnostics, not the headline. Equal-weighted across all six panels, the same runs scored 58.94, 59.37 and 59.14 percent, mean 59.15. The plain base model has not run under this exact frozen shape, so this is not yet a comparative result.
+
+## Round 19 extra-letter feature [PENDING]
+
+The headline is expected to change to "the model knows where to ask" if the Round-19 gates pass. After the first screen of three stable suggestions is rejected, the model chooses the word position where one extra letter, or a word-end mark, recovers the most expected probability mass. The person types only that one character and the decoder re-decodes under the tighter constraint. This feature changes decoding and interaction only; it does not change the checkpoint-1,024 weights.
+
+No result is claimed here yet. The required evidence is the calibration and confirmation comparison against shipped show-and-correct, paging, and a matched random position, with zero letter or lock violations. If those gates do not pass, remove this section and do not use the "knows where to ask" headline.
 
 ## General-capability results
 
@@ -68,7 +83,7 @@ The correction loop treats already accepted words as locked and searches only fo
 The public reproduction command is:
 
 ```bash
-INITIALS_DATA_REVISION=<final-immutable-dataset-commit> bash submission/reproduce.sh
+bash submission/reproduce.sh
 ```
 
 It verifies the exact training-file hashes, rebuilds and checks the 16,384-row tail, trains the v3 parent, continues it for exactly 1,024 tail steps and verifies the final adapter config and step count. It uses one H100 and writes only outside the repository. The original parent run billed 10,603 Modal seconds and the tail billed 952 seconds, about 3.21 H100-hours in total. At the $4.29 H100-hour rate used in the project ledger, that is about $13.77 before evaluation.
@@ -79,7 +94,9 @@ The evaluation command is:
 bash submission/eval_public.sh MODEL_OR_ADAPTER SEED
 ```
 
-It uses frozen panels committed with the submission, starts vLLM when no server endpoint is supplied, and evaluates 3,143 rows with 128 draws. The measured Modal evaluation time for this panel shape is about 956 seconds per model and seed, excluding server startup. Appending `instructed` as a third argument produces the few-shot base row. The exact dataset and adapter immutable revisions are still pending publication.
+It uses frozen panels committed with the submission, starts vLLM when no server endpoint is supplied, and evaluates 3,143 rows with 128 draws. The measured checkpoint-1,024 evaluation times for this panel shape were 958.982, 945.431 and 964.407 seconds at seeds 42, 17 and 73, mean 956.273 seconds, excluding server startup. That is about $1.14 per model and seed at the project ledger rate of $4.29 per H100-hour.
+
+Omitting the third argument produces the plain base row; appending `instructed` produces the few-shot base row. The few-shot row is unmeasured on the frozen panels. It has the same rows, draw count and maximum-token bounds, so the planning estimate is the same measured shape cost, about $1.14 per seed. That figure is an estimate, not a measurement. Two measured server startups took 253.175 and 396.444 seconds, about $0.30 to $0.47, so the planning total for one standalone run is about $1.43 to $1.62 including startup. The exact dataset and adapter immutable revisions are still pending publication.
 
 ## What did not work
 

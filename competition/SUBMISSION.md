@@ -14,9 +14,11 @@
 
 This submission post-trains Nemotron 3.5 Bolt E2B for first-letter sentence expansion, a prediction task for augmentative and alternative communication. It adds the data builders, evaluation panels, constrained-decoding evaluation path and training receipts under `competition/initials/`, plus the public reproduction package under `submission/`. The shipped artifact is instruction-tail checkpoint 1,024: the v3 parent LoRA continued for 1,024 steps on a fixed typing-and-replay mixture. The tail exists because the parent improved typing but regressed instruction following; the replay tail reduced that regression while retaining the typing behavior.
 
+[PENDING: Round-19 decoder-side extra-letter feature result. If its gates pass, the headline becomes the model choosing where one extra letter or word-end mark recovers the most expected probability mass. The feature changes decoding only and does not change checkpoint 1,024.]
+
 ## Result
 
-The headline metric is exact words@3 across the frozen typing panels. The frozen three-seed base and adapter numbers are not filled yet, so this draft intentionally reports no unmeasured result. The measurement conditions are seeds 42, 17 and 73; 128 draws; temperature 1.0; top-p 1.0; filter decoding; sequence log-probability ranking; plain prompts; thinking disabled.
+The headline metric is exact words@3 equal-weighted across the dev, tm1-cai and turk-corrected frozen panels. The adapter value is measured at 62.62 percent across seeds 42, 17 and 73. The plain base row is not measured yet, so this draft intentionally reports no comparative result. The measurement conditions are seeds 42, 17 and 73; 128 draws; temperature 1.0; top-p 1.0; filter decoding; sequence log-probability ranking; plain prompts; thinking disabled.
 
 ## How to reproduce
 
