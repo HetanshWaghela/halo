@@ -3041,7 +3041,7 @@ def print_pick_summary(document: dict[str, Any]) -> None:
     print(f"best={best['checkpoint']} step={best['step']} {metric}={best[metric]['rate']:.4f}")
 
 
-def wait_for_detached_call(call: Any, label: str, attempts: int = 60, poll_seconds: float = 600.0) -> Any:
+def wait_for_detached_call(call: Any, label: str, attempts: int = 60, poll_seconds: float = 3600.0) -> Any:
     """Wait for a spawned long job without letting a dropped client connection cancel it.
 
     `modal run --detach` keeps a spawned call running after the local entrypoint returns, but an
