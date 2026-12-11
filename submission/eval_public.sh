@@ -82,7 +82,7 @@ fi
 ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 cd "$ROOT"
 export PYTHONPATH="$ROOT${PYTHONPATH:+:$PYTHONPATH}"
-PYTHON_BIN=${PYTHON_BIN:-python}
+PYTHON_BIN=${PYTHON_BIN:-python3}
 
 MODEL_SLUG=${SERVED_MODEL//\//-}
 WORK=${INITIALS_EVAL_ROOT:-/tmp/initials-eval-public}/$PANEL_SUITE-$PROMPT_VARIANT-$MODEL_SLUG-seed-$SEED
@@ -250,23 +250,136 @@ else
   run_panel val-short-u competition/initials/evaluation/validation/val-short-u.jsonl 71123cade3383892bbc5931d2cc0fad4cb343cd4f39aa5d962de58a806b8e6eb
 fi
 
-SUMMARY_FILES=$(printf '%s\n' "${SUMMARIES[@]}") "$PYTHON_BIN" - <<'PY'
+SUMMARY_FILES=$(printf '%s\n' "${SUMMARIES[@]}") \
+  AGGREGATE_OUT="$WORK/aggregate-summary.json" \
+  MODEL_ARG="$MODEL_OR_ADAPTER" \
+  SERVED_MODEL="$SERVED_MODEL" \
+  EVAL_SEED="$SEED" \
+  EVAL_PROMPT_VARIANT="$PROMPT_VARIANT" \
+  EVAL_PANEL_SUITE="$PANEL_SUITE" \
+  "$PYTHON_BIN" - <<'PY'
 import json
 import os
+from pathlib import Path
 
-print("panel\tall_exact_words@3\tnew_exact_words@3\tstrict_exact_words@3")
+
+def section_for(scores, bucket):
+    if bucket == "new":
+        return scores.get("by_wording", {}).get("new", {})
+    return scores.get(bucket, {})
+
+
+def exact_parts(section):
+    if not section:
+        return 0, 0, None
+    metric = section.get("exact_words@3")
+    items = section.get("items")
+    if not isinstance(metric, dict) or not isinstance(items, int):
+        raise RuntimeError("summary is missing exact_words@3 hits or item count")
+    return int(metric["hits"]), items, float(metric["rate"])
+
+
+def format_metric(hits, items):
+    if items == 0:
+        return "0/0 (n/a)"
+    return f"{hits}/{items} ({100 * hits / items:.2f}%)"
+
+
+def format_rate(rate):
+    if rate is None:
+        return "n/a"
+    return f"{100 * rate:.2f}%"
+
+
+HEADLINE_PANELS = ("dev", "tm1-cai", "turk-corrected")
+
+rows = []
+totals = {bucket: {"hits": 0, "items": 0, "rates": []} for bucket in ("all", "new", "strict")}
+headline_totals = {bucket: {"hits": 0, "items": 0, "rates": []} for bucket in ("all", "new", "strict")}
 for name in os.environ["SUMMARY_FILES"].splitlines():
     with open(name, encoding="utf-8") as handle:
         summary = json.load(handle)
     scores = summary["scores"]
-    values = []
-    for bucket in ("all", "new", "strict"):
-        if bucket == "new":
-            metric = scores.get("by_wording", {}).get("new", {}).get("exact_words@3")
-        else:
-            metric = scores.get(bucket, {}).get("exact_words@3")
-        values.append("n/a" if metric is None else f"{metric['hits']} ({100 * metric['rate']:.2f}%)")
-    print(summary["split"] + "\t" + "\t".join(values))
+    row = {"panel": summary["split"], "summary": name}
+    for bucket in totals:
+        hits, items, rate = exact_parts(section_for(scores, bucket))
+        row[bucket] = {"hits": hits, "items": items, "rate": rate}
+        totals[bucket]["hits"] += hits
+        totals[bucket]["items"] += items
+        if row["panel"] in HEADLINE_PANELS:
+            headline_totals[bucket]["hits"] += hits
+            headline_totals[bucket]["items"] += items
+        if items:
+            totals[bucket]["rates"].append(rate)
+            if row["panel"] in HEADLINE_PANELS:
+                headline_totals[bucket]["rates"].append(rate)
+    rows.append(row)
+
+print("panel\tall_exact_words@3\tnew_exact_words@3\tstrict_exact_words@3")
+for row in rows:
+    values = [format_metric(row[bucket]["hits"], row[bucket]["items"]) for bucket in ("all", "new", "strict")]
+    print(row["panel"] + "\t" + "\t".join(values))
+micro_values = [format_metric(totals[bucket]["hits"], totals[bucket]["items"]) for bucket in ("all", "new", "strict")]
+print("ALL-MICRO\t" + "\t".join(micro_values))
+equal_values = [
+    format_rate(None if not totals[bucket]["rates"] else sum(totals[bucket]["rates"]) / len(totals[bucket]["rates"]))
+    for bucket in ("all", "new", "strict")
+]
+print("ALL-EQUAL-WEIGHT\t" + "\t".join(equal_values))
+headline_micro_values = [
+    format_metric(headline_totals[bucket]["hits"], headline_totals[bucket]["items"]) for bucket in ("all", "new", "strict")
+]
+print("HEADLINE-MICRO\t" + "\t".join(headline_micro_values))
+headline_equal_values = [
+    format_rate(
+        None
+        if not headline_totals[bucket]["rates"]
+        else sum(headline_totals[bucket]["rates"]) / len(headline_totals[bucket]["rates"])
+    )
+    for bucket in ("all", "new", "strict")
+]
+print("HEADLINE-EQUAL-WEIGHT\t" + "\t".join(headline_equal_values))
+
+aggregate = {
+    "schema": 1,
+    "metric": "exact_words@3",
+    "aggregation": "per-panel rows plus micro and equal-weight aggregates; the headline subset is dev, tm1-cai and turk-corrected",
+    "headline_panels": list(HEADLINE_PANELS),
+    "model_arg": os.environ["MODEL_ARG"],
+    "served_model": os.environ["SERVED_MODEL"],
+    "seed": int(os.environ["EVAL_SEED"]),
+    "prompt_variant": os.environ["EVAL_PROMPT_VARIANT"],
+    "panel_suite": os.environ["EVAL_PANEL_SUITE"],
+    "panels": rows,
+    "totals": {
+        bucket: {
+            "hits": totals[bucket]["hits"],
+            "items": totals[bucket]["items"],
+            "micro_rate": None
+            if totals[bucket]["items"] == 0
+            else totals[bucket]["hits"] / totals[bucket]["items"],
+            "equal_weight_rate": None
+            if not totals[bucket]["rates"]
+            else sum(totals[bucket]["rates"]) / len(totals[bucket]["rates"]),
+        }
+        for bucket in totals
+    },
+    "headline_totals": {
+        bucket: {
+            "hits": headline_totals[bucket]["hits"],
+            "items": headline_totals[bucket]["items"],
+            "micro_rate": None
+            if headline_totals[bucket]["items"] == 0
+            else headline_totals[bucket]["hits"] / headline_totals[bucket]["items"],
+            "equal_weight_rate": None
+            if not headline_totals[bucket]["rates"]
+            else sum(headline_totals[bucket]["rates"]) / len(headline_totals[bucket]["rates"]),
+        }
+        for bucket in headline_totals
+    },
+}
+Path(os.environ["AGGREGATE_OUT"]).write_text(json.dumps(aggregate, sort_keys=True, indent=2) + "\n", encoding="utf-8")
+print("aggregate_summary=" + os.environ["AGGREGATE_OUT"])
 PY
 
 printf 'results=%s\n' "$WORK"

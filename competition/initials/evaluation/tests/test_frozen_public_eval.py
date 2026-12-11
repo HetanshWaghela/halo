@@ -1,4 +1,8 @@
 import json
+import os
+import subprocess
+import sys
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -39,6 +43,57 @@ class FrozenPublicEvalTest(unittest.TestCase):
         self.assertIn("instructed", script)
         self.assertIn("--max-items", script)
         self.assertIn("--draws 128", script)
+
+    def test_embedded_aggregate_reports_all_and_headline_panel_sets(self) -> None:
+        script = EVAL_SCRIPT.read_text(encoding="utf-8")
+        needle = "  \"$PYTHON_BIN\" - <<'PY'\n"
+        start = script.rindex(needle) + len(needle)
+        end = script.index("\nPY\n", start)
+        aggregate_code = script[start:end]
+
+        def summary(split: str, hits: int, items: int) -> dict:
+            section = {"exact_words@3": {"hits": hits, "rate": hits / items}, "items": items}
+            return {"split": split, "scores": {"all": section, "by_wording": {"new": section}, "strict": section}}
+
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            rows = [
+                ("dev", 1, 2),
+                ("tm1-cai", 1, 4),
+                ("turk-corrected", 1, 1),
+                ("tm1", 1, 1),
+            ]
+            paths = []
+            for split, hits, items in rows:
+                path = root / f"{split}.json"
+                path.write_text(json.dumps(summary(split, hits, items)), encoding="utf-8")
+                paths.append(path)
+            aggregate_out = root / "aggregate.json"
+            env = os.environ.copy()
+            env.update(
+                {
+                    "SUMMARY_FILES": "\n".join(str(path) for path in paths),
+                    "AGGREGATE_OUT": str(aggregate_out),
+                    "MODEL_ARG": "adapter",
+                    "SERVED_MODEL": "adapter",
+                    "EVAL_SEED": "42",
+                    "EVAL_PROMPT_VARIANT": "plain",
+                    "EVAL_PANEL_SUITE": "frozen",
+                }
+            )
+            completed = subprocess.run(
+                [sys.executable, "-c", aggregate_code],
+                check=False,
+                capture_output=True,
+                env=env,
+                text=True,
+            )
+            self.assertEqual(0, completed.returncode, completed.stderr)
+            aggregate = json.loads(aggregate_out.read_text(encoding="utf-8"))
+            self.assertEqual(["dev", "tm1-cai", "turk-corrected"], aggregate["headline_panels"])
+            self.assertAlmostEqual(0.6875, aggregate["totals"]["all"]["equal_weight_rate"])
+            self.assertAlmostEqual(3 / 7, aggregate["headline_totals"]["all"]["micro_rate"])
+            self.assertAlmostEqual((0.5 + 0.25 + 1.0) / 3, aggregate["headline_totals"]["all"]["equal_weight_rate"])
 
 
 if __name__ == "__main__":
