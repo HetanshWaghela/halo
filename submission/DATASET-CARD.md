@@ -70,7 +70,7 @@ The training data has two parts. The v3 parent trained on `parent/train.jsonl` a
 
 ## Existing self-distilled replay
 
-`replay/general-sd.jsonl` has 12,030 rows. Its prompts are 8,044 English prompts from OpenAssistant 2 and 3,986 prompts built from GSM8K training problems: 2,000 asking for the number only and 1,986 free-form. The answers were written by the pinned base model with greedy decoding and thinking disabled. Answers are kept as generated, including wrong arithmetic answers, because the file exists to keep the adapter close to the base model's own behavior rather than to teach new skills.
+`replay/general-sd.jsonl` has 12,030 rows. Its prompts are 8,044 English prompts from OpenAssistant 2 and 3,986 prompts built from GSM8K training problems: 2,000 asking for the number only and 1,986 free-form. The answers were written by the pinned base model with greedy decoding and thinking disabled. Answers are kept as generated, including wrong arithmetic answers, because the file exists to keep the adapter close to the base model's own behavior.
 
 The replay SHA-256 is `af40d15af19bb5617cd05d499eabdfa25990bdae9564b2520d4631c2eaab1232`. The prompts keep their source licenses, Apache 2.0 for OpenAssistant and MIT for GSM8K. The answers are outputs of the pinned base model and are governed by its model license.
 
@@ -95,7 +95,7 @@ The license field inside each row describes the source text or prompt. This data
 | OpenAI `text-davinci-002` | upstream SODA generation | upstream source terms | generated some upstream SODA source text before this project downloaded it |
 | Ollama `llama4:maverick` | upstream Vertanen 2025 corrections and concise rewrites | upstream source terms | generated corrected or concise upstream AAC text before this project downloaded it |
 
-The last two rows are upstream generation facts, not generation runs performed for this submission. This project used the pinned base model through vLLM for its own replay and instruction answers.
+The last two rows are upstream generation facts that predate this project. This project used the pinned base model through vLLM for its own replay and instruction answers.
 
 The typing file's measured source counts are 4,356 Taskmaster-2 rows, 2,666 ABCD rows, 2,250 MultiWOZ rows, 1,770 STAR rows, 1,316 Persona-Chat rows, 928 SODA rows, 324 IMaGine rows, 307 Turk rows, 214 BlendedSkillTalk rows and 205 COMM2 rows.
 
@@ -113,7 +113,21 @@ The assembled tail has 14,336 typing rows and 2,048 replay rows. The replay bloc
 
 The typing sampler applied two exclusion files before sampling: 4,784 dialogue keys and 7,190 normalized target texts. Those lists cover the parent-unseen validation sets and the earlier validation construction. Target normalization lowercases text, turns Unicode punctuation and symbols into spaces, and collapses whitespace. An independent checker found zero overlapping dialogue keys, zero overlapping normalized targets and zero duplicate row IDs in the typing file.
 
-The tail assembler applied the same exclusions to typing candidates, generated replay candidates and existing replay candidates. It removed 113 existing-replay candidates through those exclusions, 182 degenerate-loop rows, 59 nonfinal-loop rows and 29 rows in the general-check overlap review set. The final independent scan of all 16,384 assembled rows found zero dialogue overlaps and zero normalized target-text overlaps.
+The v3 parent mixture used test-aware decontamination. Its comparison set held 9,001 normalized evaluation target strings from dev, Taskmaster-1 test, Taskmaster-3 test, IMaGine test, uncorrected Turk, corrected Turk and the reconstructed Taskmaster-1 comparison slice. The build removed an exact normalized target copy when the target had at least four words, or when a contextless row had a target of at least two words. That rule left short formulaic exact overlaps in the parent file. A remaining overlap below means that an evaluation row's normalized target exactly matches at least one parent training row:
+
+| panel | parent rows with remaining exact target overlap | unique normalized targets | composition by normalized word count |
+|---|---:|---:|---|
+| dev | 0 of 500 | 0 | none |
+| Taskmaster-1 test | 1,609 of 8,552 | 358 | 703 one-word, 906 contextual two-to-three-word |
+| Taskmaster-3 test | 93 of 503 | 42 | 47 one-word, 46 contextual two-to-three-word |
+| IMaGine test | 57 of 566 | 44 | 19 one-word, 38 contextual two-to-three-word |
+| uncorrected Turk | 23 of 253 | 19 | 11 one-word, 12 contextual two-to-three-word |
+| corrected Turk | 24 of 253 | 19 | 11 one-word, 13 contextual two-to-three-word |
+| reconstructed tm1-cai | 187 of 634 | 54 | 116 one-word, 71 contextual two-to-three-word |
+
+These counts measure exact overlap only and leave near duplication unmeasured. They are a limitation of the parent mixture and mean the test was not untouched.
+
+The tail assembler applied the same exclusions to typing candidates, generated replay candidates and existing replay candidates. It removed 113 existing-replay candidates through those exclusions, 182 degenerate-loop rows, 59 nonfinal-loop rows and 29 rows in the general-check overlap review set. The final independent scan of all 16,384 assembled rows found zero dialogue overlaps and zero normalized target-text overlaps against those lists.
 
 AAC test splits, the model-augmented Turk variant, DailyDialog, Enron and the two imagine language-model test files excluded by the upstream license grant are not training sources. SGD, MultiDoGO and EmpatheticDialogues are not present in the measured typing-file source distribution.
 
