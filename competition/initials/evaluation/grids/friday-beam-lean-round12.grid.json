@@ -1,0 +1,115 @@
+{
+  "schema": 1,
+  "runs": [
+    {
+      "model": "checkpoints/a31c3df9b3e1/initials-v3/checkpoint-13252",
+      "panels": [
+        "dev",
+        "val-long-u",
+        "val-everyday-u",
+        "val-short-u"
+      ],
+      "general": false,
+      "repeats": 1,
+      "decode": "beam",
+      "rank": "seqlogprob",
+      "beam-width": 32,
+      "data-version": "v3",
+      "row-limit": 100
+    },
+    {
+      "model": "checkpoints/a31c3df9b3e1/initials-v3/checkpoint-13252",
+      "panels": [
+        "turk",
+        "dev"
+      ],
+      "general": false,
+      "repeats": 1,
+      "decode": "beam",
+      "rank": "seqlogprob",
+      "beam-width": 32,
+      "data-version": "v3",
+      "row-limit": 50,
+      "correction-sim": "monotone",
+      "correction-max-steps": 2
+    },
+    {
+      "model": "checkpoints/a31c3df9b3e1/initials-v3/checkpoint-13252",
+      "panels": [
+        "name-rows"
+      ],
+      "general": false,
+      "repeats": 1,
+      "decode": "beam",
+      "rank": "seqlogprob",
+      "beam-width": 32,
+      "data-version": "v3",
+      "row-limit": 100,
+      "wording": "new"
+    },
+    {
+      "model": "checkpoints/a31c3df9b3e1/initials-v3/checkpoint-13252",
+      "panels": [
+        "name-rows"
+      ],
+      "general": false,
+      "repeats": 1,
+      "decode": "beam",
+      "rank": "seqlogprob",
+      "beam-width": 32,
+      "data-version": "v3",
+      "row-limit": 100,
+      "wording": "new",
+      "memory": "prompt"
+    },
+    {
+      "model": "checkpoints/a31c3df9b3e1/initials-v3/checkpoint-13252",
+      "panels": [
+        "name-rows"
+      ],
+      "general": false,
+      "repeats": 1,
+      "decode": "beam",
+      "rank": "seqlogprob",
+      "beam-width": 32,
+      "data-version": "v3",
+      "row-limit": 100,
+      "wording": "new",
+      "memory": "bonus",
+      "memory-bonus": 2.0
+    },
+    {
+      "model": "checkpoints/a31c3df9b3e1/initials-v3/checkpoint-13252",
+      "panels": [
+        "turk",
+        "dev"
+      ],
+      "general": false,
+      "repeats": 1,
+      "decode": "beam",
+      "rank": "seqlogprob",
+      "beam-width": 32,
+      "data-version": "v3",
+      "row-limit": 25,
+      "memory": "prompt",
+      "memory-store": "/workspace/competition/initials/evaluation/memory-control-store.json"
+    },
+    {
+      "model": "checkpoints/a31c3df9b3e1/initials-v3/checkpoint-13252",
+      "panels": [
+        "turk",
+        "dev"
+      ],
+      "general": false,
+      "repeats": 1,
+      "decode": "beam",
+      "rank": "seqlogprob",
+      "beam-width": 32,
+      "data-version": "v3",
+      "row-limit": 25,
+      "memory": "bonus",
+      "memory-bonus": 2.0,
+      "memory-store": "/workspace/competition/initials/evaluation/memory-control-store.json"
+    }
+  ]
+}

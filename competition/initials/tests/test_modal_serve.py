@@ -1663,7 +1663,9 @@ class ModalServeTest(unittest.TestCase):
         session = mock.Mock()
         rows = [{"id": "row-1", "prompt": "Conversation so far: (none)\n\nLetters: a c"}]
         items = [{"candidates": [{"text": "A cat."}, {"text": "A cut."}]}]
-        with mock.patch.object(modal_serve, "base_scores", return_value=([0.0, 0.0], {"candidates": 2, "wall_seconds": 0.5})):
+        with mock.patch.object(
+            modal_serve, "base_scores", return_value=([0.0, 0.0], {"candidates": 2, "wall_seconds": 0.5})
+        ):
             measurement = modal_serve.measure_beam_smoke_base_prior(session, rows, items)
         self.assertEqual(1, measurement["rows"])
         self.assertEqual(2, measurement["candidates"])
@@ -1673,9 +1675,17 @@ class ModalServeTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             with (
-                mock.patch.object(modal_serve, "training_file_selection", return_value={"files": [], "recipe": None, "recipe_known": False}),
+                mock.patch.object(
+                    modal_serve,
+                    "training_file_selection",
+                    return_value={"files": [], "recipe": None, "recipe_known": False},
+                ),
                 mock.patch.object(modal_serve, "processed_data_info", return_value={"manifest_sha256": "x"}),
-                mock.patch.object(modal_serve, "panel_input", return_value={"panel": "gate600u", "path": root / "gate600u.jsonl", "sha256": "x", "rows": 1}),
+                mock.patch.object(
+                    modal_serve,
+                    "panel_input",
+                    return_value={"panel": "gate600u", "path": root / "gate600u.jsonl", "sha256": "x", "rows": 1},
+                ),
                 mock.patch.object(modal_serve, "evaluate_beam_panel"),
                 mock.patch.object(
                     modal_serve,
@@ -1773,3 +1783,38 @@ class ModalServeTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class DetachedWaitTest(unittest.TestCase):
+    def test_local_connection_error_is_caught_and_the_later_result_returned(self):
+        class Call:
+            object_id = "fc-grid"
+
+            def __init__(self):
+                self.calls = 0
+
+            def get(self, timeout):
+                self.calls += 1
+                if self.calls == 1:
+                    raise ConnectionError("Deadline exceeded")
+                if self.calls == 2:
+                    raise TimeoutError()
+                return {"entries": []}
+
+        with mock.patch("time.sleep"):
+            self.assertEqual({"entries": []}, modal_serve.wait_for_detached_call(Call(), "grid", 5, 0.01))
+
+    def test_persistent_local_errors_return_none(self):
+        class Call:
+            object_id = "fc-grid"
+
+            def get(self, timeout):
+                raise ConnectionError("Deadline exceeded")
+
+        with mock.patch("time.sleep"):
+            self.assertIsNone(modal_serve.wait_for_detached_call(Call(), "grid", 3, 0.01))
+
+    def test_grid_mode_spawns_instead_of_blocking_remote(self):
+        source = Path(modal_serve.__file__).read_text(encoding="utf-8")
+        self.assertIn("evaluate_grid.spawn(", source)
+        self.assertNotIn("evaluate_grid.remote(", source)
