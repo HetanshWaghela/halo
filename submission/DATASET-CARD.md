@@ -115,7 +115,7 @@ The typing sampler applied two exclusion files before sampling: 4,784 dialogue k
 
 The v3 parent mixture used test-aware decontamination. Its comparison set held 9,001 normalized evaluation target strings from dev, Taskmaster-1 test, Taskmaster-3 test, IMaGine test, uncorrected Turk, corrected Turk and the reconstructed Taskmaster-1 comparison slice. The build removed an exact normalized target copy when the target had at least four words, or when a contextless row had a target of at least two words. That rule left short formulaic exact overlaps in the parent file. A remaining overlap below means that an evaluation row's normalized target exactly matches at least one parent training row:
 
-| panel | parent rows with remaining exact target overlap | unique normalized targets | composition by normalized word count |
+| panel | evaluation rows with remaining exact target overlap | unique normalized targets | composition by normalized word count |
 |---|---:|---:|---|
 | dev | 0 of 500 | 0 | none |
 | Taskmaster-1 test | 1,609 of 8,552 | 358 | 703 one-word, 906 contextual two-to-three-word |
