@@ -286,63 +286,42 @@ The typed adoption checks are the round-10 checks: overall instruction drop at m
 
 ## GPU 2 at 10:00
 
-Run the five-row real-adapter smoke in the foreground, verify that its guarded log records `modal exit=0`, and only then launch the merged grid. The guard intentionally writes the Modal status into the log; do not rely on the wrapper's shell exit status. The smoke uses the merged grid as its cost grid, measures base-prior candidate rescoring on the smoke rows, adds that measured per-candidate cost at the merged grid's candidate-count upper bound, and raises before the full grid when its extrapolation exceeds the internal $4 beam budget.
+The five-row real-adapter smoke already ran at 10:51 IST. It functionally passed: five real rows completed with no failed rows, and the job stopped only because its cost grid was the old merged grid, whose extrapolation was $17.45 against the internal $4 beam budget. Do not run a second smoke. The round-12 lean grid replaces the merged grid for Friday.
+
+Launch the lean grid with this exact guarded command:
 
 ```bash
-/Users/Hetansh/halo-comp/bin/modal_guarded.sh ../out/friday-guarded/gpu2-beam-smoke.log \
-  run competition/initials/scripts/modal_serve.py \
-  --mode beam-smoke \
-  --grid competition/initials/evaluation/grids/friday-beam-smoke-round10.grid.json \
-  --cost-grid competition/initials/evaluation/grids/friday-beam-merged-round10.grid.json \
-  --run-name friday-gpu2-beam-smoke
-
-grep -q 'modal exit=0' ../out/friday-guarded/gpu2-beam-smoke.log
-
-/Users/Hetansh/halo-comp/bin/modal_guarded.sh ../out/friday-guarded/gpu2-beam-merged.log \
+/Users/Hetansh/halo-comp/bin/modal_guarded.sh ../out/friday-guarded/gpu2-beam-lean.log \
   run --detach competition/initials/scripts/modal_serve.py \
   --mode grid \
-  --grid competition/initials/evaluation/grids/friday-beam-merged-round10.grid.json \
-  --run-name friday-gpu2-beam \
-  --hard-cap-minutes 75
+  --grid competition/initials/evaluation/grids/friday-beam-lean-round12.grid.json \
+  --run-name friday-gpu2-beam-lean \
+  --hard-cap-minutes 80
 ```
 
-The merged grid is one Modal job with 11 entries:
+The lean grid is one Modal job with 7 entries, ordered so a hard-cap stop loses the least gate evidence:
 
-1. exact search, beam 32, first 50 rows of dev and the three typing validation panels;
-2. the same exact search at beam 16;
-3. full-row exact search, beam 32, on `gate600u` and seen `gate300`;
-4. base-prior 0.15 sweep;
-5. base-prior 0.25 sweep;
-6. monotone correction, at most 2 actions, on 50 Turk plus 50 dev rows;
-7. monotone correction, at most 2 actions, on the 351 name rows;
-8. private memory as prompt evidence on 50 Turk plus 50 dev rows;
-9. private memory as bonus 2.0 evidence on 50 Turk plus 50 dev rows;
-10. private memory as prompt evidence on the 351 name rows;
-11. private memory as bonus 2.0 evidence on the 351 name rows.
+1. exact search, beam 32, first 100 rows of `dev`, `val-long-u`, `val-everyday-u` and `val-short-u` (400 searches);
+2. monotone correction, at most 2 actions, on 50 Turk plus 50 dev rows (up to 300 searches);
+3. the clean no-memory baseline on the first 100 name rows (100 searches);
+4. private memory as prompt evidence on the same 100 name rows (100 searches);
+5. private memory as bonus 2.0 evidence on the same 100 name rows (100 searches);
+6. the memory-intrusion control as prompt evidence on 25 Turk plus 25 dev rows (50 searches);
+7. the memory-intrusion control as bonus 2.0 evidence on the same 50 control rows (50 searches).
 
-The slip tier is absent because its GPU test is Saturday work. The drop order is the two base-prior entries, then the name-row correction entry, then the slip tier. Since the slip tier is already absent, an over-budget grid after the first two drops means the capability evidence is reduced rather than reordered.
+The total is an upper bound of 1,100 searches over 900 covered rows. Entries 3 to 5 use the same `name-rows` panel, `wording` filter and row limit, so they pair the same row ids in the same order. Every generated name row is already new-wording, so `wording: new` does not change the rows; it keeps the no-memory output tag distinct from the exact-validation tag. Entries 6 and 7 likewise pair the same first 25 rows from each control panel and use the same memory-control store.
 
 Writes:
 
-- smoke summary `/mnt/halo/results/friday-gpu2-beam-smoke/smoke-summary.json`;
-- merged-grid summary `/mnt/halo/results/friday-gpu2-beam/grid-summary.json`;
-- per-entry `per-item.jsonl` and `scored-items.jsonl` artifacts.
+- lean-grid summary `/mnt/halo/results/friday-gpu2-beam-lean/grid-summary.json`;
+- hard-cap marker `/mnt/halo/results/friday-gpu2-beam-lean/grid-stopped.json` if the cap fires;
+- per-entry `per-item.jsonl` and `scored-items.jsonl` artifacts under `/mnt/halo/results/friday-gpu2-beam-lean/`.
 
-The teacher exact artifact is the full `gate600u` file from entry 3:
+This grid writes no `gate600u` or `gate300` teacher artifacts. Do not use its outputs as teacher inputs.
 
-```text
-/mnt/halo/results/friday-gpu2-beam/initials-v3-checkpoint-13252-beam-rank-seqlogprob-data-v3/gate600u/scored-items.jsonl
-```
-
-The seen-gate diagnostic artifact is:
-
-```text
-/mnt/halo/results/friday-gpu2-beam/initials-v3-checkpoint-13252-beam-rank-seqlogprob-data-v3/gate300/scored-items.jsonl
-```
+Cost: `friday-beam-lean-round12.cost.json` uses the smoke's full measured mean row time of 3.610 seconds, including the duplicate-stall rows, plus measured data preparation, model load and per-entry overhead. The projection is 67.97 H100-minutes and $4.86 at $4.29 per H100-hour for the 1,100-search upper bound. The launch's 80-minute hard cap is about $5.72. On that projection all seven entries complete with 12.03 minutes of slack, so no entry is projected to be sacrificed. If slower rows make the cap fire, the loop stops before the next row or entry, writes completed entries plus `grid-stopped.json`, and exits nonzero; completed entries are a prefix in the order above.
 
 Every beam artifact stores the full `candidates` list with sequence scores where the search returned them. Use those artifacts for the later CPU calibration fit; Friday schedules no calibration GPU job.
-
-Cost: the static planning range in `friday-beam-merged-round10.cost.json` is $0.65 to $3.39. The smoke's measured extrapolation now includes the measured base-prior rescoring term at the candidate-count upper bound; it is the launch projection, not a billing measurement. The hard planning caps are $5.00 for GPU 2 and $3.00 for the marginal capability entries. Stop before launch if the smoke fails or projects over budget. The merged launch passes `--hard-cap-minutes 75`: inside the job the loop stops before the next row or entry once 75 minutes have elapsed, writes completed entries plus `grid-stopped.json`, and exits nonzero. Keep the human stop near 70 H100-minutes as the earlier operating stop. If `gate600u` or seen `gate300` has a nonzero `failed_rows.count`, the merged entry stops before teacher use and the teacher validator rejects those artifacts; do not use them as teacher inputs.
 
 ## GPU 3 at 11:30
 

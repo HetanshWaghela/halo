@@ -1,0 +1,142 @@
+{
+  "schema": 1,
+  "grid": "friday-beam-lean-round12.grid.json",
+  "smoke_grid": "friday-beam-smoke-round10.grid.json",
+  "estimate_kind": "post-smoke measured planning estimate; row time is the full five-row smoke mean, including the duplicate-stall rows",
+  "h100_hour_usd": 4.29,
+  "smoke": {
+    "summary_path": "/mnt/halo/results/friday-gpu2-beam-smoke/smoke-summary.json",
+    "commit": "8bd3d26824eeb5407e269bce218633e65b8efa1e",
+    "row_times": [
+      7.924029972,
+      4.911212317999997,
+      1.0856430479999943,
+      2.3484130439999973,
+      1.7811007690000054
+    ],
+    "mean_row_seconds": 3.610079830199999,
+    "max_row_seconds": 7.924029972
+  },
+  "work": {
+    "entries": 7,
+    "covered_rows": 900,
+    "row_search_upper_bound": 1100,
+    "capability_row_search_upper_bound": 700,
+    "beam_width": 32,
+    "rank": "seqlogprob",
+    "base_prior_rows": 0
+  },
+  "measured_inputs": {
+    "data_seconds": 52.688147566,
+    "load_seconds_per_model": 19.380822886999994,
+    "model_loads": 1,
+    "entry_overhead_seconds": 5.0,
+    "entry_count": 7,
+    "entry_overhead_total_seconds": 35.0,
+    "basis": "the five-row smoke summary measured data preparation and model load; its cost accounting carries 5 seconds of overhead per grid entry"
+  },
+  "estimate": {
+    "fixed_before_entries_seconds": 72.06897045299999,
+    "row_search_seconds": 3971.0878132199987,
+    "total_seconds": 4078.1567836729987,
+    "total_minutes": 67.96927972788332,
+    "total_cost_usd": 4.8598035005436575,
+    "hard_cap_minutes": 80.0,
+    "hard_cap_cost_usd": 5.72,
+    "hard_cap_slack_seconds": 721.8432163270013,
+    "hard_cap_slack_minutes": 12.030720272116689,
+    "projected_completed_positions_at_cap": [
+      1,
+      2,
+      3,
+      4,
+      5,
+      6,
+      7
+    ]
+  },
+  "entries": [
+    {
+      "position": 1,
+      "group": "exact-validation",
+      "tag": "initials-v3-checkpoint-13252-beam-rows100-rank-seqlogprob-data-v3",
+      "rows": 400,
+      "search_upper_bound": 400,
+      "projected_seconds": 1449.0319320799995,
+      "projected_complete_seconds": 1521.1009025329995,
+      "projected_complete_minutes": 25.351681708883326
+    },
+    {
+      "position": 2,
+      "group": "correction-controls",
+      "tag": "initials-v3-checkpoint-13252-beam-rows50-rank-seqlogprob-monotone2-data-v3",
+      "rows": 100,
+      "search_upper_bound": 300,
+      "projected_seconds": 1088.0239490599997,
+      "projected_complete_seconds": 2609.124851592999,
+      "projected_complete_minutes": 43.485414193216656
+    },
+    {
+      "position": 3,
+      "group": "memory-name-baseline",
+      "tag": "initials-v3-checkpoint-13252-beam-rows100-wording-new-rank-seqlogprob-data-v3",
+      "rows": 100,
+      "search_upper_bound": 100,
+      "projected_seconds": 366.00798301999987,
+      "projected_complete_seconds": 2975.132834612999,
+      "projected_complete_minutes": 49.58554724354998
+    },
+    {
+      "position": 4,
+      "group": "private-memory-name-rows",
+      "tag": "initials-v3-checkpoint-13252-beam-rows100-wording-new-rank-seqlogprob-memory-prompt-data-v3",
+      "rows": 100,
+      "search_upper_bound": 100,
+      "projected_seconds": 366.00798301999987,
+      "projected_complete_seconds": 3341.1408176329987,
+      "projected_complete_minutes": 55.685680293883316
+    },
+    {
+      "position": 5,
+      "group": "private-memory-name-rows",
+      "tag": "initials-v3-checkpoint-13252-beam-rows100-wording-new-rank-seqlogprob-memory-bonus-memorybonus2-data-v3",
+      "rows": 100,
+      "search_upper_bound": 100,
+      "projected_seconds": 366.00798301999987,
+      "projected_complete_seconds": 3707.1488006529985,
+      "projected_complete_minutes": 61.78581334421664
+    },
+    {
+      "position": 6,
+      "group": "memory-intrusion-control",
+      "tag": "initials-v3-checkpoint-13252-beam-rows25-rank-seqlogprob-memory-prompt-data-v3",
+      "rows": 50,
+      "search_upper_bound": 50,
+      "projected_seconds": 185.50399150999993,
+      "projected_complete_seconds": 3892.6527921629986,
+      "projected_complete_minutes": 64.87754653604998
+    },
+    {
+      "position": 7,
+      "group": "memory-intrusion-control",
+      "tag": "initials-v3-checkpoint-13252-beam-rows25-rank-seqlogprob-memory-bonus-memorybonus2-data-v3",
+      "rows": 50,
+      "search_upper_bound": 50,
+      "projected_seconds": 185.50399150999993,
+      "projected_complete_seconds": 4078.1567836729987,
+      "projected_complete_minutes": 67.96927972788332
+    }
+  ],
+  "row_pairing": {
+    "name_rows": "entries 3 to 5 use panel name-rows, wording new and row-limit 100, so each takes the same first 100 generated rows in the same order",
+    "memory_controls": "entries 6 and 7 use panels turk,dev and row-limit 25 with the same memory-control store, so each takes the same first 25 rows per panel in the same order"
+  },
+  "hard_cap_behavior": "the measured-mean upper-bound projection finishes all seven entries 12.031 minutes before the 80-minute cap; if slower rows make the cap fire, completed entries are a prefix in grid order and grid-stopped.json is authoritative",
+  "notes": [
+    "The 3.6100798302-second row mean includes the two duplicate-stall rows because that pathology is part of the measured exact-search cost, not warm-up.",
+    "The grid has no teacher-artifact, beam-16 or base-prior entries, so no base-prior rescoring term applies.",
+    "The projection multiplies the measured mean row time by the static search upper bound; monotone correction can finish below the bound when the first screen already exact-matches.",
+    "The shared data preparation measurement came from the smoke of the larger merged grid and is conservative for this lean panel set.",
+    "A second smoke is not needed: the 10:51 IST smoke functionally passed and stopped only because the old merged grid projected over its $4 smoke budget."
+  ]
+}

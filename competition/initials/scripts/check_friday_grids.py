@@ -17,7 +17,8 @@ STATIC_PANEL_ROWS = {
     "turk": 253,
     "name-rows": 1_710,
 }
-GRID_KINDS = ("scale", "beam-smoke", "beam-merged", "tail-screen")
+GRID_KINDS = ("scale", "beam-smoke", "beam-merged", "beam-lean", "tail-screen")
+MEMORY_CONTROL_STORE = "/workspace/competition/initials/evaluation/memory-control-store.json"
 
 
 def validation_panel_info() -> dict[str, dict[str, Any]]:
@@ -191,6 +192,77 @@ def check_beam_merged_grid(expanded: list[dict[str, Any]]) -> None:
         raise ValueError("both private-memory bonus entries must use bonus 2.0")
 
 
+def beam_lean_group(entry: dict[str, Any]) -> str:
+    options = modal_serve.EvaluationOptions(**entry["options"])
+    panels = list(entry["panels"])
+    if panels == list(TYPING_VALIDATION_PANELS):
+        return "exact-validation"
+    if options.correction_sim == "monotone":
+        return "correction-controls"
+    if panels == ["name-rows"] and options.memory_mode == "none":
+        return "memory-name-baseline"
+    if panels == ["name-rows"]:
+        return "private-memory-name-rows"
+    if options.memory_mode != "none":
+        return "memory-intrusion-control"
+    return "other"
+
+
+def check_beam_lean_grid(expanded: list[dict[str, Any]]) -> None:
+    if len(expanded) != 7:
+        raise ValueError(f"lean beam grid must expand to 7 entries, got {len(expanded)}")
+    expected_groups = [
+        "exact-validation",
+        "correction-controls",
+        "memory-name-baseline",
+        "private-memory-name-rows",
+        "private-memory-name-rows",
+        "memory-intrusion-control",
+        "memory-intrusion-control",
+    ]
+    actual_groups = [beam_lean_group(entry) for entry in expanded]
+    if actual_groups != expected_groups:
+        raise ValueError(f"lean beam grid groups are out of order: {actual_groups}")
+    expected_shapes = [
+        (list(TYPING_VALIDATION_PANELS), 100, "", "none", "none", 0.0, ""),
+        (["turk", "dev"], 50, "", "none", "monotone", 0.0, ""),
+        (["name-rows"], 100, "new", "none", "none", 0.0, ""),
+        (["name-rows"], 100, "new", "prompt", "none", 0.0, ""),
+        (["name-rows"], 100, "new", "bonus", "none", 2.0, ""),
+        (["turk", "dev"], 25, "", "prompt", "none", 0.0, MEMORY_CONTROL_STORE),
+        (["turk", "dev"], 25, "", "bonus", "none", 2.0, MEMORY_CONTROL_STORE),
+    ]
+    for entry, (panels, row_limit, wording, memory, correction, memory_bonus, store) in zip(
+        expanded, expected_shapes, strict=True
+    ):
+        options = modal_serve.EvaluationOptions(**entry["options"])
+        if entry["model"] != "checkpoints/a31c3df9b3e1/initials-v3/checkpoint-13252":
+            raise ValueError("every lean beam entry must use the v3 checkpoint-13252 adapter")
+        if entry["general"] or entry["repeats"] != 1 or entry["data_version"] != "v3":
+            raise ValueError("lean beam entries must be one-repeat v3 typing entries with general=false")
+        if options.decode != "beam" or options.rank != "seqlogprob" or options.beam_width != 32:
+            raise ValueError("every lean beam entry must use beam 32 with seqlogprob ranking")
+        if (
+            entry["panels"] != panels
+            or options.row_limit != row_limit
+            or options.wording != wording
+            or options.memory_mode != memory
+            or options.correction_sim != correction
+            or float(options.memory_bonus) != memory_bonus
+            or str(options.memory_store) != store
+        ):
+            raise ValueError(f"lean beam entry {entry['position']} does not match its required panels and mode")
+        if correction == "monotone" and options.correction_max_steps != 2:
+            raise ValueError("the lean monotone correction entry must use at most 2 actions")
+        if (
+            options.repair_words
+            or options.repair_sim != "none"
+            or options.slip != "off"
+            or float(options.base_prior) != 0.0
+        ):
+            raise ValueError("lean beam entries must not carry repair, slip or base-prior work")
+
+
 def check_tail_screen_grid(expanded: list[dict[str, Any]]) -> None:
     if len(expanded) != 3:
         raise ValueError(f"tail screen grid must expand to 3 entries, got {len(expanded)}")
@@ -227,13 +299,20 @@ def check_grid(path: Path, kind: str) -> dict[str, Any]:
         check_beam_smoke_grid(expanded)
     elif kind == "beam-merged":
         check_beam_merged_grid(expanded)
+    elif kind == "beam-lean":
+        check_beam_lean_grid(expanded)
     elif kind == "tail-screen":
         check_tail_screen_grid(expanded)
     else:
         raise ValueError(f"unknown grid kind {kind!r}")
     counts = [entry_search_counts(entry, validation_info) for entry in expanded]
     for count, entry in zip(counts, expanded, strict=True):
-        count["group"] = beam_group(entry) if kind == "beam-merged" else "grid"
+        if kind == "beam-merged":
+            count["group"] = beam_group(entry)
+        elif kind == "beam-lean":
+            count["group"] = beam_lean_group(entry)
+        else:
+            count["group"] = "grid"
     capability = [
         count for count in counts if count["group"] not in {"exact-validation", "exact-gate-artifacts", "grid"}
     ]
