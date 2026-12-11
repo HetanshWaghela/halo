@@ -18,6 +18,8 @@ class TrainScriptTest(unittest.TestCase):
         cooldown: bool = False,
         incomplete_latest: bool = False,
         wrong_cooldown_path: bool = False,
+        cooldown_rows_per_class: int | None = None,
+        cooldown_typing_rows_per_replay: int | None = None,
     ):
         with tempfile.TemporaryDirectory() as directory:
             directory = Path(directory)
@@ -72,6 +74,10 @@ class TrainScriptTest(unittest.TestCase):
             env["FAKE_PYTHON_LOG"] = str(log)
             if incomplete_latest:
                 env["FAKE_INCOMPLETE_LATEST"] = "1"
+            if cooldown_rows_per_class is not None:
+                env["COOLDOWN_ROWS_PER_CLASS"] = str(cooldown_rows_per_class)
+            if cooldown_typing_rows_per_replay is not None:
+                env["COOLDOWN_TYPING_ROWS_PER_REPLAY"] = str(cooldown_typing_rows_per_replay)
             command = ["bash", str(TRAIN_SCRIPT), str(recipe)]
             if cooldown:
                 command.append(str(cooldown_recipe))
@@ -141,6 +147,14 @@ class TrainScriptTest(unittest.TestCase):
         self.assertIn("--output /tmp/initials-data/processed/cooldown-mix.jsonl", lines[build_index])
         self.assertRegex(lines[stage2_index], r"--initial-adapter .*/main-output/checkpoint-3$")
         self.assertIn("initial_adapter=", stdout)
+
+    def test_cooldown_ratio_environment_reaches_the_builder(self):
+        _stdout, python_log = self.run_with_fake_python(
+            "processed-v3", cooldown=True, cooldown_rows_per_class=368, cooldown_typing_rows_per_replay=12
+        )
+        build_line = next(line for line in python_log.splitlines() if "-m competition.initials.data.cooldown" in line)
+        self.assertIn("--rows-per-class 368", build_line)
+        self.assertIn("--typing-rows-per-replay 12", build_line)
 
     def test_v3_cooldown_pair_uses_v3_processed_layout(self):
         stdout, python_log = self.run_with_fake_python("processed-v3", cooldown=True)

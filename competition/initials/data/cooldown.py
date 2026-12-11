@@ -70,23 +70,39 @@ def replay_candidates(path: Path) -> Iterator[dict[str, Any]]:
             yield row
 
 
-def interleave(replay_rows: list[dict[str, Any]], typing_rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    if len(replay_rows) != len(typing_rows):
-        raise ValueError("replay and typing selections must have the same length")
+def interleave(
+    replay_rows: list[dict[str, Any]], typing_rows: list[dict[str, Any]], typing_rows_per_replay: int = 1
+) -> list[dict[str, Any]]:
+    if typing_rows_per_replay < 1:
+        raise ValueError("typing rows per replay row must be positive")
+    if len(typing_rows) != len(replay_rows) * typing_rows_per_replay:
+        raise ValueError("typing selection length must be the replay length times typing_rows_per_replay")
     mixed = []
-    for replay_row, typing_row in zip(replay_rows, typing_rows, strict=True):
-        mixed.extend((replay_row, typing_row))
+    for index, replay_row in enumerate(replay_rows):
+        mixed.append(replay_row)
+        start = index * typing_rows_per_replay
+        mixed.extend(typing_rows[start : start + typing_rows_per_replay])
     return mixed
 
 
-def build_cooldown_mix(train_path: Path, replay_path: Path, output_path: Path, rows_per_class: int, seed: int) -> dict:
+def build_cooldown_mix(
+    train_path: Path,
+    replay_path: Path,
+    output_path: Path,
+    rows_per_class: int,
+    seed: int,
+    typing_rows_per_replay: int = 1,
+) -> dict:
+    if typing_rows_per_replay < 1:
+        raise ValueError("typing rows per replay row must be positive")
+    typing_rows_requested = rows_per_class * typing_rows_per_replay
     replay, replay_count = select_deterministic(
         replay_candidates(replay_path), rows_per_class, seed, "replay", replay_path
     )
     typing, typing_count = select_deterministic(
-        typing_candidates(train_path), rows_per_class, seed, "typing", train_path
+        typing_candidates(train_path), typing_rows_requested, seed, "typing", train_path
     )
-    mixed = interleave(replay, typing)
+    mixed = interleave(replay, typing, typing_rows_per_replay)
     mixed_ids = [str(row["id"]) for row in mixed]
     if len(set(mixed_ids)) != len(mixed_ids):
         raise ValueError("replay and typing selections share a row id")
@@ -95,12 +111,15 @@ def build_cooldown_mix(train_path: Path, replay_path: Path, output_path: Path, r
         "schema": 1,
         "seed": seed,
         "rows_per_class": rows_per_class,
+        "replay_rows_requested": rows_per_class,
+        "typing_rows_per_replay": typing_rows_per_replay,
+        "typing_rows_requested": typing_rows_requested,
         "inputs": {
             "train": {"path": str(train_path), "sha256": sha256_file(train_path)},
             "replay": {"path": str(replay_path), "sha256": sha256_file(replay_path)},
         },
         "selection": {
-            "interleaving": "replay,typing",
+            "interleaving": "replay," + ",".join(["typing"] * typing_rows_per_replay),
             "replay_candidates": replay_count,
             "typing_candidates": typing_count,
             "replay_rows": len(replay),
@@ -120,14 +139,17 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--train", type=Path, required=True, help="first-letter training rows")
     parser.add_argument("--replay", type=Path, required=True, help="general replay rows")
     parser.add_argument("--output", type=Path, required=True, help="mixed JSONL to write")
-    parser.add_argument("--rows-per-class", type=int, default=ROWS_PER_CLASS)
+    parser.add_argument("--rows-per-class", type=int, default=ROWS_PER_CLASS, help="number of replay rows to select")
+    parser.add_argument("--typing-rows-per-replay", type=int, default=1, help="typing rows selected per replay row")
     parser.add_argument("--seed", type=int, default=SEED)
     return parser.parse_args()
 
 
 def main() -> None:
     args = parse_args()
-    result = build_cooldown_mix(args.train, args.replay, args.output, args.rows_per_class, args.seed)
+    result = build_cooldown_mix(
+        args.train, args.replay, args.output, args.rows_per_class, args.seed, args.typing_rows_per_replay
+    )
     selection = result["selection"]
     print(f"replay_candidates={selection['replay_candidates']} typing_candidates={selection['typing_candidates']}")
     print(f"replay_rows={selection['replay_rows']} typing_rows={selection['typing_rows']}")

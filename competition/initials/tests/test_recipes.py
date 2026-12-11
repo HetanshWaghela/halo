@@ -94,6 +94,60 @@ class RecipesTest(unittest.TestCase):
         for key in ("use_peft", "lora_r", "lora_alpha", "lora_dropout", "lora_target_modules"):
             self.assertEqual(v3[key], v3_cooldown[key], key)
 
+    def test_length_repair_pilots_share_parent_budget_replay_seed_and_lora(self):
+        pilot_a = yaml.safe_load((RECIPES / "pilot-length-a.yaml").read_text())
+        pilot_b = yaml.safe_load((RECIPES / "pilot-length-b.yaml").read_text())
+        parent = yaml.safe_load((RECIPES / "initials-v3.yaml").read_text())
+        for key in (
+            "model_name_or_path",
+            "model_revision",
+            "conversation_field",
+            "train_on_completions_only",
+            "train_on_last_assistant_only",
+            "assistant_message_template",
+            "use_peft",
+            "lora_r",
+            "lora_alpha",
+            "lora_dropout",
+            "lora_target_modules",
+            "attn_implementation",
+            "packing",
+            "padding_free",
+            "max_length",
+            "per_device_train_batch_size",
+            "gradient_accumulation_steps",
+            "max_steps",
+            "learning_rate",
+            "weight_decay",
+            "adam_beta2",
+            "lr_scheduler_type",
+            "warmup_steps",
+            "seed",
+            "data_seed",
+        ):
+            self.assertEqual(pilot_a[key], pilot_b[key], key)
+        self.assertEqual(parent["lora_r"], pilot_a["lora_r"])
+        self.assertEqual(parent["lora_r"], pilot_b["lora_r"])
+        self.assertEqual(3000, pilot_a["max_steps"])
+        self.assertEqual(42, pilot_a["seed"])
+        replay = "/tmp/initials-data/pilot-length/general-sd-pilot.jsonl"
+        self.assertIn(replay, pilot_a["dataset"])
+        self.assertIn(replay, pilot_b["dataset"])
+        self.assertEqual(["/tmp/initials-data/pilot-length/human-only-a.jsonl", replay], pilot_a["dataset"])
+        self.assertEqual(
+            [
+                "/tmp/initials-data/pilot-length/human-shared-b.jsonl",
+                "/tmp/initials-data/teacher/tranche-1.jsonl",
+                replay,
+            ],
+            pilot_b["dataset"],
+        )
+        self.assertNotIn("teacher", " ".join(pilot_a["dataset"]))
+        self.assertNotEqual(pilot_a["output_dir"], pilot_b["output_dir"])
+        for recipe_name in ("pilot-length-a.yaml", "pilot-length-b.yaml"):
+            first_lines = (RECIPES / recipe_name).read_text().splitlines()[:4]
+            self.assertIn("/mnt/halo/checkpoints/PARENT_ADAPTER", " ".join(first_lines))
+
 
 if __name__ == "__main__":
     unittest.main()

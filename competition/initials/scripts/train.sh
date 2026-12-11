@@ -130,11 +130,14 @@ else:
     raise SystemExit(f"no output_dir found in {sys.argv[1]}")
 PY
 )
+COOLDOWN_ROWS_PER_CLASS=${COOLDOWN_ROWS_PER_CLASS:-2400}
+COOLDOWN_TYPING_ROWS_PER_REPLAY=${COOLDOWN_TYPING_ROWS_PER_REPLAY:-1}
 python -m competition.initials.data.cooldown \
   --train "$PROCESSED_DIR/train.jsonl" \
   --replay "$PROCESSED_DIR/general-sd.jsonl" \
   --output "$PROCESSED_DIR/cooldown-mix.jsonl" \
-  --rows-per-class 2400 \
+  --rows-per-class "$COOLDOWN_ROWS_PER_CLASS" \
+  --typing-rows-per-replay "$COOLDOWN_TYPING_ROWS_PER_REPLAY" \
   --seed 42
 
 python scripts/training/sft.py "$MAIN_RECIPE"

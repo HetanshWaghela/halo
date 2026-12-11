@@ -44,7 +44,7 @@ def row(source, dialogue_id, turn_index, target, history=(("A", "Earlier turn.")
     )
 
 
-def test_index(texts):
+def build_test_index(texts):
     normalized = {normalize_words(text) for text in texts if normalize_words(text)}
     variants, index = unique_token_sets(normalized)
     return normalized, variants, index
@@ -65,7 +65,7 @@ class ValidationSetsTest(unittest.TestCase):
             self.assertEqual(total, expected)
 
     def test_quality_gate_rejection_reasons(self):
-        test_texts, variants, index = test_index(
+        test_texts, variants, index = build_test_index(
             {"please book a table for two people tonight later", "exact panel target"}
         )
         good = row("personachat", "d1", 1, "I can help with that.")
