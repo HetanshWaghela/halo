@@ -88,6 +88,18 @@ class SlipLetterFSATest(unittest.TestCase):
                     )
         self.assertEqual(4095, total)
 
+    def test_combining_mark_stays_in_the_same_surface_word(self):
+        token = "e\u0301"
+        self.tokenizer.ids[token] = len(self.tokenizer.tokens)
+        self.ids[token] = len(self.tokenizer.tokens)
+        self.tokenizer.tokens.append(token)
+        self.fsa = SlipLetterFSA(self.tokenizer)
+        state = self.run_tokens("c", [token, "▁cat", "<turn|>"])
+        self.assertTrue(self.fsa.accepting(state))
+        edit = slip_alignment("c", "e\u0301 cat")
+        self.assertEqual("dropped", edit.kind)
+        self.assertEqual("e", edit.output_letter)
+
     def test_digit_runs_stay_exact_beside_a_slip(self):
         for token in ("2", "0"):
             self.tokenizer.ids[token] = len(self.tokenizer.tokens)
