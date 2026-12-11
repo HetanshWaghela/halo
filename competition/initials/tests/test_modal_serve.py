@@ -4,7 +4,10 @@ import sys
 import tempfile
 import threading
 import unittest
+import warnings
+from contextlib import contextmanager
 from pathlib import Path
+from types import SimpleNamespace
 from unittest import mock
 
 from competition.initials.evaluation._compat import letters_for
@@ -113,11 +116,82 @@ class ModalServeTest(unittest.TestCase):
                         {},
                         0.0,
                         125.0,
+                        stopped={"reason": "hard_time_cap", "marker": "frozen-public-stopped.json"},
                         failure="RuntimeError('boom')",
                     )
                 self.assertEqual("frozen-public-evaluation", document["kind"])
                 self.assertEqual("RuntimeError('boom')", document["failure"])
+                self.assertEqual("hard_time_cap", document["stopped"]["reason"])
                 self.assertTrue((fresh / "frozen-public-summary.json").is_file())
+                self.assertTrue((fresh / "frozen-public-stopped.json").is_file())
+
+    def test_frozen_public_local_orchestration_uses_one_server_and_public_commands(self):
+        @contextmanager
+        def fake_server(adapters, log_path, max_lora_rank=64, deadline=None):
+            log_path.parent.mkdir(parents=True, exist_ok=True)
+            log_path.write_text("server\n", encoding="utf-8")
+            yield "http://127.0.0.1:9999"
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            calls = []
+
+            def fake_run(command, log_path, env, cwd="/workspace", timeout=None):
+                calls.append((list(command), dict(env), timeout))
+                variant = "instructed" if "instructed" in command else "plain"
+                seed = int(command[3])
+                output_root = Path(env["INITIALS_EVAL_ROOT"]).parent
+                work_dir = modal_serve.frozen_public_work_dir(output_root, variant, seed)
+                work_dir.mkdir(parents=True)
+                aggregate = {
+                    "seed": seed,
+                    "prompt_variant": variant,
+                    "panel_suite": "frozen",
+                    "model_arg": modal_serve.BASE_MODEL,
+                    "served_model": modal_serve.BASE_MODEL,
+                    "totals": {"all": {"micro_rate": 0.1, "equal_weight_rate": 0.2, "hits": 1, "items": 10}},
+                }
+                (work_dir / "aggregate-summary.json").write_text(json.dumps(aggregate), encoding="utf-8")
+                log_path.write_text("ok\n", encoding="utf-8")
+                return 0
+
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore", UserWarning)
+                with (
+                    mock.patch.object(modal_serve, "RESULTS_ROOT", root / "results"),
+                    mock.patch.object(modal_serve, "VOLUME_ROOT", root),
+                    mock.patch.object(modal_serve, "volume", SimpleNamespace(commit=lambda: None)),
+                    mock.patch.object(modal_serve.os, "chdir", lambda path: None),
+                    mock.patch.object(modal_serve, "vllm_server", fake_server),
+                    mock.patch.object(modal_serve, "run_process_group_logged", fake_run),
+                    mock.patch.object(modal_serve, "billing_record", lambda *args: None),
+                ):
+                    document = modal_serve.evaluate_frozen_public.local(
+                        "frozen-local-test", "c" * 40, "sha256:image", hard_cap_minutes=10
+                    )
+            self.assertEqual(6, len(document["invocations"]))
+            self.assertEqual(6, len(calls))
+            self.assertEqual(
+                [
+                    ("plain", 42),
+                    ("plain", 17),
+                    ("plain", 73),
+                    ("instructed", 42),
+                    ("instructed", 17),
+                    ("instructed", 73),
+                ],
+                [(row["prompt_variant"], row["seed"]) for row in document["invocations"]],
+            )
+            self.assertEqual(
+                ["bash", "submission/eval_public.sh", modal_serve.BASE_MODEL, "42"],
+                calls[0][0],
+            )
+            self.assertEqual(
+                ["bash", "submission/eval_public.sh", modal_serve.BASE_MODEL, "73", "instructed"],
+                calls[-1][0],
+            )
+            self.assertEqual({"http://127.0.0.1:9999"}, {call[1]["VLLM_SERVER_URL"] for call in calls})
+            self.assertTrue((root / "results" / "frozen-local-test" / "frozen-public-summary.json").is_file())
 
     def test_adapter_server_command_keeps_required_lora_order(self):
         adapter = Path("/mnt/halo/checkpoints/abc123/initials-pilot-a/checkpoint-75")
@@ -1819,6 +1893,21 @@ class ModalServeTest(unittest.TestCase):
                 )
             self.assertTrue(log_stem.with_suffix(".stdout.log").is_file())
             self.assertTrue(log_stem.with_suffix(".stderr.log").is_file())
+
+    def test_run_process_group_deadline_kills_the_public_eval_command(self):
+        with tempfile.TemporaryDirectory() as directory:
+            log_path = Path(directory) / "public-eval.log"
+            start = modal_serve.time.monotonic()
+            with self.assertRaisesRegex(modal_serve.EvaluationDeadlineExceeded, "hard time cap"):
+                modal_serve.run_process_group_logged(
+                    [sys.executable, "-c", "import time; time.sleep(5)"],
+                    log_path,
+                    os.environ.copy(),
+                    cwd=directory,
+                    timeout=0.05,
+                )
+            self.assertLess(modal_serve.time.monotonic() - start, 3.0)
+            self.assertTrue(log_path.is_file())
 
     def test_compile_cache_env_sets_vllm_inductor_and_triton_roots(self):
         env = modal_serve.compile_cache_env(Path("/mnt/halo/vllm-cache/sessions/one"))
