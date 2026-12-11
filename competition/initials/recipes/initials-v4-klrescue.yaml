@@ -1,4 +1,6 @@
 # Conditional KL-to-base rescue template. Replace the dataset path with Friday's frozen replay block before launch.
+# Halo completion-only supervision includes the three assistant-marker tokens (<|turn>, "model", newline).
+# That span is accepted for this rescue: student and teacher put nearly all probability on those tokens, so their KL is near zero.
 model_name_or_path: nvidia/NVIDIA-Nemotron-3.5-Bolt-E2B-BF16
 model_revision: a72c56a64fbff24246ca8ffb44e7e445c1d08631
 teacher_model: nvidia/NVIDIA-Nemotron-3.5-Bolt-E2B-BF16

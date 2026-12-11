@@ -4,6 +4,7 @@ import hashlib
 import importlib.util
 import io
 import json
+import shutil
 import sys
 import tempfile
 import types
@@ -20,15 +21,25 @@ if sys.platform == "darwin" and importlib.util.find_spec("triton") is None:
     pytest.skip("triton has no macOS arm64 wheel for the CPU distillation imports", allow_module_level=True)
 
 import halo.trainers.distillation.teacher_distillation as teacher_distillation
+from competition.initials.scripts.modal_app import materialize_klrescue_recipe
 from competition.initials.scripts.train_stage2 import install_adapter_restore
 from competition.initials.scripts.train_stage2_distill import (
+    build_smoke_report,
+    enforce_smoke_limits,
+    final_train_metrics,
+    install_train_metrics_observer,
+    parse_args,
     read_recipe,
     require_dataset_files,
     run_stage2_distill,
+    validate_adapter_weight_hash,
     validate_dataset_rows,
     validate_distill_recipe,
     verify_data_hashes,
     write_receipt,
+)
+from competition.initials.scripts.train_stage2_distill import (
+    main as distill_main,
 )
 from halo.checkpoint.parallel.adapters import restore_adapters
 from halo.configs.distillation import TeacherDistillationConfig, TeacherDistillScriptArguments
@@ -271,6 +282,24 @@ class TrainStage2DistillTest(unittest.TestCase):
         self.assertEqual(3e-5, training_config.learning_rate)
         self.assertTrue(training_config.use_chunked_distillation_loss)
 
+    def test_gradient_checkpointing_fallback_recipe_loads_through_the_real_parser(self):
+        with tempfile.TemporaryDirectory() as directory:
+            source = Path(directory) / "rescue.yaml"
+            target = Path(directory) / "materialized.yaml"
+            shutil.copyfile(RECIPE, source)
+            materialize_klrescue_recipe(str(source), "20261211T193000Z", str(target), gradient_checkpointing=True)
+            argv = ["teacher_distill.py", str(target)]
+            with (
+                patch("transformers.training_args.is_torch_bf16_gpu_available", lambda: True),
+                patch("halo.entrypoints.script.install_log_tee", lambda output_dir: None),
+                patch.object(sys, "argv", argv),
+            ):
+                _, training_config, _, _ = parse_script_args(
+                    TeacherDistillScriptArguments, TeacherDistillationConfig, ModelArguments, ParallelismArguments
+                )
+        self.assertTrue(training_config.gradient_checkpointing)
+        self.assertTrue(training_config.activation_checkpointing)
+
     def test_dataset_files_are_required_before_model_loading(self):
         config = dict(read_recipe(RECIPE), dataset=["/definitely/missing/replay-block.jsonl"])
         with self.assertRaisesRegex(FileNotFoundError, "missing inside the training container"):
@@ -330,6 +359,91 @@ class TrainStage2DistillTest(unittest.TestCase):
             (root / "rescue.data-sha256.json").write_text(json.dumps({"replay-block.jsonl": digest}), encoding="utf-8")
             verify_data_hashes({"dataset": [str(data)]}, recipe)
 
+    def test_missing_data_hash_sidecar_fails_closed(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            data = root / "replay-block.jsonl"
+            data.write_bytes(b"replay")
+            recipe = root / "rescue.yaml"
+            recipe.write_text("dataset:\n- replay-block.jsonl\n", encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "required data-hash sidecar is missing"):
+                verify_data_hashes({"dataset": [str(data)]}, recipe)
+
+    def test_expected_adapter_hash_accepts_only_the_weights_file_digest(self):
+        with tempfile.TemporaryDirectory() as directory:
+            adapter = Path(directory)
+            (adapter / "adapter_config.json").write_text("{}", encoding="utf-8")
+            (adapter / "adapter_model.safetensors").write_bytes(b"tail weights")
+            digest = hashlib.sha256(b"tail weights").hexdigest()
+            validate_adapter_weight_hash(adapter, digest)
+            with self.assertRaisesRegex(ValueError, "sha256 mismatch"):
+                validate_adapter_weight_hash(adapter, "0" * 64)
+            with self.assertRaisesRegex(ValueError, "lowercase sha256"):
+                validate_adapter_weight_hash(adapter, digest.upper())
+            with self.assertRaisesRegex(ValueError, "lowercase sha256"):
+                validate_adapter_weight_hash(adapter, "not-a-sha256")
+        for flag in ("--expected-adapter-hash", "--expected-adapter-sha256"):
+            args = parse_args(["recipe.yaml", "--initial-adapter", "adapter", flag, digest])
+            self.assertEqual(digest, args.expected_adapter_hash)
+
+    def test_main_refuses_a_mismatched_adapter_before_reading_the_recipe(self):
+        with tempfile.TemporaryDirectory() as directory:
+            adapter = Path(directory)
+            (adapter / "adapter_config.json").write_text("{}", encoding="utf-8")
+            (adapter / "adapter_model.safetensors").write_bytes(b"wrong weights")
+            with self.assertRaisesRegex(ValueError, "sha256 mismatch"):
+                distill_main(
+                    ["missing-recipe.yaml", "--initial-adapter", str(adapter), "--expected-adapter-hash", "0" * 64]
+                )
+
+    def test_train_metrics_observer_reads_the_final_train_runtime(self):
+        events = []
+
+        def original(trainer, context, *, method_name, extra_start_log=None):
+            events.append(method_name)
+
+        module = types.SimpleNamespace(run_trainer=original)
+        metrics = {}
+        install_train_metrics_observer(module, metrics)
+        trainer = types.SimpleNamespace(
+            state=types.SimpleNamespace(log_history=[{"loss": 1.0}, {"train_runtime": 12.5, "train_loss": 0.5}])
+        )
+        module.run_trainer(trainer, types.SimpleNamespace(), method_name="Distillation")
+        self.assertEqual(["Distillation"], events)
+        self.assertEqual({"train_runtime": 12.5, "train_loss": 0.5}, metrics)
+        self.assertEqual({"train_runtime": 12.5, "train_loss": 0.5}, final_train_metrics(trainer))
+
+    def test_smoke_report_extrapolates_the_full_run_cost(self):
+        report = build_smoke_report(
+            elapsed_seconds=130.0,
+            train_metrics={"train_runtime": 100.0},
+            smoke_steps=5,
+            peak_memory_gib=55.0,
+        )
+        self.assertEqual(20.0, report["seconds_per_step"])
+        self.assertEqual(30.0, report["fixed_overhead_seconds"])
+        self.assertEqual(6000.0, report["projected_training_seconds"])
+        self.assertEqual(6030.0, report["projected_total_seconds"])
+        self.assertAlmostEqual(7.15, report["projected_training_cost_usd"], places=5)
+        self.assertAlmostEqual(7.18575, report["projected_total_cost_usd"], places=5)
+        with self.assertRaisesRegex(RuntimeError, "projected 300-step cost"):
+            enforce_smoke_limits(report)
+
+    def test_smoke_limits_reject_high_memory_and_missing_memory(self):
+        low_cost = build_smoke_report(
+            elapsed_seconds=11.0,
+            train_metrics={"train_runtime": 10.0},
+            smoke_steps=5,
+            peak_memory_gib=72.0,
+        )
+        enforce_smoke_limits(low_cost)
+        high_memory = dict(low_cost, peak_memory_gib=72.01)
+        with self.assertRaisesRegex(RuntimeError, "peak GPU memory"):
+            enforce_smoke_limits(high_memory)
+        missing_memory = dict(low_cost, peak_memory_gib=None)
+        with self.assertRaisesRegex(RuntimeError, "not measured"):
+            enforce_smoke_limits(missing_memory)
+
     def test_shipped_placeholder_pin_fails_closed_until_friday_freezes_it(self):
         config = read_recipe(RECIPE)
         with self.assertRaisesRegex(ValueError, "not a lowercase sha256"):
@@ -343,6 +457,16 @@ class TrainStage2DistillTest(unittest.TestCase):
         wrong = dict(config, teacher_model_revision=None)
         with self.assertRaisesRegex(ValueError, "same base revision"):
             validate_distill_recipe(wrong, RECIPE)
+
+    def test_recipe_contract_preserves_sequential_first_rows_and_batch_shape(self):
+        config = read_recipe(RECIPE)
+        for key, wrong_value in (
+            ("train_sampling_strategy", "random"),
+            ("per_device_train_batch_size", 4),
+            ("gradient_accumulation_steps", 1),
+        ):
+            with self.subTest(key), self.assertRaisesRegex(ValueError, key):
+                validate_distill_recipe(dict(config, **{key: wrong_value}), RECIPE)
 
     def test_receipt_hashes_recipe_input_and_output_adapters(self):
         with tempfile.TemporaryDirectory() as directory:

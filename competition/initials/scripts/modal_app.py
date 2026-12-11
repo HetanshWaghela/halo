@@ -19,6 +19,8 @@ _HERE = Path(__file__).resolve()
 REPO_ROOT = _HERE.parents[3] if len(_HERE.parents) > 3 else Path("/workspace")
 IMAGE_TAG = "public.ecr.aws/whitecircle/halo:hopper-1.3.0"
 VOLUME_NAME = "initials-halo-runs"
+SMOKE_STEPS = 5
+SMOKE_ROWS = 80
 
 
 def require_clean_worktree() -> None:
@@ -163,17 +165,46 @@ def run_volume_path(path: str) -> str:
     return str(Path("/mnt/halo") / path)
 
 
-def klrescue_command(recipe: str, initial_adapter: str) -> list[str]:
-    return [
+def klrescue_command(
+    recipe: str,
+    initial_adapter: str,
+    expected_adapter_hash: str | None = None,
+    *,
+    smoke: bool = False,
+) -> list[str]:
+    command = [
         "python",
         "competition/initials/scripts/train_stage2_distill.py",
         recipe,
         "--initial-adapter",
         initial_adapter,
     ]
+    if expected_adapter_hash:
+        command.extend(["--expected-adapter-hash", expected_adapter_hash])
+    if smoke:
+        command.append("--smoke")
+    return command
 
 
-def materialize_klrescue_recipe(recipe: str, suffix: str, target: str) -> str:
+def set_top_level_yaml_values(
+    lines: list[str], values: dict[str, object], *, required: tuple[str, ...] = ()
+) -> list[str]:
+    lines = list(lines)
+    for key, value in values.items():
+        rendered = ("true" if value else "false") if isinstance(value, bool) else str(value)
+        matches = [index for index, line in enumerate(lines) if re.match(rf"^{re.escape(key)}\s*:", line)]
+        if len(matches) > 1:
+            raise ValueError(f"recipe has more than one top-level {key} line")
+        if matches:
+            lines[matches[0]] = f"{key}: {rendered}"
+        elif key in required:
+            raise ValueError(f"recipe has no top-level {key} line")
+        else:
+            lines.append(f"{key}: {rendered}")
+    return lines
+
+
+def materialize_klrescue_recipe(recipe: str, suffix: str, target: str, *, gradient_checkpointing: bool = False) -> str:
     """Copy the rescue recipe with a unique output directory, so a failed attempt cannot block its retry."""
     if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", suffix):
         raise ValueError(f"unsafe klrescue output suffix: {suffix!r}")
@@ -186,12 +217,31 @@ def materialize_klrescue_recipe(recipe: str, suffix: str, target: str) -> str:
     if not output_dir:
         raise ValueError(f"{recipe} has an empty output_dir")
     lines[row] = f"output_dir: {output_dir.rstrip('/')}-{suffix}"
+    if gradient_checkpointing:
+        lines = set_top_level_yaml_values(lines, {"gradient_checkpointing": True})
     path = Path(target)
     path.write_text("\n".join(lines) + "\n", encoding="utf-8")
     source_pin = data_hash_pin_path(Path(recipe))
     if source_pin.is_file():
         data_hash_pin_path(path).write_text(source_pin.read_text(encoding="utf-8"), encoding="utf-8")
     return str(path)
+
+
+def materialize_klrescue_smoke_recipe(
+    recipe: str, suffix: str, target: str, *, gradient_checkpointing: bool = False
+) -> str:
+    """Materialize the five-step rescue smoke; at batch 8 by accumulation 2 it consumes the block's first 80 rows."""
+    materialized = materialize_klrescue_recipe(
+        recipe, f"smoke-{suffix}", target, gradient_checkpointing=gradient_checkpointing
+    )
+    path = Path(materialized)
+    lines = set_top_level_yaml_values(
+        path.read_text(encoding="utf-8").splitlines(),
+        {"max_steps": SMOKE_STEPS, "save_steps": SMOKE_STEPS},
+        required=("max_steps", "save_steps"),
+    )
+    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    return materialized
 
 
 def training_billing_record(
@@ -426,7 +476,14 @@ def chain(
 
 
 @app.function(image=image, gpu="H100", volumes={"/mnt/halo": volume}, timeout=55 * 60)
-def klrescue(recipe: str, initial_adapter: str, commit: str, digest: str) -> int:
+def klrescue(
+    recipe: str,
+    initial_adapter: str,
+    commit: str,
+    digest: str,
+    expected_adapter_hash: str = "",
+    gradient_checkpointing: bool = False,
+) -> int:
     start = time.time()
     for subdir in ("hf", "hf/datasets", "tmp", "checkpoints", "billing"):
         (Path("/mnt/halo") / subdir).mkdir(parents=True, exist_ok=True)
@@ -439,16 +496,61 @@ def klrescue(recipe: str, initial_adapter: str, commit: str, digest: str) -> int
         raise FileNotFoundError(f"initial adapter is not in the run volume: {adapter}")
     print(f"initial_adapter={adapter}", flush=True)
     suffix = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
-    materialized = materialize_klrescue_recipe(recipe, suffix, f"/tmp/initials-klrescue-{suffix}.yaml")
+    materialized = materialize_klrescue_recipe(
+        recipe, suffix, f"/tmp/initials-klrescue-{suffix}.yaml", gradient_checkpointing=gradient_checkpointing
+    )
     print(f"materialized_recipe={materialized}", flush=True)
-    rc = run_checked(klrescue_command(materialized, adapter))
+    rc = run_checked(klrescue_command(materialized, adapter, expected_adapter_hash or None))
     elapsed = time.time() - start
     billed = math.ceil(elapsed)
     print(f"modal_billed_seconds={billed}", flush=True)
     record = training_billing_record(recipe, None, commit, digest, billed, rc)
     record["materialized_recipe"] = materialized
     record["initial_adapter"] = adapter
+    record["gradient_checkpointing"] = gradient_checkpointing
     name = f"klrescue-{Path(recipe).stem}-" + time.strftime("%Y%m%dT%H%M%SZ", time.gmtime()) + ".json"
+    Path("/mnt/halo/billing", name).write_text(json.dumps(record, sort_keys=True) + "\n")
+    volume.commit()
+    return rc
+
+
+@app.function(image=image, gpu="H100", volumes={"/mnt/halo": volume}, timeout=30 * 60)
+def klrescue_smoke(
+    recipe: str,
+    initial_adapter: str,
+    commit: str,
+    digest: str,
+    expected_adapter_hash: str = "",
+    gradient_checkpointing: bool = False,
+) -> int:
+    start = time.time()
+    for subdir in ("hf", "hf/datasets", "tmp", "checkpoints", "billing"):
+        (Path("/mnt/halo") / subdir).mkdir(parents=True, exist_ok=True)
+    os.chdir("/workspace")
+    print_identity(commit, digest)
+    checkpoints = link_checkpoints(commit)
+    print(f"checkpoints={checkpoints}", flush=True)
+    adapter = run_volume_path(initial_adapter)
+    if not Path(adapter).is_dir():
+        raise FileNotFoundError(f"initial adapter is not in the run volume: {adapter}")
+    print(f"initial_adapter={adapter}", flush=True)
+    suffix = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
+    materialized = materialize_klrescue_smoke_recipe(
+        recipe, suffix, f"/tmp/initials-klrescue-smoke-{suffix}.yaml", gradient_checkpointing=gradient_checkpointing
+    )
+    print(f"materialized_recipe={materialized}", flush=True)
+    print(f"klrescue_smoke_rows={SMOKE_ROWS}", flush=True)
+    rc = run_checked(klrescue_command(materialized, adapter, expected_adapter_hash or None, smoke=True))
+    elapsed = time.time() - start
+    billed = math.ceil(elapsed)
+    print(f"modal_billed_seconds={billed}", flush=True)
+    record = training_billing_record(recipe, None, commit, digest, billed, rc)
+    record["materialized_recipe"] = materialized
+    record["initial_adapter"] = adapter
+    record["mode"] = "klrescue-smoke"
+    record["smoke_rows"] = SMOKE_ROWS
+    record["gradient_checkpointing"] = gradient_checkpointing
+    name = f"klrescue-smoke-{Path(recipe).stem}-" + time.strftime("%Y%m%dT%H%M%SZ", time.gmtime()) + ".json"
     Path("/mnt/halo/billing", name).write_text(json.dumps(record, sort_keys=True) + "\n")
     volume.commit()
     return rc
@@ -552,6 +654,8 @@ def main(
     expected_parent_weight_sha256: str = "",
     smoke_steps: int = 0,
     skip_restore_check: bool = False,
+    expected_adapter_hash: str = "",
+    gradient_checkpointing: bool = False,
 ) -> None:
     commit = repo_commit()
     if mode in {"chain", "parent", "tail"} and repo_is_dirty():
@@ -590,11 +694,20 @@ def main(
             commit,
             digest,
         )
-    elif mode == "klrescue":
+    elif mode in {"klrescue", "klrescue-smoke"}:
         if not initial_adapter:
-            raise ValueError("klrescue needs --initial-adapter, a path in the run volume")
+            raise ValueError(f"{mode} needs --initial-adapter, a path in the run volume")
+        if expected_adapter_hash and not re.fullmatch(r"[0-9a-f]{64}", expected_adapter_hash):
+            raise ValueError("--expected-adapter-hash must be a lowercase sha256 hex digest")
         require_clean_worktree()
-        rc = klrescue.remote(recipe, initial_adapter, commit, digest)
+        if mode == "klrescue":
+            rc = klrescue.remote(
+                recipe, initial_adapter, commit, digest, expected_adapter_hash, gradient_checkpointing
+            )
+        else:
+            rc = klrescue_smoke.remote(
+                recipe, initial_adapter, commit, digest, expected_adapter_hash, gradient_checkpointing
+            )
     else:
-        raise ValueError("mode must be preflight, train, beam, chain, parent, tail or klrescue")
+        raise ValueError("mode must be preflight, train, beam, chain, parent, tail, klrescue or klrescue-smoke")
     raise SystemExit(rc)
