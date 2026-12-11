@@ -1,4 +1,4 @@
-"""Tests for build_kl_block.py; run with the real tokenizer/config cache, no model weights."""
+"""Tests for build_kl_block.py with a small deterministic tokenizer fixture."""
 
 import hashlib
 import json
@@ -9,14 +9,14 @@ import tempfile
 import unittest
 from pathlib import Path
 
+from tokenizers import Tokenizer
+from tokenizers.models import WordLevel
+from tokenizers.pre_tokenizers import Whitespace
+
 from competition.initials.data import build_kl_block as kl
 
 INITIALS_ROOT = Path(__file__).resolve().parents[1]
 REPO_ROOT = Path(__file__).resolve().parents[3]
-TOKENIZER_DIR = Path(
-    "/data/home/build/cache/train/hf/home/hub/models--nvidia--NVIDIA-Nemotron-3.5-Bolt-E2B-BF16/"
-    "snapshots/a72c56a64fbff24246ca8ffb44e7e445c1d08631"
-)
 
 
 def write_jsonl(path: Path, rows: list[dict]) -> None:
@@ -35,9 +35,20 @@ def verification() -> dict:
 class BuildKlBlockTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        if not (TOKENIZER_DIR / "tokenizer.json").is_file():
-            raise unittest.SkipTest("tokenizer cache is absent")
-        cls.renderer = kl.RenderedLength(TOKENIZER_DIR)
+        cls.tokenizer_tmp = tempfile.TemporaryDirectory(prefix="kl-tokenizer-test-")
+        cls.tokenizer_dir = Path(cls.tokenizer_tmp.name)
+        tokenizer = Tokenizer(WordLevel({"<unk>": 0}, unk_token="<unk>"))
+        tokenizer.pre_tokenizer = Whitespace()
+        tokenizer.save(str(cls.tokenizer_dir / "tokenizer.json"))
+        (cls.tokenizer_dir / "chat_template.jinja").write_text(
+            "{% for message in messages %}{{ message.role }}:{{ message.content }}\n{% endfor %}",
+            encoding="utf-8",
+        )
+        cls.renderer = kl.RenderedLength(cls.tokenizer_dir)
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.tokenizer_tmp.cleanup()
 
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp(prefix="kl-block-test-"))
@@ -131,7 +142,7 @@ class BuildKlBlockTest(unittest.TestCase):
             ep,
             gp,
             out,
-            TOKENIZER_DIR,
+            self.tokenizer_dir,
             total_rows=20,
             rule_cap=6,
             plain_required=2,
@@ -192,7 +203,7 @@ class BuildKlBlockTest(unittest.TestCase):
             ep,
             gp,
             self.tmp / "out",
-            TOKENIZER_DIR,
+            self.tokenizer_dir,
             total_rows=20,
             rule_cap=2,
             plain_required=2,
@@ -213,7 +224,13 @@ class BuildKlBlockTest(unittest.TestCase):
         write_jsonl(vp, rows)
         with self.assertRaisesRegex(ValueError, "held-out rule family"):
             kl.build_block(
-                vp, ep, gp, self.tmp / "out", TOKENIZER_DIR, expected_existing_rows=None, recipe_path=self.recipe()
+                vp,
+                ep,
+                gp,
+                self.tmp / "out",
+                self.tokenizer_dir,
+                expected_existing_rows=None,
+                recipe_path=self.recipe(),
             )
 
     def test_nonfinal_looping_assistant_turn_is_excluded_from_existing(self):
@@ -282,7 +299,7 @@ class BuildKlBlockTest(unittest.TestCase):
                 ep,
                 gp,
                 self.tmp / "out",
-                TOKENIZER_DIR,
+                self.tokenizer_dir,
                 total_rows=20,
                 rule_cap=6,
                 plain_required=2,
@@ -302,7 +319,7 @@ class BuildKlBlockTest(unittest.TestCase):
                 ep,
                 gp,
                 self.tmp / "out",
-                TOKENIZER_DIR,
+                self.tokenizer_dir,
                 total_rows=20,
                 rule_cap=6,
                 plain_required=2,
@@ -322,7 +339,7 @@ class BuildKlBlockTest(unittest.TestCase):
                 ep,
                 gp,
                 self.tmp / "out",
-                TOKENIZER_DIR,
+                self.tokenizer_dir,
                 total_rows=20,
                 rule_cap=6,
                 plain_required=2,
@@ -343,7 +360,7 @@ class BuildKlBlockTest(unittest.TestCase):
             "--general-check",
             str(gp),
             "--tokenizer-dir",
-            str(TOKENIZER_DIR),
+            str(self.tokenizer_dir),
             "--output-dir",
         ]
         # The CLI's exact Friday shape is 4,800 rows; the library-level tests above use the small fixture shape.
