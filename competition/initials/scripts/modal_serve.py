@@ -974,7 +974,9 @@ def run_logged(
     log_stem.parent.mkdir(parents=True, exist_ok=True)
     print("command=" + " ".join(command), flush=True)
     try:
-        result = subprocess.run(command, cwd=cwd, env=subprocess_env(), text=True, capture_output=True, timeout=timeout)
+        result = subprocess.run(
+            command, cwd=cwd, env=subprocess_env(), text=True, capture_output=True, timeout=timeout
+        )
     except subprocess.TimeoutExpired as error:
         stdout = error.stdout.decode(errors="replace") if isinstance(error.stdout, bytes) else error.stdout or ""
         stderr = error.stderr.decode(errors="replace") if isinstance(error.stderr, bytes) else error.stderr or ""
@@ -1101,7 +1103,13 @@ def prepare_processed_data(
     staging = PROCESSED_CACHE_ROOT / ("building-" + unique_name())
     if staging.exists():
         shutil.rmtree(staging)
-    rebuild_data(log_dir, spanish=spanish, output_dir=staging / "processed", data_version=data_version, **deadline_kwargs(deadline))
+    rebuild_data(
+        log_dir,
+        spanish=spanish,
+        output_dir=staging / "processed",
+        data_version=data_version,
+        **deadline_kwargs(deadline),
+    )
     error = processed_output_error(staging / "processed")
     if error:
         raise RuntimeError(f"freshly built processed data failed verification: {error}")
@@ -1784,7 +1792,15 @@ def run_evaluation_entry(
 ) -> dict[str, Any]:
     data_info = processed_data_info(processed_dir, data_version)
     panels_result = run_evaluation_panels(
-        spec, panels, endpoint, output_dir, options, seed, processed_dir, data_version=data_version, **deadline_kwargs(deadline)
+        spec,
+        panels,
+        endpoint,
+        output_dir,
+        options,
+        seed,
+        processed_dir,
+        data_version=data_version,
+        **deadline_kwargs(deadline),
     )
     if general:
         general_kwargs = {"seed": seed}
@@ -2071,7 +2087,9 @@ def run_beam_evaluation_entry(
         panel_results[panel_name] = panel_result
         failed_rows = int((panel_result.get("failed_rows") or {}).get("count", 0) or 0)
         if panel_name in TEACHER_BEAM_PANELS and failed_rows:
-            raise RuntimeError(f"teacher beam panel {panel_name} has {failed_rows} failed rows; stopping before teacher use")
+            raise RuntimeError(
+                f"teacher beam panel {panel_name} has {failed_rows} failed rows; stopping before teacher use"
+            )
     return {
         "panels": panel_results,
         "general": {"enabled": False, "categories": {}},
@@ -3023,6 +3041,33 @@ def print_pick_summary(document: dict[str, Any]) -> None:
     print(f"best={best['checkpoint']} step={best['step']} {metric}={best[metric]['rate']:.4f}")
 
 
+def wait_for_detached_call(call: Any, label: str, attempts: int = 60, poll_seconds: float = 600.0) -> Any:
+    """Wait for a spawned long job without letting a dropped client connection cancel it.
+
+    `modal run --detach` keeps a spawned call running after the local entrypoint returns, but an
+    exception raised locally stops the app and cancels the call (11 Dec: a client-side
+    `ConnectionError: Deadline exceeded` cancelled a training job near its end). Every local error is
+    caught; the entrypoint returns normally and the summary on the volume is the result.
+    """
+    print(f"{label} function_call_id={call.object_id}", flush=True)
+    for attempt in range(1, attempts + 1):
+        try:
+            return call.get(timeout=poll_seconds)
+        except TimeoutError:
+            print(f"{label} job still running after wait {attempt}", flush=True)
+        except Exception as error:  # noqa: BLE001 - a local client error must never cancel the remote job
+            print(
+                f"{label} local wait {attempt} failed ({type(error).__name__}: {error}); the job keeps running",
+                flush=True,
+            )
+            time.sleep(30)
+    print(
+        f"{label} result not collected locally; the detached job keeps running; read the summary on the volume",
+        flush=True,
+    )
+    return None
+
+
 @app.local_entrypoint()
 def main(
     recipe: str = "competition/initials/recipes/pilot.yaml",
@@ -3074,8 +3119,10 @@ def main(
         if not grid:
             raise ValueError("--grid is required in grid mode")
         entries = load_grid(Path(grid))
-        document = evaluate_grid.remote(entries, run_name, commit, digest, hard_cap_minutes=hard_cap_minutes)
-        print_grid_summary(document)
+        call = evaluate_grid.spawn(entries, run_name, commit, digest, hard_cap_minutes=hard_cap_minutes)
+        document = wait_for_detached_call(call, "grid")
+        if document is not None:
+            print_grid_summary(document)
         return
     if mode == "beam-smoke":
         if not grid or not cost_grid:
