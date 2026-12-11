@@ -247,7 +247,7 @@ Writes:
 - complete checkpoint copies under `/mnt/halo/instruction-tail/friday-instruction-tail/checkpoints/`;
 - an `instruction-tail-friday-instruction-tail-*.json` billing record.
 
-Cost: the Modal timeout is 90 minutes, a hard cost ceiling of about $6.44. The GPU 4 planning cap for tail training plus screens is $8.00. Stop the arm if input validation fails, if the assembled tail hash differs from `cf82ed9b80b9c53e9235dd9b55013e2e0b133e19e1d5d29890488bc57cc7bf73`, if `tail.manifest.json` does not report literal `over1024: 0`, or if either published adapter is missing or hash-mismatched.
+Cost: the Modal timeout is 90 minutes, a hard cost ceiling of about $6.44. The GPU 4 planning cap for tail training, screens and one three-repeat confirmation is $8.00. Stop the arm if input validation fails, if the assembled tail hash differs from `cf82ed9b80b9c53e9235dd9b55013e2e0b133e19e1d5d29890488bc57cc7bf73`, if `tail.manifest.json` does not report literal `over1024: 0`, or if either published adapter is missing or hash-mismatched.
 
 ### 512 and 1,024 checkpoint screens
 
@@ -263,7 +263,7 @@ Run the three-entry screen grid after the tail job publishes both adapters. Entr
 
 Each entry screens `val-long-u`, `val-everyday-u` and `val-short-u` at 32 draws, temperature 1.0, top-p 1.0, `filter` decode and `seqlogprob` ranking, and also runs the one-seed 298-item instruction screen. The output root is `/mnt/halo/results/friday-tail-screens/`.
 
-Cost: GPU 4 is planned at $6.50 to $7.50 including tail training, with a hard planning stop at $8.00. There is no checkpoint-512 kill that saves GPU: both checkpoints come from one training job and both checkpoint screens are already in the same grid. The 512 result is a candidate, not an early-stop trigger. Kill the whole screen only for artifact failure or the billing stop.
+Cost: GPU 4 is planned at $6.50 to $7.50 including tail training, the screens and one confirmation, with a hard planning stop at $8.00. There is no checkpoint-512 kill that saves GPU: both checkpoints come from one training job and both checkpoint screens are already in the same grid. The 512 result is a candidate, not an early-stop trigger. Kill the whole screen only for artifact failure or the billing stop.
 
 Download the three entry artifacts for the local decision:
 
