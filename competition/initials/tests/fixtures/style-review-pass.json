@@ -1,0 +1,11 @@
+{
+  "schema": 1,
+  "bad_count": 3,
+  "bad_row_ids": [
+    "x",
+    "y",
+    "z"
+  ],
+  "reviewer": "fixture",
+  "notes": "pass fixture"
+}
