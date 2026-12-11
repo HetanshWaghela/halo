@@ -281,6 +281,9 @@ def verified_replay_rows(
         meta = row.get("meta") or {}
         kind = str(meta.get("prompt_kind", ""))
         answer = final_assistant_text(row)
+        if meta.get("model") != BASE_MODEL or meta.get("model_revision") != BASE_REVISION:
+            stats["wrong_base_provenance_dropped"] += 1
+            continue
         if not answer:
             stats["missing_answer_dropped"] += 1
             continue

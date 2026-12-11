@@ -54,6 +54,8 @@ def verified_row(index, kind):
             "distilled": True,
             "prompt_kind": kind,
             "letters": "",
+            "model": BASE_MODEL,
+            "model_revision": BASE_REVISION,
         },
     }
     if checks:
@@ -287,6 +289,16 @@ class TailAssemblerTest(unittest.TestCase):
             self.assertEqual(1, stats["rule_binding_selected"])
             self.assertEqual(2, stats["rule_nonbinding_candidates"])
             self.assertEqual(0.5, stats["rule_binding_share"])
+
+    def test_wrong_base_provenance_is_dropped_even_when_the_answer_passes(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "verified.jsonl"
+            row = verified_row(1, "rule")
+            row["meta"]["model"] = "wrong-model"
+            write_jsonl(path, [row])
+            selected, stats = verified_replay_rows(path, rule_cap=1, plain_cap=0, seed=42, renderer=SmallRenderer())
+            self.assertEqual([], selected)
+            self.assertEqual(1, stats["wrong_base_provenance_dropped"])
 
 
 if __name__ == "__main__":

@@ -114,7 +114,6 @@ def run_integrated_tail(
     )
     output_validation = validate_tail_outputs(manifest)
     trainer = trainer or default_trainer
-    trainer(recipe_path, initial_adapter)
 
     receipt = {
         "schema": 1,
@@ -142,10 +141,15 @@ def run_integrated_tail(
             "entry": "competition.initials.scripts.train_stage2",
             "recipe": str(recipe_path),
             "initial_adapter": str(initial_adapter),
-            "called": True,
+            "called": False,
+            "completed": False,
         },
     }
     receipt_path = output_dir / "tail-run-receipt.json"
+    write_json(receipt_path, receipt)
+    trainer(recipe_path, initial_adapter)
+    receipt["trainer"]["called"] = True
+    receipt["trainer"]["completed"] = True
     write_json(receipt_path, receipt)
     receipt["receipt"] = {"path": str(receipt_path), "sha256": sha256_file(receipt_path)}
     return receipt

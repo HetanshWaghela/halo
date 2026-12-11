@@ -1,6 +1,7 @@
 """Modal entry for the integrated validate-assemble-hash-train instruction tail."""
 
 import json
+import os
 import shutil
 import time
 from pathlib import Path
@@ -28,6 +29,7 @@ def run_instruction_tail_modal(
     existing_replay_path: str,
 ) -> dict[str, Any]:
     start = time.time()
+    os.chdir("/workspace")
     run_name = modal_serve.clean_name(run_name, "run name")
     output_dir = Path("/tmp/initials-data/instruction-tail")
     ensure_tokenizer_files()
