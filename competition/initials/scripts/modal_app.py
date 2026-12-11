@@ -151,6 +151,7 @@ def beam_command(
         command += ["--system", system]
     return command
 
+
 def run_volume_path(path: str) -> str:
     """Resolve a relative run-volume path inside the training container."""
     if path.startswith("/tmp/initials-checkpoints"):

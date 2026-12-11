@@ -26,6 +26,7 @@ from competition.initials.evaluation.constraints import check_constraint
 from competition.initials.evaluation.jsonl import read_jsonl
 from competition.initials.evaluation.rule_verifiers import HELDOUT_TYPE_FAMILY, TRAIN_TYPE_FAMILY
 
+
 def item(message_id, text):
     return {
         "tree_id": "tree-" + message_id,
@@ -123,7 +124,6 @@ class InstructionReplayTest(unittest.TestCase):
         self.assertGreater(stats["acronym_candidates"], 0)
 
 
-
 ROOT = Path(__file__).resolve().parents[1]
 GENERAL_CHECK = ROOT / "data" / "general_prompts.jsonl"
 
@@ -211,7 +211,6 @@ class InstructionReplayGeneratorTest(unittest.TestCase):
             self.assertEqual(10 + PLAIN_ROWS, report["counts"]["generated_rows"])
             sample = read_jsonl(Path(directory) / "prompt-sample-30.jsonl")
             self.assertEqual(30, len(sample))
-
 
 
 if __name__ == "__main__":

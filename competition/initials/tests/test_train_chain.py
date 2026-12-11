@@ -368,8 +368,9 @@ class TrainChainTest(unittest.TestCase):
                 ]
             )
             runner = FakeRunner()
-            with patched_code(), patch(
-                "competition.initials.scripts.train_chain.processed_dir_for_layout", return_value=processed
+            with (
+                patched_code(),
+                patch("competition.initials.scripts.train_chain.processed_dir_for_layout", return_value=processed),
             ):
                 receipt = run_chain(args, runner=runner)
             self.assertEqual("success", receipt["status"])

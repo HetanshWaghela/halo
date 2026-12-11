@@ -396,9 +396,7 @@ def filter_selective_long_rows(rows: list[V2Seed]) -> tuple[list[V2Seed], dict, 
         by_source[row.source][reason] += 1
         if len(examples[reason]) < 10:
             examples[reason].append({"source": row.source, "group": row.group, "target": row.target})
-    counts["rows_dropped_by_source"] = {
-        source: sum(values.values()) for source, values in sorted(by_source.items())
-    }
+    counts["rows_dropped_by_source"] = {source: sum(values.values()) for source, values in sorted(by_source.items())}
     counts["rows_dropped_by_source_and_reason"] = {
         source: dict(sorted(values.items())) for source, values in sorted(by_source.items())
     }

@@ -186,8 +186,7 @@ def collect_unseen_candidate_groups(
         "rows_eligible": sum(len(rows) for rows in groups.values()),
         "rows_eligible_by_source": dict(sorted(eligible_by_source.items())),
         "rows_eligible_by_domain_and_length_bucket": {
-            f"{domain}:{bucket}": count
-            for (domain, bucket), count in sorted(eligible_by_domain_length.items())
+            f"{domain}:{bucket}": count for (domain, bucket), count in sorted(eligible_by_domain_length.items())
         },
         "dialogues_eligible": len(groups),
         "test_panel_unique_normalized_targets": len(normalized_test_texts),
@@ -453,10 +452,14 @@ def verify_cross_set_dialogue_disjointness(rows_by_set: dict[str, list[dict]]) -
         keys = row_dialogue_keys(rows)
         overlap = seen & keys
         if overlap:
-            raise RuntimeError(f"{name}: shares dialogues with an earlier unseen validation set: {sorted(overlap)[:3]}")
+            raise RuntimeError(
+                f"{name}: shares dialogues with an earlier unseen validation set: {sorted(overlap)[:3]}"
+            )
         overlaps[name] = {"dialogues_checked": len(keys), "overlapping_dialogues": 0}
         seen.update(keys)
-    overlaps["gate600u"]["note"] = "the first 300 rows are gate300u by design; only its 300 additional rows are checked here"
+    overlaps["gate600u"]["note"] = (
+        "the first 300 rows are gate300u by design; only its 300 additional rows are checked here"
+    )
     return overlaps
 
 
@@ -543,7 +546,9 @@ def build_unseen_validation_sets(
     selection_by_set["gate300u"] = gate300_selection
     globally_used_dialogues.update(row_dialogue_keys(gate300_rows))
 
-    gate600_extra_selected, gate600_extra_selection = select_gate_block(groups, seed, "gate600u", globally_used_dialogues)
+    gate600_extra_selected, gate600_extra_selection = select_gate_block(
+        groups, seed, "gate600u", globally_used_dialogues
+    )
     if len(gate600_extra_selected) != 300:
         raise RuntimeError(f"gate600u additional block has {len(gate600_extra_selected)} rows, expected 300")
     gate600_extra_rows = validation_rows_for_panel(gate600_extra_selected, "gate600u")

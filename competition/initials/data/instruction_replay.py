@@ -615,7 +615,6 @@ def build_instruction_pool(
     return manifest
 
 
-
 RULE_ROWS = 1_400
 LETTER_ROWS = 44
 ACRONYM_ROWS = 42
@@ -1458,7 +1457,6 @@ def build_prompt_file(
     write_json(manifest_path, manifest)
     manifest["manifest"] = {"path": str(manifest_path), "sha256": sha256_file(manifest_path)}
     return manifest
-
 
 
 def main() -> None:

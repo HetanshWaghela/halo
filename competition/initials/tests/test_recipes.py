@@ -147,5 +147,7 @@ class RecipesTest(unittest.TestCase):
         for recipe_name in ("pilot-length-a.yaml", "pilot-length-b.yaml"):
             first_lines = (RECIPES / recipe_name).read_text().splitlines()[:4]
             self.assertIn("/mnt/halo/checkpoints/PARENT_ADAPTER", " ".join(first_lines))
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -128,7 +128,9 @@ class BuildV2Test(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "restore_social_long_targets requires"):
                 build_v2(Path(directory), Path(directory) / "out", data_version=3, restore_social_long_targets=True)
             with self.assertRaisesRegex(ValueError, "drop_bad_readmitted_long_targets requires"):
-                build_v2(Path(directory), Path(directory) / "out", data_version=3, drop_bad_readmitted_long_targets=True)
+                build_v2(
+                    Path(directory), Path(directory) / "out", data_version=3, drop_bad_readmitted_long_targets=True
+                )
             with self.assertRaisesRegex(ValueError, "first sentence share"):
                 build_v2(Path(directory), Path(directory) / "out", data_version=3, first_sentence_share=1.1)
 

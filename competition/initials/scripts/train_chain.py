@@ -142,7 +142,9 @@ def verify_ordered_data(
             raw = json.loads(sidecar.read_text(encoding="utf-8"))
         except json.JSONDecodeError as error:
             raise ChainError(f"{label} pinned data hashes are not valid JSON: {sidecar}") from error
-        if not isinstance(raw, dict) or not all(isinstance(key, str) and isinstance(value, str) for key, value in raw.items()):
+        if not isinstance(raw, dict) or not all(
+            isinstance(key, str) and isinstance(value, str) for key, value in raw.items()
+        ):
             raise ChainError(f"{label} pinned data hashes must be a flat string mapping: {sidecar}")
         hashes = raw
     elif require_pin:
@@ -371,7 +373,9 @@ def validate_tail_data(recipe: dict[str, Any]) -> dict[str, Any]:
     except ValueError as error:
         raise ChainError(f"tail data layout is invalid: {error}") from error
     if not layout["valid"]:
-        raise ChainError(f"tail data is not in the 8 typing then 6 typing plus 2 replay layout: {layout['failures'][:3]}")
+        raise ChainError(
+            f"tail data is not in the 8 typing then 6 typing plus 2 replay layout: {layout['failures'][:3]}"
+        )
     return {
         "rows": len(rows),
         "typing_rows": counts["typing"],
@@ -402,7 +406,9 @@ def validate_recipe_adapter_compatibility(recipe: dict[str, Any], metadata: Adap
 def validate_parent_tail_recipes(parent_recipe: dict[str, Any], tail_recipe: dict[str, Any]) -> None:
     for key in ("lora_r", "lora_alpha", "lora_dropout", "lora_target_modules", "max_length"):
         if parent_recipe.get(key) != tail_recipe.get(key):
-            raise ChainError(f"parent and tail recipes differ at {key}: {parent_recipe.get(key)!r} != {tail_recipe.get(key)!r}")
+            raise ChainError(
+                f"parent and tail recipes differ at {key}: {parent_recipe.get(key)!r} != {tail_recipe.get(key)!r}"
+            )
 
 
 def data_layout(recipe: dict[str, Any]) -> str:
@@ -485,7 +491,9 @@ def newest_complete_adapter(output_dir: Path) -> Path:
         if missing:
             raise ChainError(f"newest checkpoint is incomplete: {newest} (missing {', '.join(missing)})")
         return newest
-    if (output_dir / "adapter_config.json").is_file() and any((output_dir / name).is_file() for name in ADAPTER_WEIGHT_NAMES):
+    if (output_dir / "adapter_config.json").is_file() and any(
+        (output_dir / name).is_file() for name in ADAPTER_WEIGHT_NAMES
+    ):
         return output_dir
     raise ChainError(f"no complete adapter checkpoint found under {output_dir}")
 
@@ -533,9 +541,7 @@ def verify_code_checkout(root: Path, expected_commit: str | None, allow_dirty: b
         }
 
     def git_text(arguments: list[str]) -> str:
-        completed = subprocess.run(
-            ["git", *arguments], cwd=root, text=True, capture_output=True, check=False
-        )
+        completed = subprocess.run(["git", *arguments], cwd=root, text=True, capture_output=True, check=False)
         if completed.returncode:
             raise ChainError(f"git {' '.join(arguments)} failed: {completed.stderr.strip()}")
         return completed.stdout.strip()
@@ -610,7 +616,9 @@ def validate_args(args: argparse.Namespace) -> None:
         raise ChainError("--expected-parent-weight-sha256 must be 64 lowercase hex characters")
 
 
-def record_adapter(receipt: dict[str, object], key: str, source: Path, copied: list[dict[str, object]], metadata: AdapterMetadata) -> None:
+def record_adapter(
+    receipt: dict[str, object], key: str, source: Path, copied: list[dict[str, object]], metadata: AdapterMetadata
+) -> None:
     receipt.setdefault("adapters", {})[key] = {
         "source": str(source),
         "files": copied,
@@ -874,9 +882,13 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--allow-dirty", action="store_true")
     parser.add_argument("--skip-restore-check", action="store_true")
     parser.add_argument("--smoke-steps", type=int)
-    parser.add_argument("--data-cache", type=Path, default=Path(os.environ.get("INITIALS_DATA_CACHE", "/tmp/initials-data-cache")))
+    parser.add_argument(
+        "--data-cache", type=Path, default=Path(os.environ.get("INITIALS_DATA_CACHE", "/tmp/initials-data-cache"))
+    )
     parser.add_argument("--repo-root", type=Path, default=Path(__file__).resolve().parents[3])
-    parser.add_argument("--fixture", type=Path, default=Path(__file__).resolve().parents[1] / "tests" / "golden" / "fixtures.jsonl")
+    parser.add_argument(
+        "--fixture", type=Path, default=Path(__file__).resolve().parents[1] / "tests" / "golden" / "fixtures.jsonl"
+    )
     parser.add_argument("--logits-atol", type=float, default=1e-3)
     parser.add_argument("--logits-rtol", type=float, default=1e-3)
     return parser.parse_args(argv)
