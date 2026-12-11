@@ -127,6 +127,8 @@ class CleanRerunTest(unittest.TestCase):
     def test_submission_fields_and_eval_paths(self):
         submission = yaml.safe_load((ROOT / "competition" / "submission.yaml").read_text(encoding="utf-8"))
         self.assertEqual("ft-nemotron", submission["track"])
+        self.assertEqual("exact_words@3 equal-weighted across the six frozen panels", submission["result"]["metric"])
+        self.assertEqual(59.15, submission["result"]["value"])
         self.assertEqual("nvidia/NVIDIA-Nemotron-3.5-Bolt-E2B-BF16", submission["extra"]["model"])
         tail_recipe = "competition/initials/recipes/initials-v3-instruction-tail.yaml"
         self.assertEqual(tail_recipe, submission["finetune"]["recipe"])
@@ -155,7 +157,8 @@ class CleanRerunTest(unittest.TestCase):
         self.assertIn("MODEL_OR_ADAPTER", eval_text)
         self.assertIn("aggregate-summary.json", eval_text)
         self.assertIn("equal-weight aggregates", eval_text)
-        self.assertIn("HEADLINE-EQUAL-WEIGHT", eval_text)
+        self.assertIn("ALL-EQUAL-WEIGHT", eval_text)
+        self.assertNotIn("HEADLINE-EQUAL-WEIGHT", eval_text)
         self.assertIn("--tool-call-parser gemma4", eval_text)
         self.assertIn("PYTHON_BIN=${PYTHON_BIN:-python3}", eval_text)
         self.assertIn("40-character lowercase immutable public adapter commit", eval_text)

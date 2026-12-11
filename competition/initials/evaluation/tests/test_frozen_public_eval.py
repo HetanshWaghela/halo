@@ -44,7 +44,7 @@ class FrozenPublicEvalTest(unittest.TestCase):
         self.assertIn("--max-items", script)
         self.assertIn("--draws 128", script)
 
-    def test_embedded_aggregate_reports_all_and_headline_panel_sets(self) -> None:
+    def test_embedded_aggregate_reports_per_panel_and_overall_rates(self) -> None:
         script = EVAL_SCRIPT.read_text(encoding="utf-8")
         needle = "  \"$PYTHON_BIN\" - <<'PY'\n"
         start = script.rindex(needle) + len(needle)
@@ -90,10 +90,9 @@ class FrozenPublicEvalTest(unittest.TestCase):
             )
             self.assertEqual(0, completed.returncode, completed.stderr)
             aggregate = json.loads(aggregate_out.read_text(encoding="utf-8"))
-            self.assertEqual(["dev", "tm1-cai", "turk-corrected"], aggregate["headline_panels"])
+            self.assertNotIn("headline_totals", aggregate)
+            self.assertAlmostEqual(0.5, aggregate["totals"]["all"]["micro_rate"])
             self.assertAlmostEqual(0.6875, aggregate["totals"]["all"]["equal_weight_rate"])
-            self.assertAlmostEqual(3 / 7, aggregate["headline_totals"]["all"]["micro_rate"])
-            self.assertAlmostEqual((0.5 + 0.25 + 1.0) / 3, aggregate["headline_totals"]["all"]["equal_weight_rate"])
 
 
 if __name__ == "__main__":

@@ -108,7 +108,7 @@ No GPU training was run during this package preparation. The original integrated
 
 Do not use evaluation to decide which adapter to ship. The decision is already made and checkpoint 1,024 is the only production artifact. Evaluation measures the reproduced or published adapter.
 
-For the frozen typing benchmark, run `submission/eval_public.sh` once for each model and seed. The script starts one vLLM server itself when `VLLM_SERVER_URL` is unset. It uses the frozen panels committed in `competition/initials/evaluation/frozen/`; the first five panels use every row and the Taskmaster-1 panel is limited to the first 1,000 rows. A complete model and seed evaluates 3,143 rows with 128 draws. The rows carry the same wording and near-duplicate labels as a relabeling against the pinned parent training files, so evaluation does not need the 200,000-row training file. It writes one `aggregate-summary.json` per run with micro and equal-weight all, new and strict exact-words@3 aggregates beside the per-panel summaries. The headline subset is equal-weighted across dev, tm1-cai and turk-corrected.
+For the frozen typing benchmark, run `submission/eval_public.sh` once for each model and seed. The script starts one vLLM server itself when `VLLM_SERVER_URL` is unset. It uses the frozen panels committed in `competition/initials/evaluation/frozen/`; the first five panels use every row and the Taskmaster-1 panel is limited to the first 1,000 rows. A complete model and seed evaluates 3,143 rows with 128 draws. The rows carry the same wording and near-duplicate labels as a relabeling against the pinned parent training files, so evaluation does not need the 200,000-row training file. It writes one `aggregate-summary.json` per run with micro and equal-weight all, new and strict exact-words@3 aggregates beside the per-panel summaries. The primary aggregate is equal-weighted across every panel in the suite.
 
 ```bash
 bash submission/eval_public.sh nvidia/NVIDIA-Nemotron-3.5-Bolt-E2B-BF16 42
@@ -131,7 +131,7 @@ The frozen-panel hashes are:
 | `tm3.jsonl` | 503 | `302e996df77d89660915268a9dabad81158445414ba5a601dd007e94c82cee2c` |
 | `tm1.jsonl` | first 1,000 of 8,552 | `5a79cf850f17bdd5c202230404ab8717895547427708022faa2e94413736074e` |
 
-The checkpoint-1,024 plain rows are measured at seeds 42, 17 and 73. Exact words@3 equal-weighted across dev, tm1-cai and corrected Turk was 62.19, 63.01 and 62.66, mean 62.62 percent.
+The checkpoint-1,024 plain rows are measured at seeds 42, 17 and 73. Exact words@3 equal-weighted across all six frozen panels was 58.94, 59.37 and 59.14, mean 59.15 percent.
 
 [PENDING: plain and few-shot base rows, 3 seeds]
 

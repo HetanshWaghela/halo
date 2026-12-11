@@ -293,11 +293,8 @@ def format_rate(rate):
     return f"{100 * rate:.2f}%"
 
 
-HEADLINE_PANELS = ("dev", "tm1-cai", "turk-corrected")
-
 rows = []
 totals = {bucket: {"hits": 0, "items": 0, "rates": []} for bucket in ("all", "new", "strict")}
-headline_totals = {bucket: {"hits": 0, "items": 0, "rates": []} for bucket in ("all", "new", "strict")}
 for name in os.environ["SUMMARY_FILES"].splitlines():
     with open(name, encoding="utf-8") as handle:
         summary = json.load(handle)
@@ -308,13 +305,8 @@ for name in os.environ["SUMMARY_FILES"].splitlines():
         row[bucket] = {"hits": hits, "items": items, "rate": rate}
         totals[bucket]["hits"] += hits
         totals[bucket]["items"] += items
-        if row["panel"] in HEADLINE_PANELS:
-            headline_totals[bucket]["hits"] += hits
-            headline_totals[bucket]["items"] += items
         if items:
             totals[bucket]["rates"].append(rate)
-            if row["panel"] in HEADLINE_PANELS:
-                headline_totals[bucket]["rates"].append(rate)
     rows.append(row)
 
 print("panel\tall_exact_words@3\tnew_exact_words@3\tstrict_exact_words@3")
@@ -328,25 +320,10 @@ equal_values = [
     for bucket in ("all", "new", "strict")
 ]
 print("ALL-EQUAL-WEIGHT\t" + "\t".join(equal_values))
-headline_micro_values = [
-    format_metric(headline_totals[bucket]["hits"], headline_totals[bucket]["items"]) for bucket in ("all", "new", "strict")
-]
-print("HEADLINE-MICRO\t" + "\t".join(headline_micro_values))
-headline_equal_values = [
-    format_rate(
-        None
-        if not headline_totals[bucket]["rates"]
-        else sum(headline_totals[bucket]["rates"]) / len(headline_totals[bucket]["rates"])
-    )
-    for bucket in ("all", "new", "strict")
-]
-print("HEADLINE-EQUAL-WEIGHT\t" + "\t".join(headline_equal_values))
-
 aggregate = {
     "schema": 1,
     "metric": "exact_words@3",
-    "aggregation": "per-panel rows plus micro and equal-weight aggregates; the headline subset is dev, tm1-cai and turk-corrected",
-    "headline_panels": list(HEADLINE_PANELS),
+    "aggregation": "per-panel rows plus micro and equal-weight aggregates across every panel",
     "model_arg": os.environ["MODEL_ARG"],
     "served_model": os.environ["SERVED_MODEL"],
     "seed": int(os.environ["EVAL_SEED"]),
@@ -365,19 +342,6 @@ aggregate = {
             else sum(totals[bucket]["rates"]) / len(totals[bucket]["rates"]),
         }
         for bucket in totals
-    },
-    "headline_totals": {
-        bucket: {
-            "hits": headline_totals[bucket]["hits"],
-            "items": headline_totals[bucket]["items"],
-            "micro_rate": None
-            if headline_totals[bucket]["items"] == 0
-            else headline_totals[bucket]["hits"] / headline_totals[bucket]["items"],
-            "equal_weight_rate": None
-            if not headline_totals[bucket]["rates"]
-            else sum(headline_totals[bucket]["rates"]) / len(headline_totals[bucket]["rates"]),
-        }
-        for bucket in headline_totals
     },
 }
 Path(os.environ["AGGREGATE_OUT"]).write_text(json.dumps(aggregate, sort_keys=True, indent=2) + "\n", encoding="utf-8")

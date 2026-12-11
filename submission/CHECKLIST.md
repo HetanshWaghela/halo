@@ -8,7 +8,7 @@ Status: single-winner package. The shipped adapter is instruction-tail checkpoin
 - The adapter config, weights and trainer state were downloaded once each and verified by SHA-256.
 - The training receipt records commit `5ca849c30945167365a9aee0962268028f74052c`, step 1,024 of 1,024 and 952 billed Modal seconds.
 - The exact frozen evaluation panels are committed in `competition/initials/evaluation/frozen/` with the hashes used by the frozen run.
-- `eval_public.sh` uses those frozen panels, starts vLLM when no endpoint is supplied and supports the instructed few-shot base row. The checkpoint-1,024 frozen rows are measured at seeds 42, 17 and 73; the three-seed headline mean is 62.62 percent.
+- `eval_public.sh` uses those frozen panels, starts vLLM when no endpoint is supplied and supports the instructed few-shot base row. The checkpoint-1,024 frozen rows are measured at seeds 42, 17 and 73; the three-seed all-panel mean is 59.15 percent.
 - The CPU preparation path has been run against the staged bytes. It reproduced the exact prompt hash, tail layout, tail hash, parent training-file hash, parent replay hash and parent manifest hash.
 
 ## Evidence gates before publication

@@ -68,10 +68,10 @@ run:
 # and the same data. With a reference row, python scripts/benchmarks/reference/compare.py run measures both,
 # and compare.py report prints the block for this section (README, "Measuring an optimization").
 result:
-  metric: "exact_words@3 equal-weighted across the dev, tm1-cai and turk-corrected frozen panels"        # what you measured, for example "tokens per second per GPU" or "task success"
+  metric: "exact_words@3 equal-weighted across the six frozen panels"        # what you measured, for example "tokens per second per GPU" or "task success"
   unit: "percent"
   baseline: null    # headline number WITHOUT your change (base commit, or the base model)
-  value: 62.62       # the same WITH it
+  value: 59.15       # the same WITH it
   repeats: 3     # how many times you measured each side. At least 3.
   seed: 42
   conditions: "frozen panels; seeds 42, 17 and 73; 128 draws; temperature 1.0; top-p 1.0; filter decoding; seqlogprob ranking; plain prompt; thinking disabled"    # anything else that fixes the measurement: batch size, context length, sampling settings

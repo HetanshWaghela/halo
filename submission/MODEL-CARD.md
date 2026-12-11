@@ -71,7 +71,7 @@ These rows use the three unseen validation panels, filter decoding, 32 draws, te
 
 The shipped adapter is 0.13 points above the parent on the equal-weight mean and 1.14 points above it on the long panel in this one seed. It is slightly below the parent on the everyday and short panels.
 
-The frozen test has run for checkpoint 1,024 at seeds 42, 17 and 73 with filter decoding, 128 draws, temperature 1.0, top-p 1.0 and sequence log-probability ranking. On the headline frozen panels dev, tm1-cai and corrected Turk, exact words@3 equal-weighted across panels was 62.19 at seed 42, 63.01 at seed 17 and 62.66 at seed 73. The three-seed mean is 62.62 percent. The plain base model has not run under this exact frozen shape, so this is not yet a comparative result.
+The frozen test has run for checkpoint 1,024 at seeds 42, 17 and 73 with filter decoding, 128 draws, temperature 1.0, top-p 1.0 and sequence log-probability ranking. Exact words@3 equal-weighted across all six frozen panels was 58.94 at seed 42, 59.37 at seed 17 and 59.14 at seed 73. The three-seed mean is 59.15 percent. The previously quoted dev, tm1-cai and corrected-Turk subset mean is 62.62 percent, but the pre-measurement frozen grid defined all six panels, so the subset is diagnostic. The plain base model has not run under this exact frozen shape, so this is not yet a comparative result.
 
 ## General-capability results
 

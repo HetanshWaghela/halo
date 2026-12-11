@@ -33,16 +33,19 @@ The typing screen used the three unseen validation panels, filter decoding, 32 d
 
 The shipped adapter is 0.13 points ahead on the equal-weight mean and 1.14 points ahead on long rows. It is slightly behind on the other two panels. Because the screen used one seed, it is not a final typing confirmation.
 
-The frozen test has run for checkpoint 1,024 at seeds 42, 17 and 73. The headline panels are dev, tm1-cai and corrected Turk. Exact words@3, equal-weighted across those three panels, was 62.19 at seed 42, 63.01 at seed 17 and 62.66 at seed 73. The three-seed mean is 62.62 percent.
+The frozen test has run for checkpoint 1,024 at seeds 42, 17 and 73. The primary metric is exact words@3 equal-weighted across all six frozen panels. It was 58.94 at seed 42, 59.37 at seed 17 and 59.14 at seed 73. The three-seed mean is 59.15 percent.
 
 | frozen panel | mean exact words@3 over seeds 42, 17 and 73 |
 |---|---:|
 | dev | 51.33% |
+| tm1 | 50.50% |
 | tm1-cai | 64.19% |
+| tm3 | 46.59% |
+| uncorrected Turk | 69.96% |
 | corrected Turk | 72.33% |
-| headline mean | 62.62% |
+| all-panel mean | 59.15% |
 
-This package treats the other committed frozen panels as diagnostics, not the headline. Equal-weighted across all six panels, the same runs scored 58.94, 59.37 and 59.14 percent, mean 59.15. The plain base model has not run under this exact frozen shape, so this is not yet a comparative result.
+The project's previously quoted 62.6 number is the equal-weight mean of the dev, tm1-cai and corrected Turk subset, 62.62 percent here. Because the pre-measurement frozen grid defined all six panels, this package uses 59.15 as the primary number and treats 62.62 as a diagnostic subset. The plain base model has not run under this exact frozen shape, so this is not yet a comparative result.
 
 ## Round 19 extra-letter feature [PENDING]
 
