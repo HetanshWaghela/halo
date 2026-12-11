@@ -24,7 +24,7 @@ PY=/Users/Hetansh/halo-comp/research-r10/fsa-merge/.venv/bin/python
 | parent adapter weight sha256 | `5f10b98083f5491228872d306c53e8152a34a576d58b224130c532b094e8a8b0` |
 | replay prompt sha256 | `d24361f853ee83519398e415f1fb3d968630fe2e820f5d5689efc16ce837ba41` |
 | typing file sha256 | `e842424e70adaba81b4aeb2be75be0567729726f2fde941befb0b1cc17a99ee5` |
-| existing replay sha256 | `f75412170514a8d13888a3a57b614b81d64814ecbe14c9cde441dd274fec8b17` |
+| existing replay sha256 | `af40d15af19bb5617cd05d499eabdfa25990bdae9564b2520d4631c2eaab1232` |
 | base-answer run | `friday-replay-base` |
 | GPU 1 grid run | `friday-gpu1-scale-pools` |
 | GPU 2 smoke run | `friday-gpu2-beam-smoke` |
@@ -99,10 +99,14 @@ Upload the pinned typing file. The `/longdata` directory does not exist before t
 modal volume put initials-halo-runs \
   /Users/Hetansh/halo-comp/data-friday/friday-typing-14336-u.jsonl \
   /longdata/friday-typing-14336-u.jsonl
-modal volume get initials-halo-runs /longdata/friday-typing-14336-u.jsonl - | shasum -a 256
+mkdir -p ../out/friday-volume-checks
+modal volume get initials-halo-runs \
+  /longdata/friday-typing-14336-u.jsonl \
+  ../out/friday-volume-checks/friday-typing-14336-u.jsonl
+shasum -a 256 ../out/friday-volume-checks/friday-typing-14336-u.jsonl
 ```
 
-The second command must print `e842424e70adaba81b4aeb2be75be0567729726f2fde941befb0b1cc17a99ee5`.
+The `shasum` command must print `e842424e70adaba81b4aeb2be75be0567729726f2fde941befb0b1cc17a99ee5`. Stream mode appends a completion line to stdout, so the hash has to be measured on the downloaded file.
 
 A person must read `/Users/Hetansh/halo-comp/research-r10/replayfix/out2/prompt-sample-30.jsonl` before the 09:00 answer spend. A wrong-speaker prompt, a rule that cannot be satisfied, or evaluation wording in a prompt blocks GPU 1.
 
@@ -198,22 +202,30 @@ modal run --detach competition/initials/scripts/modal_instruction_tail.py \
   --initial-adapter /mnt/halo/checkpoints/a31c3df9b3e1/initials-v3/checkpoint-13252 \
   --prompt-sha256 d24361f853ee83519398e415f1fb3d968630fe2e820f5d5689efc16ce837ba41 \
   --typing-path /mnt/halo/longdata/friday-typing-14336-u.jsonl \
-  --existing-replay-path /mnt/halo/distill/sd-v1/general-sd.jsonl
+  --existing-replay-path /mnt/halo/distill/sd-v1/general-sd.jsonl \
+  --answer-sha256 f2abc0c6f3b8efb9a040ba4744036e3d274390c37885680f09b081ceefd80529 \
+  --typing-sha256 e842424e70adaba81b4aeb2be75be0567729726f2fde941befb0b1cc17a99ee5 \
+  --existing-replay-sha256 af40d15af19bb5617cd05d499eabdfa25990bdae9564b2520d4631c2eaab1232 \
+  --expected-tail-sha256 cf82ed9b80b9c53e9235dd9b55013e2e0b133e19e1d5d29890488bc57cc7bf73
 ```
 
-Reads the answer manifest and answers, the uploaded typing file, the existing replay, `competition/initials/data/general_prompts.jsonl`, the Nemotron tokenizer, the recipe `competition/initials/recipes/initials-v3-instruction-tail.yaml`, and the parent adapter. The recipe is 1,024 steps at learning rate `3.5e-5`, with checkpoints at 512 and 1,024.
+Reads the answer manifest and answers, the uploaded typing file, the existing replay, `competition/initials/data/general_prompts.jsonl`, the committed unseen-validation dialogue and target exclusion files, the Nemotron tokenizer, the recipe `competition/initials/recipes/initials-v3-instruction-tail.yaml`, and the parent adapter. The recipe is 1,024 steps at learning rate `3.5e-5`, with checkpoints at 512 and 1,024. Input hashes and the dry-run tail hash are checked before training starts.
 
 Writes:
 
 - training checkpoints under `/mnt/halo/checkpoints/<commit-prefix>/initials-v3-instruction-tail/`;
 - stable published adapters at `/mnt/halo/adapters/round10/friday-instruction-tail/checkpoint-512` and `/mnt/halo/adapters/round10/friday-instruction-tail/checkpoint-1024`;
+- `/mnt/halo/instruction-tail/friday-instruction-tail/tail.jsonl`;
+- `/mnt/halo/instruction-tail/friday-instruction-tail/tail-replay.jsonl`;
+- `/mnt/halo/instruction-tail/friday-instruction-tail/tail-loop-review.jsonl`;
 - `/mnt/halo/instruction-tail/friday-instruction-tail/tail-run-receipt.json`;
 - `/mnt/halo/instruction-tail/friday-instruction-tail/tail.manifest.json`;
 - `/mnt/halo/instruction-tail/friday-instruction-tail/published-adapters.json`;
 - `/mnt/halo/instruction-tail/friday-instruction-tail/instruction-tail-summary.json`;
+- complete checkpoint copies under `/mnt/halo/instruction-tail/friday-instruction-tail/checkpoints/`;
 - an `instruction-tail-friday-instruction-tail-*.json` billing record.
 
-Cost: the Modal timeout is 90 minutes, a hard cost ceiling of about $6.44. The GPU 4 planning cap for tail training plus screens is $8.00. Stop the arm if input validation fails, if `tail.manifest.json` does not report literal `over1024: 0`, or if either published adapter is missing or hash-mismatched.
+Cost: the Modal timeout is 90 minutes, a hard cost ceiling of about $6.44. The GPU 4 planning cap for tail training plus screens is $8.00. Stop the arm if input validation fails, if the assembled tail hash differs from `cf82ed9b80b9c53e9235dd9b55013e2e0b133e19e1d5d29890488bc57cc7bf73`, if `tail.manifest.json` does not report literal `over1024: 0`, or if either published adapter is missing or hash-mismatched.
 
 ### 512 and 1,024 checkpoint screens
 
@@ -526,7 +538,10 @@ Upload the block and verify its hash:
 modal volume put initials-halo-runs \
   "$KLB/build/replay-block.jsonl" \
   /data/processed-v4/replay-block.jsonl
-modal volume get initials-halo-runs /data/processed-v4/replay-block.jsonl - | shasum -a 256
+modal volume get initials-halo-runs \
+  /data/processed-v4/replay-block.jsonl \
+  "$KLB/build/replay-block.downloaded.jsonl"
+shasum -a 256 "$KLB/build/replay-block.downloaded.jsonl"
 ```
 
 The printed hash must equal the value in `competition/initials/recipes/initials-v4-klrescue.data-sha256.json` and in `$KLB/build/kl-block.manifest.json`.
@@ -536,9 +551,12 @@ The printed hash must equal the value in `competition/initials/recipes/initials-
 Read the published checkpoint-1024 adapter hash and launch the smoke. If the decision selected checkpoint 512 instead, replace both occurrences of `checkpoint-1024` with `checkpoint-512` and read that hash.
 
 ```bash
-TAIL_ADAPTER_SHA=$(modal volume get initials-halo-runs \
-  /instruction-tail/friday-instruction-tail/published-adapters.json - \
-  | python3 -c 'import json,sys; d=json.load(sys.stdin); print(next(x["sha256"]["adapter_model.safetensors"] for x in d["checkpoints"] if x["path"].endswith("checkpoint-1024")))')
+mkdir -p ../out/friday-tail-decision
+modal volume get initials-halo-runs \
+  /instruction-tail/friday-instruction-tail/published-adapters.json \
+  ../out/friday-tail-decision/published-adapters.json
+TAIL_ADAPTER_SHA=$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print(next(x["sha256"]["adapter_model.safetensors"] for x in d["checkpoints"] if x["path"].endswith("checkpoint-1024")))' \
+  ../out/friday-tail-decision/published-adapters.json)
 modal run --detach competition/initials/scripts/modal_app.py \
   --mode klrescue-smoke \
   --recipe competition/initials/recipes/initials-v4-klrescue.yaml \

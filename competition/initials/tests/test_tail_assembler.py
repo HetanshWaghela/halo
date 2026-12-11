@@ -10,6 +10,7 @@ from competition.initials.data.tail_assembler import (
     general_prompt_tokens,
     readback_layout,
     typing_rows,
+    validate_answer_rows_match_prompts,
     validate_layout,
     verified_replay_rows,
 )
@@ -228,6 +229,43 @@ class TailAssemblerTest(unittest.TestCase):
             self.assertEqual(1, stats["rule_check_failed_dropped"])
             self.assertEqual(1, stats["repeated_8gram_dropped"])
 
+
+    def test_dialogue_and_target_exclusions_remove_rows_before_selection(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            dialogues = {("typed-source", "dialogue-1")}
+            targets = {"100"}
+            typing_path = root / "typing.jsonl"
+            excluded_typing = typing_row(0)
+            excluded_typing["messages"][-1]["content"] = "100"
+            write_jsonl(typing_path, [excluded_typing])
+            selected, typing_stats = typing_rows(typing_path, 0, 42, SmallRenderer(), dialogues, targets)
+            self.assertEqual([], selected)
+            self.assertEqual(1, typing_stats["excluded_rows_dropped"])
+
+            verified_path = root / "verified.jsonl"
+            excluded_verified = verified_row(0, "rule")
+            excluded_verified["meta"]["source"] = "typed-source"
+            excluded_verified["meta"]["dialogue_id"] = "dialogue-1"
+            write_jsonl(verified_path, [excluded_verified])
+            rows, verified_stats = verified_replay_rows(
+                verified_path, rule_cap=1, plain_cap=0, seed=42, renderer=SmallRenderer(),
+                dialogue_exclusions=dialogues, target_exclusions=targets
+            )
+            self.assertEqual([], rows)
+            self.assertEqual(1, verified_stats["excluded_rows_dropped"])
+
+            existing_path = root / "existing.jsonl"
+            excluded_existing = existing_row(0, 20)
+            excluded_existing["messages"][-1]["content"] = "100"
+            write_jsonl(existing_path, [excluded_existing])
+            long_rows, ordinary_rows, _review, existing_stats = existing_replay_partitions(
+                existing_path, 42, {}, SmallRenderer(), dialogues, targets
+            )
+            self.assertEqual([], long_rows)
+            self.assertEqual([], ordinary_rows)
+            self.assertEqual(1, existing_stats["excluded_rows_dropped"])
+
     def test_layout_rejects_wrong_counts(self):
         rows = []
         with self.assertRaises(ValueError):
@@ -276,21 +314,28 @@ class TailAssemblerTest(unittest.TestCase):
             self.assertEqual(1, stats["typing_over1024_dropped"])
             self.assertEqual(42, stats["candidates"])
 
-    def test_binding_rule_rows_are_selected_before_nonbinding_rows(self):
+    def test_binding_unknown_and_nonbinding_rule_rows_are_ordered_in_that_sequence(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "verified.jsonl"
             rows = []
-            for index, binding in enumerate((False, False, True)):
+            for index, binding in enumerate((False, None, True)):
                 row = verified_row(index, "rule")
-                row["meta"]["rule_binding"] = binding
+                if binding is None:
+                    del row["meta"]["rule_binding"]
+                    row["meta"]["verification"] = {"binding": None}
+                else:
+                    row["meta"]["rule_binding"] = binding
+                    row["meta"]["verification"] = {"binding": binding}
                 rows.append(row)
             write_jsonl(path, rows)
-            selected, stats = verified_replay_rows(path, rule_cap=2, plain_cap=0, seed=42, renderer=SmallRenderer())
-            ids = {row["id"] for row in selected if row["meta"]["prompt_kind"] == "rule"}
-            self.assertIn(rows[2]["id"], ids)
+            selected, stats = verified_replay_rows(path, rule_cap=3, plain_cap=0, seed=42, renderer=SmallRenderer())
+            self.assertEqual([rows[2]["id"], rows[1]["id"], rows[0]["id"]], [row["id"] for row in selected])
             self.assertEqual(1, stats["rule_binding_selected"])
-            self.assertEqual(2, stats["rule_nonbinding_candidates"])
-            self.assertEqual(0.5, stats["rule_binding_share"])
+            self.assertEqual(1, stats["rule_unknown_binding_selected"])
+            self.assertEqual(1, stats["rule_unknown_binding_candidates"])
+            self.assertEqual(1, stats["rule_nonbinding_candidates"])
+            self.assertEqual(1, stats["unknown_binding_rows"])
+            self.assertEqual(1 / 3, stats["rule_binding_share"])
 
     def test_wrong_base_provenance_is_dropped_even_when_the_answer_passes(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -302,15 +347,45 @@ class TailAssemblerTest(unittest.TestCase):
             self.assertEqual([], selected)
             self.assertEqual(1, stats["wrong_base_provenance_dropped"])
 
-    def test_rule_rows_without_a_binding_flag_are_dropped(self):
+    def test_rule_rows_without_a_binding_flag_are_unknown_and_do_not_abort_validation(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            path = root / "verified.jsonl"
+            row = verified_row(1, "rule")
+            del row["meta"]["rule_binding"]
+            row["meta"]["verification"] = {"binding": None}
+            prompt = {
+                "id": row["id"],
+                "source": "instruction-replay",
+                "messages": [row["messages"][0]],
+                "meta": {"prompt_kind": "rule"},
+            }
+            row["meta"]["prompt_sha256"] = sha256_text(canonical_json(prompt))
+            prompts_path = root / "prompts.jsonl"
+            write_jsonl(prompts_path, [prompt])
+            write_jsonl(path, [row])
+            validate_answer_rows_match_prompts([row], [], prompts_path)
+            selected, stats = verified_replay_rows(path, rule_cap=1, plain_cap=0, seed=42, renderer=SmallRenderer())
+            self.assertEqual([row["id"]], [selected_row["id"] for selected_row in selected])
+            self.assertEqual(1, stats["unknown_binding_rows"])
+            self.assertEqual(1, stats["rule_unknown_binding_candidates"])
+            self.assertEqual(1, stats["rule_unknown_binding_selected"])
+
+    def test_invalid_probe_metadata_overrides_a_stale_boolean_binding_flag(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "verified.jsonl"
             row = verified_row(1, "rule")
-            del row["meta"]["rule_binding"]
+            row["meta"]["rule_binding"] = True
+            row["meta"]["verification"] = {
+                "binding": True,
+                "rule_free": {"drop_reason": "empty_answer", "passes_rule_checks": False},
+            }
             write_jsonl(path, [row])
             selected, stats = verified_replay_rows(path, rule_cap=1, plain_cap=0, seed=42, renderer=SmallRenderer())
-            self.assertEqual([], selected)
-            self.assertEqual(1, stats["missing_binding_flag_dropped"])
+            self.assertEqual([row["id"]], [selected_row["id"] for selected_row in selected])
+            self.assertEqual(1, stats["unknown_binding_rows"])
+            self.assertEqual(0, stats["rule_binding_selected"])
+            self.assertEqual(1, stats["rule_unknown_binding_selected"])
 
 
 if __name__ == "__main__":

@@ -55,7 +55,7 @@ def replay_constraint_result(output: str, check: dict[str, Any]) -> bool:
             count = len(re.findall(r"(?m)^\s*-\s+", output))
         else:
             raise ValueError(f"unsupported bullet marker {marker!r}")
-        return count == int(check["num_bullets"])
+        return count == int(check["num_bullets"]) and check_constraint(output, check)
     if kind == "detectable_format:number_highlighted_sections" and "highlight_style" in check:
         style = str(check["highlight_style"])
         if style == "single":

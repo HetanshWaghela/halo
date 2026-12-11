@@ -54,17 +54,25 @@ def fake_modal_module():
     return module
 
 
+def import_modal_instruction_tail():
+    with patch.dict(sys.modules, {"modal": fake_modal_module()}):
+        return importlib.import_module("competition.initials.scripts.modal_instruction_tail")
+
+
 class ModalInstructionTailTest(unittest.TestCase):
     def test_modal_entry_exists_and_calls_integrated_runner(self):
-        with patch.dict(sys.modules, {"modal": fake_modal_module()}):
-            importlib.import_module("competition.initials.scripts.modal_instruction_tail")
+        import_modal_instruction_tail()
         source = Path("competition/initials/scripts/modal_instruction_tail.py").read_text(encoding="utf-8")
         self.assertIn('gpu="H100"', source)
         self.assertIn("timeout=90 * 60", source)
         self.assertIn("run_integrated_tail(", source)
         self.assertIn("ensure_tokenizer_files()", source)
-        self.assertLess(source.index("run_integrated_tail("), source.index("tail-run-receipt.json"))
+        self.assertIn("tail-run-receipt.json", source)
         self.assertIn("prompt_sha256", source)
+        self.assertIn("answer_sha256", source)
+        self.assertIn("typing_sha256", source)
+        self.assertIn("existing_replay_sha256", source)
+        self.assertIn("expected_tail_sha256", source)
         self.assertIn("link_checkpoints(commit)", source)
         self.assertIn('"checkpoint_root"', source)
         self.assertIn('"instruction-tail"', source)
@@ -93,6 +101,62 @@ class ModalInstructionTailTest(unittest.TestCase):
             (source / "adapter_model.safetensors").write_bytes(pack_safetensors({"x": ("F32", [1, 1], [2.0])}))
             with self.assertRaisesRegex(ValueError, "differs"):
                 publish_tail_checkpoint(source, target)
+
+    def test_checkpoint_link_precedes_training_and_copy_list_covers_tail_artifacts(self):
+        source = Path("competition/initials/scripts/modal_instruction_tail.py").read_text(encoding="utf-8")
+        body = source.split("def run_instruction_tail_modal", 1)[1].split("@app.local_entrypoint", 1)[0]
+        self.assertLess(body.index("link_checkpoints("), body.index("run_integrated_tail("))
+        self.assertLess(body.index("run_integrated_tail("), body.index("persist_tail_outputs("))
+        for name in (
+            "tail.jsonl",
+            "tail-replay.jsonl",
+            "tail-loop-review.jsonl",
+            "tail-run-receipt.json",
+            "tail.manifest.json",
+            "instruction-tail-summary.json",
+            "adapter_config.json",
+            "adapter_model.safetensors",
+            "adapter_model.bin",
+        ):
+            self.assertIn(f'"{name}"', source)
+        self.assertIn("TAIL_PUBLISH_STEPS = (512, 1024)", source)
+
+    def test_checkpoint_link_and_post_training_persistence_with_stub_tree(self):
+        module = import_modal_instruction_tail()
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            volume = root / "volume"
+            temporary_link = root / "tmp" / "initials-checkpoints"
+            temporary_link.parent.mkdir()
+            checkpoint_root = module.link_checkpoints("abcdef1234567890", volume / "checkpoints", temporary_link)
+            self.assertEqual(volume / "checkpoints" / "abcdef123456", checkpoint_root)
+            self.assertTrue(temporary_link.is_symlink())
+            self.assertEqual(checkpoint_root, Path(temporary_link.readlink()))
+
+            output_dir = root / "output"
+            output_dir.mkdir()
+            for name in module.TAIL_ARTIFACT_NAMES:
+                (output_dir / name).write_text(f"{name}\n", encoding="utf-8")
+            checkpoint_output = checkpoint_root / module.TAIL_CHECKPOINT_SUBDIR
+            for step in module.TAIL_PUBLISH_STEPS:
+                checkpoint = checkpoint_output / f"checkpoint-{step}"
+                checkpoint.mkdir(parents=True)
+                (checkpoint / "adapter_config.json").write_text("{}", encoding="utf-8")
+                (checkpoint / "adapter_model.safetensors").write_bytes(f"weights-{step}".encode())
+                (checkpoint / "optimizer.pt").write_bytes(f"optimizer-{step}".encode())
+
+            persist_dir = volume / "instruction-tail" / "run-name"
+            result = module.persist_tail_outputs(output_dir, persist_dir, checkpoint_output)
+            for name in module.TAIL_ARTIFACT_NAMES:
+                self.assertEqual(f"{name}\n", (persist_dir / name).read_text(encoding="utf-8"))
+            for step in module.TAIL_PUBLISH_STEPS:
+                copied = persist_dir / "checkpoints" / f"checkpoint-{step}"
+                self.assertEqual(f"weights-{step}".encode(), (copied / "adapter_model.safetensors").read_bytes())
+                self.assertEqual(f"optimizer-{step}".encode(), (copied / "optimizer.pt").read_bytes())
+                self.assertEqual(
+                    ["adapter_config.json", "adapter_model.safetensors"],
+                    result["checkpoints"][str(step)]["adapter_files"],
+                )
 
 
 if __name__ == "__main__":

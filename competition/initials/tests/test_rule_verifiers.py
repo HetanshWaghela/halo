@@ -107,6 +107,12 @@ class ReplayExactMarkerTest(unittest.TestCase):
         self.assertTrue(rule_answer_passes("* one\n* two", checks))
         self.assertFalse(rule_answer_passes("- one\n* two", checks))
 
+    def test_exact_asterisk_bullets_reject_extra_dash_bullets(self):
+        checks = [{"type": "detectable_format:number_bullet_lists", "num_bullets": 2, "bullet_marker": "*"}]
+        answer = "* alpha\n* beta\n- extra dash bullet"
+        self.assertFalse(check_constraint(answer, {"type": checks[0]["type"], "num_bullets": 2}))
+        self.assertFalse(rule_answer_passes(answer, checks))
+
     def test_highlight_styles_are_exact_when_named(self):
         single = [
             {"type": "detectable_format:number_highlighted_sections", "num_highlights": 1, "highlight_style": "single"}
