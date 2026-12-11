@@ -8,12 +8,15 @@ from pathlib import Path
 from competition.initials.evaluation.client import ChatServerError
 from competition.initials.evaluation.jsonl import read_jsonl, write_jsonl
 from competition.initials.scripts.replay_base_answers import (
+    BASE_MODEL,
     BASE_REVISION,
     completion_with_retries,
     evaluate_candidate,
     generate_answers,
     payload,
+    process_prompt_responses,
     response_hit_cap,
+    verification_summary,
 )
 
 
@@ -69,6 +72,13 @@ class ReplayHandler(BaseHTTPRequestHandler):
 class SmallRenderer:
     def count(self, messages):
         return 20
+
+
+def completion_response(text, finish="stop", completion_tokens=10):
+    return {
+        "choices": [{"message": {"content": text}, "finish_reason": finish}],
+        "usage": {"completion_tokens": completion_tokens},
+    }
 
 
 def prompt(row_id, content, kind, checks=None):
@@ -141,6 +151,70 @@ class ReplayBaseAnswersTest(unittest.TestCase):
         )
         self.assertEqual("repeated_8gram", candidate["drop_reason"])
         self.assertEqual({}, candidate["constraint_results"])
+
+    def test_invalid_or_missing_rule_free_probe_binding_is_unknown(self):
+        rule_prompt = prompt(
+            "rule-unknown",
+            "write with lantern",
+            "rule",
+            [{"type": "keywords:existence", "keywords": ["lantern"]}],
+        )
+        valid = completion_response("A lantern lights the careful plan.")
+        probe_cases = [
+            ("empty", completion_response("", completion_tokens=1), "empty_answer"),
+            ("capped", completion_response("capped answer", finish="length", completion_tokens=1024), "length_cap"),
+            ("looping", completion_response(" ".join(["loop"] * 12)), "repeated_8gram"),
+            ("thinking", completion_response("<think>hidden</think> answer"), "thinking_tags"),
+            ("missing", None, None),
+        ]
+        unknown_rows = []
+        for label, probe, expected_drop in probe_cases:
+            with self.subTest(label=label):
+                responses = [("temperature-0.0", valid), ("temperature-0.7", valid)]
+                if probe is not None:
+                    responses.append(("rule-free-temperature-0.0", probe))
+                row, drop = process_prompt_responses(
+                    rule_prompt, responses, BASE_MODEL, BASE_REVISION, SmallRenderer(), 1024, 1024
+                )
+                self.assertIsNotNone(row)
+                self.assertIsNone(drop)
+                unknown_rows.append(row)
+                verification = row["meta"]["verification"]
+                self.assertIsNone(verification["binding"])
+                self.assertNotIn("rule_binding", row["meta"])
+                if expected_drop is None:
+                    self.assertNotIn("rule_free", verification)
+                else:
+                    self.assertEqual(expected_drop, verification["rule_free"]["drop_reason"])
+        summary = verification_summary(unknown_rows, [])
+        self.assertEqual(5, summary["binding_rows"]["unknown"])
+        self.assertEqual(5, summary["accepted_rule_distribution"]["binding_rows"]["unknown"])
+
+    def test_valid_rule_free_probe_binding_is_boolean(self):
+        rule_prompt = prompt(
+            "rule-binding",
+            "write with lantern",
+            "rule",
+            [{"type": "keywords:existence", "keywords": ["lantern"]}],
+        )
+        valid = completion_response("A lantern lights the careful plan.")
+        for probe_answer, expected in (
+            ("The object is never named.", True),
+            ("A lantern appears in the probe.", False),
+        ):
+            with self.subTest(expected=expected):
+                responses = [
+                    ("temperature-0.0", valid),
+                    ("temperature-0.7", valid),
+                    ("rule-free-temperature-0.0", completion_response(probe_answer)),
+                ]
+                row, drop = process_prompt_responses(
+                    rule_prompt, responses, BASE_MODEL, BASE_REVISION, SmallRenderer(), 1024, 1024
+                )
+                self.assertIsNotNone(row)
+                self.assertIsNone(drop)
+                self.assertIs(row["meta"]["verification"]["binding"], expected)
+                self.assertIs(row["meta"]["rule_binding"], expected)
 
     def test_two_temperature_samples_are_verified_and_selected(self):
         required = [{"type": "keywords:existence", "keywords": ["lantern"]}]

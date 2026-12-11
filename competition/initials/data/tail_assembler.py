@@ -121,6 +121,25 @@ def row_class(row: dict[str, Any]) -> str:
     return "typing"
 
 
+def rule_binding_state(row: dict[str, Any]) -> bool | None:
+    meta = row.get("meta") or {}
+    top_level = meta.get("rule_binding")
+    top_state = top_level if isinstance(top_level, bool) else None
+    verification = meta.get("verification")
+    if not isinstance(verification, dict):
+        return top_state
+    rule_free = verification.get("rule_free")
+    if isinstance(rule_free, dict) and rule_free.get("drop_reason") is not None:
+        return None
+    if "binding" not in verification:
+        return top_state
+    nested = verification.get("binding")
+    nested_state = nested if isinstance(nested, bool) else None
+    if nested_state is None or (top_state is not None and top_state != nested_state):
+        return None
+    return nested_state
+
+
 def typing_candidate(row: dict[str, Any]) -> bool:
     meta = row.get("meta") or {}
     messages = row.get("messages") or []
@@ -265,8 +284,11 @@ def validate_answer_rows_match_prompts(
                 raise ValueError(f"{source}:{index}: {rid!r} has a prompt-hash mismatch")
             if str((prompt.get("meta") or {}).get("prompt_kind")) == "rule":
                 verification = (row.get("meta") or {}).get("verification") or row.get("verification") or {}
-                if not isinstance(verification, dict) or not isinstance(verification.get("binding"), bool):
-                    raise ValueError(f"{source}:{index}: {rid!r} has no boolean rule-binding result")
+                if not isinstance(verification, dict):
+                    raise ValueError(f"{source}:{index}: {rid!r} has malformed rule-binding metadata")
+                binding = verification.get("binding")
+                if binding is not None and not isinstance(binding, bool):
+                    raise ValueError(f"{source}:{index}: {rid!r} has a non-tri-state rule-binding result")
             if source.name == "answers":
                 messages = row.get("messages") or []
                 if not messages or messages[0].get("content") != prompt["messages"][0]["content"]:
@@ -299,9 +321,8 @@ def verified_replay_rows(
             stats["over1024_dropped"] += 1
             continue
         if kind == "rule":
-            if not isinstance(meta.get("rule_binding"), bool):
-                stats["missing_binding_flag_dropped"] += 1
-                continue
+            if rule_binding_state(row) is None:
+                stats["unknown_binding_rows"] += 1
             checks = meta.get("checks")
             if not isinstance(checks, list):
                 stats["missing_checks_dropped"] += 1
@@ -319,22 +340,26 @@ def verified_replay_rows(
             plain.append(row)
         else:
             stats["unknown_kind_dropped"] += 1
-    binding_rows = [row for row in rule if (row.get("meta") or {}).get("rule_binding") is True]
-    nonbinding_rows = [row for row in rule if (row.get("meta") or {}).get("rule_binding") is not True]
-    binding_rows.sort(key=lambda row: (stable_int(seed, "tail-rule-order", row_id(row, path)), row_id(row, path)))
-    nonbinding_rows.sort(key=lambda row: (stable_int(seed, "tail-rule-order", row_id(row, path)), row_id(row, path)))
-    ordered_rule = [*binding_rows, *nonbinding_rows]
+    binding_rows = [row for row in rule if rule_binding_state(row) is True]
+    unknown_rows = [row for row in rule if rule_binding_state(row) is None]
+    nonbinding_rows = [row for row in rule if rule_binding_state(row) is False]
+    for rows in (binding_rows, unknown_rows, nonbinding_rows):
+        rows.sort(key=lambda row: (stable_int(seed, "tail-rule-order", row_id(row, path)), row_id(row, path)))
+    ordered_rule = [*binding_rows, *unknown_rows, *nonbinding_rows]
     plain.sort(key=lambda row: (stable_int(seed, "tail-plain-order", row_id(row, path)), row_id(row, path)))
     selected_rule = ordered_rule[:rule_cap]
     selected_plain = plain[:plain_cap]
-    binding_selected = sum((row.get("meta") or {}).get("rule_binding") is True for row in selected_rule)
+    binding_selected = sum(rule_binding_state(row) is True for row in selected_rule)
+    unknown_selected = sum(rule_binding_state(row) is None for row in selected_rule)
     return [*selected_rule, *selected_plain], {
         **dict(sorted(stats.items())),
         "rule_candidates": len(rule),
         "rule_binding_candidates": len(binding_rows),
+        "rule_unknown_binding_candidates": len(unknown_rows),
         "rule_nonbinding_candidates": len(nonbinding_rows),
         "rule_selected": len(selected_rule),
         "rule_binding_selected": binding_selected,
+        "rule_unknown_binding_selected": unknown_selected,
         "rule_binding_share": binding_selected / len(selected_rule) if selected_rule else 0.0,
         "plain_candidates": len(plain),
         "plain_selected": len(selected_plain),
@@ -635,6 +660,7 @@ def assemble_tail(
         "verified_rule_rows": verified_stats["rule_selected"],
         "verified_plain_rows": verified_stats["plain_selected"],
         "verified_binding_rule_rows": verified_stats["rule_binding_selected"],
+        "verified_unknown_binding_rule_rows": verified_stats["rule_unknown_binding_selected"],
         "verified_binding_share": verified_stats["rule_binding_share"],
         "existing_long_rows": len(long_selected),
         "existing_ordinary_rows": len(ordinary_selected),

@@ -76,6 +76,8 @@ class IntegratedTailTest(unittest.TestCase):
             answer_row(0, "letter-list"),
             answer_row(1, "letter-list"),
         ]
+        del answers[1]["meta"]["rule_binding"]
+        answers[1]["meta"]["verification"] = {"binding": None}
         prompts = []
         for row in answers:
             prompt = {
@@ -174,6 +176,8 @@ class IntegratedTailTest(unittest.TestCase):
             self.assertEqual(0, receipt["counts"]["over1024"])
             self.assertTrue(receipt["output_validation"]["layout_valid"])
             self.assertEqual(1, receipt["counts"]["verified_binding_rule_rows"])
+            self.assertEqual(1, receipt["counts"]["verified_unknown_binding_rule_rows"])
+            self.assertEqual(1, receipt["counts"]["verified_unknown_binding_rows"])
             self.assertTrue((root / "tail" / "tail-run-receipt.json").is_file())
             self.assertIn("tokenizer.json", receipt["inputs"]["tokenizer_files"])
             self.assertIn("adapter_config.json", receipt["inputs"]["initial_adapter_files"])

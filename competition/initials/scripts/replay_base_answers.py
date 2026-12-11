@@ -267,7 +267,11 @@ def verification_detail(
             "constraints": rule_free["constraints"],
             "passes_rule_checks": rule_free["passes_rule_checks"],
         }
-        detail["binding"] = not rule_free["passes_rule_checks"]
+    if detail["prompt_kind"] == "rule":
+        if rule_free is None or rule_free["drop_reason"] is not None:
+            detail["binding"] = None
+        else:
+            detail["binding"] = not rule_free["passes_rule_checks"]
     return detail
 
 
@@ -298,7 +302,7 @@ def training_row(
         "prompt_sha256": prompt_row_hash(prompt),
         "verification": verification,
     }
-    if "binding" in verification:
+    if verification.get("binding") is not None:
         row_meta["rule_binding"] = bool(verification["binding"])
     for key in (
         "rule_families",
@@ -369,7 +373,8 @@ def accepted_rule_distribution(rows: list[dict[str, Any]]) -> dict[str, Any]:
         meta = row.get("meta") or {}
         if str(meta.get("prompt_kind")) != "rule":
             continue
-        binding["binding" if meta.get("rule_binding") else "non_binding"] += 1
+        binding_value = meta.get("rule_binding")
+        binding["binding" if binding_value is True else "non_binding" if binding_value is False else "unknown"] += 1
         for check in meta.get("checks") or []:
             kind = str(check.get("type"))
             if kind == "length_constraints:number_paragraphs":
@@ -414,8 +419,11 @@ def verification_summary(rows: list[dict[str, Any]], drops: list[dict[str, Any]]
         counts["rows"] += int(kept)
         checks = detail.get("checks") or []
         family_prompts.update(train_family_for_check(check) for check in checks)
-        if "binding" in detail:
-            binding_counts["binding" if detail.get("binding") else "non_binding"] += 1
+        if kind == "rule":
+            binding_value = detail.get("binding")
+            binding_counts[
+                "binding" if binding_value is True else "non_binding" if binding_value is False else "unknown"
+            ] += 1
         minimum_bin = next((word_minimum_bin(check) for check in checks if word_minimum_bin(check)), None)
         for candidate in detail.get("candidates") or []:
             candidates += 1
