@@ -11,11 +11,11 @@ from pathlib import Path
 from typing import Any
 
 from competition.initials.data.distill_split import SPLIT_SIZES, stratified_split
-from competition.initials.data.general import RenderedLength
 from competition.initials.evaluation.client import ChatClient
 from competition.initials.evaluation.constraints import constraint_results, validate_constraint_check
 from competition.initials.evaluation.general import score_answer
 from competition.initials.evaluation.jsonl import canonical_json, read_jsonl, sha256_file, write_json, write_jsonl
+from competition.initials.evaluation.rendering import RenderedLength
 
 BASE_MODEL = "nvidia/NVIDIA-Nemotron-3.5-Bolt-E2B-BF16"
 BASE_REVISION = "a72c56a64fbff24246ca8ffb44e7e445c1d08631"

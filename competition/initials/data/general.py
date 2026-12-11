@@ -6,14 +6,13 @@ import unicodedata
 from pathlib import Path
 from typing import Any
 
-import jinja2
 import pyarrow.parquet as parquet
-from tokenizers import Tokenizer
 
 from competition.initials.common.prompt import contains_template_marker
 from competition.initials.data.spanish.build import TEST_ROWS as SPANISH_TEST_ROWS
 from competition.initials.data.spanish.build import find_candidates as find_spanish_candidates
 from competition.initials.data.spanish.build import select_candidates as select_spanish_candidates
+from competition.initials.evaluation.rendering import RenderedLength
 
 OASST2_REVISION = "179dd21fc55192153d94adb0e0ce8f69e222bf75"
 MAX_REPLY_WORDS = 300
@@ -109,30 +108,6 @@ def quality_ok(row: dict[str, Any] | None) -> bool:
 def toxic(row: dict[str, Any]) -> bool:
     scores = row.get("detoxify") or {}
     return any((scores.get(field) or 0.0) >= TOXICITY_THRESHOLD for field in TOXICITY_FIELDS)
-
-
-class RenderedLength:
-    def __init__(self, tokenizer_dir: Path) -> None:
-        self.tokenizer = Tokenizer.from_file(str(tokenizer_dir / "tokenizer.json"))
-        environment = jinja2.Environment()
-
-        def raise_exception(message: str) -> None:
-            raise ValueError(message)
-
-        environment.globals["raise_exception"] = raise_exception
-        self.template = environment.from_string((tokenizer_dir / "chat_template.jinja").read_text(encoding="utf-8"))
-
-    def count(self, messages: list[dict[str, str]]) -> int:
-        rendered = self.template.render(
-            messages=messages,
-            tools=None,
-            bos_token="<bos>",
-            add_generation_prompt=False,
-            enable_thinking=False,
-            preserve_thinking=False,
-            conversational_mode=False,
-        )
-        return len(self.tokenizer.encode(rendered, add_special_tokens=False).ids)
 
 
 def chain_for(row: dict[str, Any], by_id: dict[str, dict[str, Any]]) -> list[dict[str, Any]] | None:

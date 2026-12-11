@@ -12,7 +12,6 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 from typing import Any
 
-from competition.initials.data.general import RenderedLength
 from competition.initials.evaluation.client import ChatClient, ChatServerError
 from competition.initials.evaluation.jsonl import (
     canonical_json,
@@ -22,6 +21,7 @@ from competition.initials.evaluation.jsonl import (
     write_json,
     write_jsonl,
 )
+from competition.initials.evaluation.rendering import RenderedLength
 from competition.initials.evaluation.rule_verifiers import (
     has_repeated_ngram,
     train_family_for_check,
