@@ -20,6 +20,7 @@ class TrainScriptTest(unittest.TestCase):
         wrong_cooldown_path: bool = False,
         cooldown_rows_per_class: int | None = None,
         cooldown_typing_rows_per_replay: int | None = None,
+        skip_builds: bool = False,
     ):
         with tempfile.TemporaryDirectory() as directory:
             directory = Path(directory)
@@ -78,6 +79,9 @@ class TrainScriptTest(unittest.TestCase):
                 env["COOLDOWN_ROWS_PER_CLASS"] = str(cooldown_rows_per_class)
             if cooldown_typing_rows_per_replay is not None:
                 env["COOLDOWN_TYPING_ROWS_PER_REPLAY"] = str(cooldown_typing_rows_per_replay)
+            if skip_builds:
+                env["INITIALS_SKIP_DATA_BUILD"] = "1"
+                env["INITIALS_SKIP_COOLDOWN_BUILD"] = "1"
             command = ["bash", str(TRAIN_SCRIPT), str(recipe)]
             if cooldown:
                 command.append(str(cooldown_recipe))
@@ -179,6 +183,15 @@ class TrainScriptTest(unittest.TestCase):
         )
         self.assertNotIn("-m competition.initials.data.cooldown", python_log)
         self.assertNotIn("scripts/training/sft.py", python_log)
+
+    def test_wrapper_flags_skip_rebuilds_but_keep_training_order(self):
+        _stdout, python_log = self.run_with_fake_python("processed-v3", cooldown=True, skip_builds=True)
+        self.assertNotIn("-m competition.initials.data.build_v2", python_log)
+        self.assertNotIn("-m competition.initials.data.cooldown", python_log)
+        lines = python_log.splitlines()
+        main_index = next(index for index, line in enumerate(lines) if line.startswith("scripts/training/sft.py "))
+        stage2_index = next(index for index, line in enumerate(lines) if "train_stage2.py" in line)
+        self.assertLess(main_index, stage2_index)
 
 
 if __name__ == "__main__":

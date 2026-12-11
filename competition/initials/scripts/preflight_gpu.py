@@ -11,7 +11,6 @@ import time
 import urllib.request
 from pathlib import Path
 
-import torch
 import yaml
 
 MODEL = "nvidia/NVIDIA-Nemotron-3.5-Bolt-E2B-BF16"
@@ -52,6 +51,8 @@ def run(command: list[str], cwd: Path, timeout: int | None = None) -> subprocess
 
 
 def identity(args) -> None:
+    import torch  # noqa: PLC0415 - GPU-only in the training image
+
     import halo  # noqa: PLC0415 - must resolve to the checkout under test
 
     commit = (
@@ -352,6 +353,8 @@ def thinking_off_check(args) -> None:
 
 
 def throughput_check(args) -> None:
+    import torch  # noqa: PLC0415 - GPU-only in the training image
+
     train_seconds_file = args.work_dir / "train-seconds.txt"
     if not train_seconds_file.exists():
         fail("B8 missing-training-time")

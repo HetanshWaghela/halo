@@ -1,4 +1,5 @@
 import unittest
+from unittest.mock import patch
 
 from competition.initials.scripts import modal_app
 
@@ -70,6 +71,67 @@ class ModalAppTest(unittest.TestCase):
         record = modal_app.training_billing_record("recipe.yaml", None, "c" * 40, "digest", 60, 1)
         self.assertIsNone(record["cooldown_recipe"])
         self.assertEqual(1, record["returncode"])
+
+    def test_train_chain_command_chain_with_cooldown(self):
+        command = modal_app.train_chain_command(
+            "chain",
+            "/mnt/halo/chain/run",
+            recipe="competition/initials/recipes/initials-v3.yaml",
+            tail_recipe="competition/initials/recipes/tail-plan-v3.yaml",
+            cooldown_recipe="competition/initials/recipes/initials-v3-cooldown.yaml",
+            smoke_steps=50,
+            commit="c" * 40,
+        )
+        self.assertEqual(
+            [
+                "bash",
+                "competition/initials/scripts/train_chain.sh",
+                "--mode",
+                "chain",
+                "--output-dir",
+                "/mnt/halo/chain/run",
+                "--parent-recipe",
+                "competition/initials/recipes/initials-v3.yaml",
+                "--tail-recipe",
+                "competition/initials/recipes/tail-plan-v3.yaml",
+                "--parent-had-cooldown",
+                "--parent-cooldown-recipe",
+                "competition/initials/recipes/initials-v3-cooldown.yaml",
+                "--smoke-steps",
+                "50",
+                "--expected-commit",
+                "c" * 40,
+            ],
+            command,
+        )
+
+    def test_train_chain_command_tail_only_verifies_parent_hash(self):
+        command = modal_app.train_chain_command(
+            "tail",
+            "/mnt/halo/chain/tail-run",
+            tail_recipe="tail.yaml",
+            initial_adapter="/mnt/halo/parent",
+            expected_parent_weight_sha256="a" * 64,
+        )
+        self.assertIn("--initial-adapter", command)
+        self.assertIn("/mnt/halo/parent", command)
+        self.assertIn("--expected-parent-weight-sha256", command)
+        self.assertIn("a" * 64, command)
+        self.assertNotIn("--parent-recipe", command)
+
+    def test_chain_billing_record_names_mode_and_output(self):
+        record = modal_app.chain_billing_record(
+            "tail", "/mnt/halo/chain/run", "", "tail.yaml", "c" * 40, "digest", 30, 0
+        )
+        self.assertEqual("tail", record["mode"])
+        self.assertEqual("/mnt/halo/chain/run", record["output_dir"])
+        self.assertEqual("tail.yaml", record["tail_recipe"])
+
+    def test_repo_dirty_detection_reads_porcelain_status(self):
+        with patch("competition.initials.scripts.modal_app.subprocess.check_output", return_value=" M file\n"):
+            self.assertTrue(modal_app.repo_is_dirty())
+        with patch("competition.initials.scripts.modal_app.subprocess.check_output", return_value=""):
+            self.assertFalse(modal_app.repo_is_dirty())
 
 
 if __name__ == "__main__":
