@@ -81,7 +81,7 @@ The full 1,428-item general check was run at exactly three seeds: 42, 17 and 73.
 |---:|---:|---:|---:|---:|---:|
 | 42 | 0.00 | 2.01 | 0.75 | -0.77 | 12 to 13 |
 | 17 | 0.17 | 1.34 | 0.50 | -0.77 | 9 to 13 |
-| 73 | 0.33 | 1.00 | 1.00 | -0.77 | 10 to 11 |
+| 73 | 0.33 | 1.34 | 1.00 | -0.77 | 10 to 11 |
 | mean | 0.17 | 1.57 | 0.75 | -0.77 | mean increase +2.00 |
 
 The pre-registered shipping gate passes: mean instruction drop 1.57, worst instruction drop 2.01, cap-hit excesses +1, +4 and +1, and worst other-category drop 1.00. The evaluation runner's stricter default 2.0-point instruction flag passes seeds 17 and 73 but not seed 42, whose measured drop is 2.0134 points.

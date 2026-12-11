@@ -16,10 +16,11 @@ From a clean checkout of the submission branch on the public Halo image that mat
 INITIALS_DATA_REVISION=<final-immutable-dataset-commit> bash submission/reproduce.sh
 ```
 
-Before the dataset upload, the same script can validate the data path against the local staged tail directory:
+Before the dataset upload, the same script can validate the data path against the local staged tail directory and a local processed v3 directory:
 
 ```bash
 INITIALS_TAIL_ARTIFACT_DIR=<path-to-staging>/hf-dataset/tail \
+INITIALS_PARENT_DATA_DIR=<path-to-processed-v3> \
 INITIALS_PREPARE_ONLY=1 \
 bash submission/reproduce.sh
 ```
@@ -33,16 +34,20 @@ bash submission/reproduce.sh
 3. Regenerates the 1,528 instruction-replay prompts from the committed builder and checks the exact prompt hash.
 4. Rebuilds the 16,384-row tail. The assembler validates the input hashes, generated-answer manifest, row layout, exclusions, duplicate identifiers and rendered length. It must report 1,300 rule rows, 127 plain rows, 256 long existing replay rows, 365 ordinary existing replay rows, `layout_valid=True` and `over1024=0`.
 5. Checks the assembled tail SHA-256.
-6. Builds the v3 parent data, trains the v3 parent, verifies the parent adapter copy and ordered data manifest, runs the adapter restore check and trains exactly 1,024 tail steps through `train_chain.py`.
-7. Copies the final adapter, which is checkpoint 1,024 because 1,024 is the highest complete checkpoint. It verifies the exact adapter-config hash and the trainer state step count.
-8. Prints the original and reproduced adapter-weight SHA-256 values. GPU and library nondeterminism can make the weights differ bit for bit; the config, tensor layout, data order, recipe and step count are exact. If the weights match bit for bit, the printed hashes are identical.
+6. Downloads or copies the exact processed v3 parent files and verifies their hashes. The default path does not rebuild the 200,000-row parent data from 1.7 GB of source archives. Set `INITIALS_REBUILD_PARENT_DATA=1` only for a source-build audit.
+7. Trains the v3 parent, verifies the parent adapter copy and ordered data manifest, runs the adapter restore check and trains exactly 1,024 tail steps through `train_chain.py`.
+8. Copies the final adapter, which is checkpoint 1,024 because 1,024 is the highest complete checkpoint. It verifies the exact adapter-config hash and the trainer state step count.
+9. Prints the original and reproduced adapter-weight SHA-256 values. GPU and library nondeterminism can make the weights differ bit for bit; the config, tensor layout, data order, recipe and step count are exact. If the weights match bit for bit, the printed hashes are identical.
 
-`INITIALS_PREPARE_ONLY=1` stops after step 5 and requires no GPU.
+`INITIALS_PREPARE_ONLY=1` stops after step 6 and requires no GPU.
 
 ## Exact input pins
 
 | input | rows | SHA-256 |
 |---|---:|---|
+| parent training rows | 200,000 | `58db44304b5758eddb76caff94508bac88ba1c521ab8b00b39b0f230985f7438` |
+| parent replay rows | 12,030 | `af40d15af19bb5617cd05d499eabdfa25990bdae9564b2520d4631c2eaab1232` |
+| parent processed-data manifest | not applicable | `699c41482015267e4f6323d205f9ec8ea25c8806e27ebd5f9650f05b3753fd56` |
 | typing rows | 14,336 | `e842424e70adaba81b4aeb2be75be0567729726f2fde941befb0b1cc17a99ee5` |
 | regenerated replay prompts | 1,528 | `d24361f853ee83519398e415f1fb3d968630fe2e820f5d5689efc16ce837ba41` |
 | verified replay answers | 1,447 | `f2abc0c6f3b8efb9a040ba4744036e3d274390c37885680f09b081ceefd80529` |
@@ -59,6 +64,7 @@ The existing replay URL is pinned to dataset commit `14ad8d3ead15a3655a5fbe29ddb
 |---|---|
 | v3 recipe | `d279767da2cf695a15979309a3103755eb544773240fa68a39717c9957d9464d` |
 | tail recipe | `4d9cc3bb8dba11207e4ab82b289ad38b6c461258d8a657fbea4e8bb5370ddbc3` |
+| ordered parent data manifest pin | `1eea182240847d457d2272d567f581c741855d1a6fcd55715af7ab6bb7056598` |
 | ordered tail data manifest pin | `5a8fcc8ca41cf28519311a8d6722c75c10c399961d7cdb40963b0f9391daf4f9` |
 | base model | `nvidia/NVIDIA-Nemotron-3.5-Bolt-E2B-BF16` |
 | base revision | `a72c56a64fbff24246ca8ffb44e7e445c1d08631` |
@@ -100,13 +106,26 @@ No GPU training was run during this package preparation. The original integrated
 
 Do not use evaluation to decide which adapter to ship. The decision is already made and checkpoint 1,024 is the only production artifact. Evaluation measures the reproduced or published adapter.
 
-For the frozen typing benchmark, serve the base model with the adapter and run `submission/eval_public.sh` three times, once each at seeds 42, 17 and 73. The committed validation-panel hashes are:
+For the frozen typing benchmark, run `submission/eval_public.sh` once for each model and seed. The script starts one vLLM server itself when `VLLM_SERVER_URL` is unset. It uses the frozen panels committed in `competition/initials/evaluation/frozen/`; the first five panels use every row and the Taskmaster-1 panel is limited to the first 1,000 rows. A complete model and seed evaluates 3,143 rows with 128 draws.
 
-| panel | rows | SHA-256 |
+```bash
+bash submission/eval_public.sh nvidia/NVIDIA-Nemotron-3.5-Bolt-E2B-BF16 42
+bash submission/eval_public.sh <public-adapter-repo> 42
+bash submission/eval_public.sh nvidia/NVIDIA-Nemotron-3.5-Bolt-E2B-BF16 42 instructed
+```
+
+The third command is the few-shot instructed base row. Replace 42 with 17 and 73 for the other seeds. The measured Modal cost of the same frozen panel shape is about 956 seconds of evaluation per model and seed, plus server startup. One model and seed stays far below the two-hour evaluation limit.
+
+The frozen-panel hashes are:
+
+| panel | rows used | SHA-256 |
 |---|---:|---|
-| `val-long-u.jsonl` | 524 | `99804b5c3be5b71701f6735b454c248c0fa5ffa634188aa34ecde2684642f02a` |
-| `val-everyday-u.jsonl` | 1,000 | `e8522d5db88b951788ffeeaef3e04b31b2131378a381cc1d2d2253691a44349e` |
-| `val-short-u.jsonl` | 1,500 | `71123cade3383892bbc5931d2cc0fad4cb343cd4f39aa5d962de58a806b8e6eb` |
+| `tm1-cai.jsonl` | 634 | `a64e50ce31b7c7a003516d6f8db5f892b66d01d8496d70fbeecdbb8f0c3fb999` |
+| `turk.jsonl` | 253 | `76c274128b26ed2f5e9d60ad571f2843f9112cae4ca80ba58c012280289ff2d8` |
+| `turk-corrected.jsonl` | 253 | `5ad71d1dea54044d5767813de8c12431946ac6027a0bf015a2a8cc42b5c76e79` |
+| `dev.jsonl` | 500 | `d2bf50271e177e101aed2ab581abef921ae32c249ab4958b6ad69f6443431745` |
+| `tm3.jsonl` | 503 | `302e996df77d89660915268a9dabad81158445414ba5a601dd007e94c82cee2c` |
+| `tm1.jsonl` | first 1,000 of 8,552 | `5a79cf850f17bdd5c202230404ab8717895547427708022faa2e94413736074e` |
 
 [PENDING: frozen test, 3 seeds]
 

@@ -62,6 +62,25 @@ The correction loop treats already accepted words as locked and searches only fo
 
 [PENDING: capability re-run on 1,024]
 
+
+## Reproduction
+
+The public reproduction command is:
+
+```bash
+INITIALS_DATA_REVISION=<final-immutable-dataset-commit> bash submission/reproduce.sh
+```
+
+It verifies the exact training-file hashes, rebuilds and checks the 16,384-row tail, trains the v3 parent, continues it for exactly 1,024 tail steps and verifies the final adapter config and step count. It uses one H100 and writes only outside the repository. The original parent run billed 10,603 Modal seconds and the tail billed 952 seconds, about 3.21 H100-hours in total. At the $4.29 H100-hour rate used in the project ledger, that is about $13.77 before evaluation.
+
+The evaluation command is:
+
+```bash
+bash submission/eval_public.sh MODEL_OR_ADAPTER SEED
+```
+
+It uses frozen panels committed with the submission, starts vLLM when no server endpoint is supplied, and evaluates 3,143 rows with 128 draws. The measured Modal evaluation time for this panel shape is about 956 seconds per model and seed, excluding server startup. Appending `instructed` as a third argument produces the few-shot base row. The exact dataset and adapter immutable revisions are still pending publication.
+
 ## What did not work
 
 The first training approach, training hard for typing alone, did not work well enough. It produced the typing gain but damaged general behavior. A smaller uniform adapter scale passed as a fallback, but it cost 0.29 points of typing mean in the screen. Exact search also has a cost. At 1 to 8 seconds per sentence on one H100 it is too slow to be the default interactive mode. Finally, the offline laptop path is not ready to claim. Export work exists, but there is no final laptop measurement on the shipped adapter.

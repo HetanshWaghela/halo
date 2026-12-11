@@ -128,23 +128,31 @@ class CleanRerunTest(unittest.TestCase):
         submission = yaml.safe_load((ROOT / "competition" / "submission.yaml").read_text(encoding="utf-8"))
         self.assertEqual("ft-nemotron", submission["track"])
         self.assertEqual("nvidia/NVIDIA-Nemotron-3.5-Bolt-E2B-BF16", submission["extra"]["model"])
-        recipe = "competition/initials/recipes/initials-lr1.yaml"
-        self.assertEqual(recipe, submission["finetune"]["recipe"])
-        self.assertEqual(recipe, submission["run"]["config"])
-        command = f"bash competition/initials/scripts/train.sh {recipe}"
-        self.assertEqual(command, submission["finetune"]["command"])
-        self.assertEqual(command, submission["run"]["command"])
+        tail_recipe = "competition/initials/recipes/initials-v3-instruction-tail.yaml"
+        self.assertEqual(tail_recipe, submission["finetune"]["recipe"])
+        self.assertEqual(tail_recipe, submission["run"]["config"])
+        self.assertEqual("competition/initials/recipes/initials-v3.yaml", submission["extra"]["parent_recipe"])
+        train_command = "bash submission/reproduce.sh"
+        self.assertEqual(train_command, submission["finetune"]["command"])
+        self.assertEqual(train_command, submission["run"]["command"])
+        self.assertEqual(
+            "bash submission/eval_public.sh MODEL_OR_ADAPTER SEED", submission["finetune"]["eval_command"]
+        )
         self.assertTrue(submission["builds_on"])
-        self.assertEqual("", submission["writeup"])
-        self.assertEqual([], submission["agents"])
-        command = submission["finetune"]["eval_command"]
-        self.assertIn("--model MODEL_OR_ADAPTER", command)
-        self.assertIn("--seed SEED", command)
-        self.assertIn("--output /tmp/initials-data/processed", command)
-        self.assertIn("--manifest /tmp/initials-data/processed/manifest.json", command)
-        self.assertNotIn("competition/initials/data/processed", command)
-        self.assertIn("--wording new", command)
-        self.assertIn("-seed-SEED", command)
+        self.assertFalse(submission["final_review"])
+        self.assertIn("vLLM: nvidia/NVIDIA-Nemotron-3.5-Bolt-E2B-BF16", submission["finetune"]["generated_with"])
+        self.assertIn("OpenAI: text-davinci-002", submission["finetune"]["generated_with"])
+        self.assertIn("Ollama: llama4:maverick", submission["finetune"]["generated_with"])
+
+        eval_text = (ROOT / "submission" / "eval_public.sh").read_text(encoding="utf-8")
+        self.assertIn("PUBLIC_ADAPTER_REPO", eval_text)
+        self.assertIn("PUBLIC_ADAPTER_REVISION", eval_text)
+        self.assertIn("PROMPT_VARIANT", eval_text)
+        self.assertIn("instructed", eval_text)
+        self.assertIn("frozen", eval_text)
+        self.assertIn("--prompt-variant", eval_text)
+        self.assertIn("--seed", eval_text)
+        self.assertIn("MODEL_OR_ADAPTER", eval_text)
 
 
 if __name__ == "__main__":

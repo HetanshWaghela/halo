@@ -714,9 +714,20 @@ def run_chain(args: argparse.Namespace, runner=default_runner) -> dict[str, obje
             assert parent_recipe is not None
             layout = data_layout(parent_recipe)
             processed = processed_dir_for_layout(layout)
-            build_command = data_build_command(layout, args.data_cache, processed)
-            elapsed = run_checked(build_command, root, env, runner, "parent data build")
-            receipt["stages"]["parent_data_build"] = {"command": build_command, "seconds": elapsed, "layout": layout}
+            if args.skip_parent_data_build:
+                receipt["stages"]["parent_data_build"] = {
+                    "skipped": True,
+                    "reason": "using pinned processed training files supplied by the reproduce command",
+                    "layout": layout,
+                }
+            else:
+                build_command = data_build_command(layout, args.data_cache, processed)
+                elapsed = run_checked(build_command, root, env, runner, "parent data build")
+                receipt["stages"]["parent_data_build"] = {
+                    "command": build_command,
+                    "seconds": elapsed,
+                    "layout": layout,
+                }
             parent_data = verify_ordered_data(parent_recipe, args.parent_recipe, label="parent", require_pin=True)
             receipt["verification"]["data"]["parent"] = parent_data
 
@@ -881,6 +892,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--expected-parent-weight-sha256")
     parser.add_argument("--allow-dirty", action="store_true")
     parser.add_argument("--skip-restore-check", action="store_true")
+    parser.add_argument(
+        "--skip-parent-data-build",
+        action="store_true",
+        help="use the recipe's already staged parent data files instead of rebuilding them from source",
+    )
     parser.add_argument("--smoke-steps", type=int)
     parser.add_argument(
         "--data-cache", type=Path, default=Path(os.environ.get("INITIALS_DATA_CACHE", "/tmp/initials-data-cache"))

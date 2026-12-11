@@ -12,9 +12,11 @@ tail, trains 1,024 tail steps, and copies the final checkpoint.
 Outputs stay under /tmp. Set INITIALS_REPRODUCE_ROOT to choose another work
 directory. Set INITIALS_DATA_REVISION to the final immutable commit of
 hetanshwaghela/initials-data before publication; the default is main because the
-tail artifacts have not been uploaded yet. INITIALS_TAIL_ARTIFACT_DIR can point
-at a local tail directory during the pre-publication check, and
-INITIALS_PREPARE_ONLY=1 stops after validating and assembling the data.
+training and tail artifacts have not been uploaded yet. INITIALS_TAIL_ARTIFACT_DIR
+can point at a local tail directory and INITIALS_PARENT_DATA_DIR at a local
+processed v3 directory during the pre-publication check. INITIALS_PREPARE_ONLY=1
+stops after validating and assembling the data. INITIALS_REBUILD_PARENT_DATA=1
+rebuilds the parent data from source instead of using the pinned processed files.
 USAGE
 }
 
@@ -178,17 +180,56 @@ check_sha256 /tmp/initials-data/instruction-tail/tail.jsonl \
   cf82ed9b80b9c53e9235dd9b55013e2e0b133e19e1d5d29890488bc57cc7bf73 \
   assembled-tail
 
+PARENT_PROCESSED=/tmp/initials-data/processed-v3
+PARENT_DATA_DIR=${INITIALS_PARENT_DATA_DIR:-}
+mkdir -p "$PARENT_PROCESSED"
+if [ "${INITIALS_REBUILD_PARENT_DATA:-0}" = 1 ]; then
+  printf 'rebuild_parent_data=1; train_chain will rebuild the parent data from pinned sources\n'
+elif [ -n "$PARENT_DATA_DIR" ]; then
+  cp "$PARENT_DATA_DIR/train.jsonl" "$PARENT_PROCESSED/train.jsonl"
+  check_sha256 "$PARENT_PROCESSED/train.jsonl" \
+    58db44304b5758eddb76caff94508bac88ba1c521ab8b00b39b0f230985f7438 \
+    parent-train
+  cp "$PARENT_DATA_DIR/manifest.json" "$PARENT_PROCESSED/manifest.json"
+  check_sha256 "$PARENT_PROCESSED/manifest.json" \
+    699c41482015267e4f6323d205f9ec8ea25c8806e27ebd5f9650f05b3753fd56 \
+    parent-data-manifest
+  cp "$PARENT_DATA_DIR/general-sd.jsonl" "$PARENT_PROCESSED/general-sd.jsonl"
+  check_sha256 "$PARENT_PROCESSED/general-sd.jsonl" \
+    af40d15af19bb5617cd05d499eabdfa25990bdae9564b2520d4631c2eaab1232 \
+    parent-replay
+else
+  fetch "$DATA_BASE_URL/parent/train.jsonl" \
+    "$PARENT_PROCESSED/train.jsonl" \
+    58db44304b5758eddb76caff94508bac88ba1c521ab8b00b39b0f230985f7438 \
+    parent-train
+  fetch "$DATA_BASE_URL/parent/manifest.json" \
+    "$PARENT_PROCESSED/manifest.json" \
+    699c41482015267e4f6323d205f9ec8ea25c8806e27ebd5f9650f05b3753fd56 \
+    parent-data-manifest
+  cp "$EXISTING_REPLAY" "$PARENT_PROCESSED/general-sd.jsonl"
+  check_sha256 "$PARENT_PROCESSED/general-sd.jsonl" \
+    af40d15af19bb5617cd05d499eabdfa25990bdae9564b2520d4631c2eaab1232 \
+    parent-replay
+fi
+
 if [ "${INITIALS_PREPARE_ONLY:-0}" = 1 ]; then
   printf 'prepare_only=1; stopping before GPU training\n'
   exit 0
 fi
 
-"$PYTHON_BIN" competition/initials/scripts/train_chain.py \
-  --mode chain \
-  --parent-recipe competition/initials/recipes/initials-v3.yaml \
-  --tail-recipe competition/initials/recipes/initials-v3-instruction-tail.yaml \
-  --output-dir "$CHAIN_OUT" \
+CHAIN_COMMAND=(
+  "$PYTHON_BIN" competition/initials/scripts/train_chain.py
+  --mode chain
+  --parent-recipe competition/initials/recipes/initials-v3.yaml
+  --tail-recipe competition/initials/recipes/initials-v3-instruction-tail.yaml
+  --output-dir "$CHAIN_OUT"
   --repo-root "$ROOT"
+)
+if [ "${INITIALS_REBUILD_PARENT_DATA:-0}" != 1 ]; then
+  CHAIN_COMMAND+=(--skip-parent-data-build)
+fi
+"${CHAIN_COMMAND[@]}"
 
 ADAPTER_SOURCE=$CHAIN_OUT/final-adapter
 FINAL_DIR=$WORK/shipped-checkpoint-1024

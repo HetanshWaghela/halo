@@ -299,6 +299,34 @@ class TrainChainTest(unittest.TestCase):
             self.assertEqual("competition/initials/scripts/train.sh", train_commands[0][1])
             self.assertFalse(any("train_stage2.py" in " ".join(command) for command in runner.commands))
 
+    def test_parent_only_can_use_already_staged_data_without_source_rebuild(self):
+        with temporary_directory() as directory:
+            root = Path(directory)
+            parent, _processed = make_parent_fixture(root)
+            output = root / "out"
+            args = parse_args(
+                [
+                    "--mode",
+                    "parent",
+                    "--parent-recipe",
+                    str(parent),
+                    "--output-dir",
+                    str(output),
+                    "--repo-root",
+                    str(ROOT),
+                    "--skip-parent-data-build",
+                ]
+            )
+            runner = FakeRunner()
+            with patched_code():
+                receipt = run_chain(args, runner=runner)
+            self.assertTrue(receipt["stages"]["parent_data_build"]["skipped"])
+            self.assertFalse(
+                any("competition.initials.data.build_v2" in " ".join(command) for command in runner.commands)
+            )
+            train_commands = [command for command in runner.commands if command[0] == "bash"]
+            self.assertEqual(1, len(train_commands))
+
     def test_tail_only_starts_from_existing_parent_and_writes_final_adapter(self):
         with temporary_directory() as directory:
             root = Path(directory)
