@@ -5,9 +5,11 @@ import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
+from competition.initials.evaluation.client import ChatServerError
 from competition.initials.evaluation.jsonl import read_jsonl, write_jsonl
 from competition.initials.scripts.replay_base_answers import (
     BASE_REVISION,
+    completion_with_retries,
     evaluate_candidate,
     generate_answers,
     payload,
@@ -78,6 +80,7 @@ def prompt(row_id, content, kind, checks=None):
     }
     if checks is not None:
         row["checks"] = checks
+        row["rule_free_task"] = content
     return row
 
 
@@ -171,16 +174,107 @@ class ReplayBaseAnswersTest(unittest.TestCase):
             selected = (kept[0]["meta"]["verification"]["candidates"])[1]
             self.assertEqual("temperature-0.7", selected["name"])
             self.assertTrue(selected["selected"])
+            self.assertTrue(kept[0]["meta"]["rule_binding"])
+            self.assertIn("rule_free", kept[0]["meta"]["verification"])
+            self.assertIn("prompt_sha256", kept[0]["meta"])
             self.assertEqual(BASE_REVISION, kept[0]["meta"]["model_revision"])
             self.assertEqual("", kept[-1]["meta"]["letters"])
+            self.assertIn("accepted_rule_distribution", manifest["verification"])
+            self.assertIn("binding_rows", manifest["verification"]["accepted_rule_distribution"])
+            self.assertIn("length_cap_candidates_by_requested_word_minimum", manifest["verification"])
 
             requests = list(ReplayHandler.requests)
-            self.assertEqual(8, len(requests))
-            self.assertEqual([0.0, 0.7] * 4, [float(request["temperature"]) for request in requests])
+            self.assertEqual(10, len(requests))
+            self.assertEqual(6, len([request for request in requests if float(request["temperature"]) == 0.0]))
+            self.assertEqual(4, len([request for request in requests if float(request["temperature"]) == 0.7]))
             for request in requests:
                 self.assertEqual(1, request["n"])
                 self.assertEqual(1024, request["max_tokens"])
                 self.assertEqual({"enable_thinking": False}, request["chat_template_kwargs"])
+
+    def test_resume_refuses_a_row_written_under_a_different_prompt_hash(self):
+        rows = [prompt("plain", "plain-case VPN", "acronym")]
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            input_path = root / "prompts.jsonl"
+            write_jsonl(input_path, rows)
+            generate_answers(
+                input_path,
+                root / "out",
+                self.endpoint,
+                "test-model",
+                BASE_REVISION,
+                None,
+                workers=1,
+                batch_size=1,
+                renderer=SmallRenderer(),
+            )
+            calls_after_first = len(ReplayHandler.requests)
+            changed = [prompt("plain", "plain-case VPN changed", "acronym")]
+            write_jsonl(input_path, changed)
+            with self.assertRaisesRegex(ValueError, "different prompt hash"):
+                generate_answers(
+                    input_path,
+                    root / "out",
+                    self.endpoint,
+                    "test-model",
+                    BASE_REVISION,
+                    None,
+                    workers=1,
+                    batch_size=1,
+                    renderer=SmallRenderer(),
+                )
+            self.assertEqual(calls_after_first, len(ReplayHandler.requests))
+
+    def test_expected_input_hash_is_enforced_before_any_server_request(self):
+        rows = [prompt("plain", "plain-case VPN", "acronym")]
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            input_path = root / "prompts.jsonl"
+            write_jsonl(input_path, rows)
+            before = len(ReplayHandler.requests)
+            with self.assertRaisesRegex(ValueError, "prompt input sha256 mismatch"):
+                generate_answers(
+                    input_path,
+                    root / "out",
+                    self.endpoint,
+                    "test-model",
+                    BASE_REVISION,
+                    None,
+                    workers=1,
+                    batch_size=1,
+                    renderer=SmallRenderer(),
+                    expected_input_sha256="0" * 64,
+                )
+            self.assertEqual(before, len(ReplayHandler.requests))
+
+    def test_transient_requests_get_at_most_two_retries(self):
+        class FlakyClient:
+            def __init__(self):
+                self.calls = 0
+
+            def chat_completion(self, request):
+                self.calls += 1
+                if self.calls < 3:
+                    raise ChatServerError("server returned HTTP 503", status=503, transient=True)
+                return {"ok": True}
+
+        client = FlakyClient()
+        self.assertEqual({"ok": True}, completion_with_retries(client, {}, max_retries=2))
+        self.assertEqual(3, client.calls)
+
+        class PermanentClient:
+            def __init__(self):
+                self.calls = 0
+
+            def chat_completion(self, request):
+                self.calls += 1
+                raise ChatServerError("server returned HTTP 400", status=400, transient=False)
+
+        permanent = PermanentClient()
+        with self.assertRaises(ChatServerError):
+            completion_with_retries(permanent, {}, max_retries=2)
+        self.assertEqual(1, permanent.calls)
 
 
 if __name__ == "__main__":

@@ -26,6 +26,12 @@ from competition.initials.data.general import (
     spanish_test_trees,
 )
 from competition.initials.data.general import token_set as targeted_token_set
+from competition.initials.data.instruction_satisfiability import scan_prompt_rows
+from competition.initials.data.instruction_vocab import (
+    OFFTOPIC_REQUIRED_WORDS,
+    topic_vocabulary,
+    usable_task_words,
+)
 from competition.initials.data.noise import stable_int, stable_rng
 from competition.initials.evaluation.jsonl import read_jsonl, sha256_file, write_json, write_jsonl
 from competition.initials.evaluation.rule_verifiers import TRAIN_FAMILY_TYPES, validate_replay_checks
@@ -757,32 +763,45 @@ TASKS = (
     "Write a calm explanation of {topic} for a busy reader.",
 )
 
-REQUIRED_WORDS = (
-    "lantern",
-    "meadow",
-    "compass",
-    "harvest",
-    "ribbon",
-    "ember",
-    "careful",
-    "practical",
-    "quiet",
-    "bright",
-    "patient",
-    "useful",
+PARAGRAPH_SEPARATOR_CYCLE = ("***", "blank_line") * 9 + ("---", "---")
+MARKDOWN_KIND_CYCLE = ("bullets",) * 4 + ("headers",)
+HIGHLIGHT_STYLE_CYCLE = ("single", "single", "single", "double", "double")
+VERSE_FRACTION_DENOMINATOR = 20
+VERSE_ROWS_PER_TWENTY = 3
+
+AFTER_RULE_FRAMINGS = (
+    "Before you answer, keep this requirement in mind: {rules}",
+    "As you write, follow this requirement exactly: {rules}",
+    "The response also needs to satisfy this condition: {rules}",
+    "Hold the answer to this requirement: {rules}",
+    "While completing the task, observe this rule: {rules}",
+    "Do not overlook this additional instruction: {rules}",
+    "The reader expects the answer to meet this condition: {rules}",
+    "For this answer, the following requirement is mandatory: {rules}",
+    "Treat this requirement as part of the task: {rules}",
+    "Your reply must also comply with this instruction: {rules}",
+    "Alongside the main task, satisfy this requirement: {rules}",
+    "The answer should be shaped by this rule: {rules}",
+    "Be careful to meet this additional condition: {rules}",
+    "This formatting requirement applies to the whole answer: {rules}",
+    "Work this requirement into how you write the answer: {rules}",
+    "The submission is not complete unless it meets this rule: {rules}",
+    "Apply this extra constraint throughout the response: {rules}",
+    "Check the final answer against this requirement: {rules}",
+    "The task includes one more condition: {rules}",
+    "Keep this added instruction in force from start to finish: {rules}",
+    "Write with this requirement in view: {rules}",
+    "The answer must follow this additional rule: {rules}",
+    "Before finishing, make sure the response meets this condition: {rules}",
+    "Carry out the task under this constraint: {rules}",
 )
-FORBIDDEN_WORDS = (
-    "very",
-    "really",
-    "actually",
-    "important",
-    "probably",
-    "stuff",
-    "nice",
-    "great",
-    "just",
-    "literally",
+
+VERSE_TEMPLATES = (
+    "Write a poem about {topic}.",
+    "Compose a short song about {topic}.",
+    "Write a rap verse about {topic}.",
 )
+
 FAMILY_ORDER = tuple(TRAIN_FAMILY_TYPES)
 
 LEADING_RULE_LINES = (
@@ -831,43 +850,102 @@ def general_text_index(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return indexed
 
 
-def choose_family_check(family: str, rng: Any) -> dict[str, Any]:
+def vocabulary_pool(words: tuple[str, ...] | list[str]) -> list[str]:
+    pool = []
+    for word in words:
+        cleaned = str(word).strip()
+        if len(cleaned) > 2 and " " not in cleaned and cleaned not in pool:
+            pool.append(cleaned)
+    return pool
+
+
+def choose_family_check(
+    family: str,
+    rng: Any,
+    state: Counter,
+    topic: str,
+    task_text: str,
+    excluded_words: frozenset[str] = frozenset(),
+) -> dict[str, Any]:
+    occurrence = state[family]
+    state[family] += 1
     if family == "blank_paragraphs":
         return {
             "type": "length_constraints:number_paragraphs",
-            "num_paragraphs": rng.choice((2, 3, 3, 4)),
-            "separator": "blank_line",
+            "num_paragraphs": rng.randint(2, 6),
+            "separator": PARAGRAPH_SEPARATOR_CYCLE[occurrence % len(PARAGRAPH_SEPARATOR_CYCLE)],
         }
     if family == "markdown_bullets":
-        if rng.random() < 0.68:
-            return {"type": "detectable_format:number_bullet_lists", "num_bullets": rng.choice((2, 3, 4, 5))}
-        return {"type": "detectable_format:number_markdown_headers", "num_headers": rng.choice((1, 2, 3))}
+        if MARKDOWN_KIND_CYCLE[occurrence % len(MARKDOWN_KIND_CYCLE)] == "bullets":
+            return {
+                "type": "detectable_format:number_bullet_lists",
+                "num_bullets": rng.randint(1, 10),
+                "bullet_marker": "*",
+            }
+        return {"type": "detectable_format:number_markdown_headers", "num_headers": rng.randint(1, 3)}
     if family == "highlights":
-        return {"type": "detectable_format:number_highlighted_sections", "num_highlights": rng.choice((1, 2))}
+        return {
+            "type": "detectable_format:number_highlighted_sections",
+            "num_highlights": rng.randint(1, 10),
+            "highlight_style": HIGHLIGHT_STYLE_CYCLE[occurrence % len(HIGHLIGHT_STYLE_CYCLE)],
+        }
     if family == "lowercase":
         return {"type": "change_case:english_lowercase"}
     if family == "capitals":
         return {"type": "change_case:english_capital"}
     if family == "word_count":
-        if rng.random() < 0.56:
+        if occurrence % 4 == 3:
             return {
                 "type": "length_constraints:number_words",
                 "relation": "at least",
-                "num_words": rng.choice((70, 90, 110, 140)),
+                "num_words": rng.randint(300, 480),
+            }
+        if rng.random() < 0.58:
+            return {
+                "type": "length_constraints:number_words",
+                "relation": "at least",
+                "num_words": rng.randint(30, 299),
             }
         return {
             "type": "length_constraints:number_words",
             "relation": "less than",
-            "num_words": rng.choice((120, 150, 190, 230)),
+            "num_words": rng.randint(30, 480),
         }
     if family == "quotation":
         return {"type": "startend:quotation"}
     if family == "banned_words":
         count = rng.choice((1, 1, 2))
-        return {"type": "keywords:forbidden_words", "forbidden_words": sorted(rng.sample(FORBIDDEN_WORDS, count))}
+        task_based = occurrence % 20 < 13
+        source = usable_task_words(task_text) if task_based else topic_vocabulary(topic)
+        pool = [word for word in vocabulary_pool(source) if word.casefold() not in excluded_words]
+        if len(pool) < count:
+            raise ValueError(f"not enough banned-word choices for {topic!r}")
+        return {
+            "type": "keywords:forbidden_words",
+            "forbidden_words": sorted(rng.sample(pool, count)),
+            "word_source": "task_text" if task_based else "topic",
+        }
     if family == "required_words":
         count = rng.choice((1, 1, 2))
-        return {"type": "keywords:existence", "keywords": sorted(rng.sample(REQUIRED_WORDS, count))}
+        off_topic = occurrence % 4 != 3
+        task_key = task_text.casefold()
+        if off_topic:
+            source = tuple(
+                word
+                for word in OFFTOPIC_REQUIRED_WORDS
+                if word.casefold() not in task_key
+                and word.casefold() not in {item.casefold() for item in topic_vocabulary(topic)}
+            )
+        else:
+            source = topic_vocabulary(topic)
+        pool = [word for word in vocabulary_pool(source) if word.casefold() not in excluded_words]
+        if len(pool) < count:
+            raise ValueError(f"not enough required-word choices for {topic!r}")
+        return {
+            "type": "keywords:existence",
+            "keywords": sorted(rng.sample(pool, count)),
+            "word_source": "off_topic" if off_topic else "topic",
+        }
     raise ValueError(f"unsupported training family {family!r}")
 
 
@@ -877,58 +955,95 @@ def compatible_families(left: str, right: str) -> bool:
     return {left, right} != {"lowercase", "capitals"}
 
 
+def plural(count: int, singular: str, plural_form: str | None = None) -> str:
+    return singular if count == 1 else (plural_form or singular + "s")
+
+
 def rule_instruction(check: dict[str, Any], rng: Any) -> str:
     kind = str(check["type"])
-    if kind == "length_constraints:number_paragraphs" and check.get("separator") == "blank_line":
+    if kind == "length_constraints:number_paragraphs":
         count = int(check["num_paragraphs"])
+        separator = str(check.get("separator", "***"))
+        noun = plural(count, "paragraph")
+        if separator == "blank_line":
+            detail = "separating them with one blank line"
+            marker = "blank lines"
+        elif separator == "***":
+            detail = "separating them with three asterisks on their own line (***)"
+            marker = "***"
+        elif separator == "---":
+            detail = "separating them with three hyphens on their own line (---)"
+            marker = "---"
+        else:
+            raise ValueError(f"unsupported paragraph separator {separator!r}")
         return rng.choice(
             (
-                f"Keep the reply to exactly {count} paragraphs, with one empty line between paragraphs and no symbolic divider.",
-                f"Write exactly {count} paragraphs. Separate them only with blank lines.",
-                f"Use {count} paragraphs in all, each split from the next by one empty line.",
+                f"Keep the reply to exactly {count} {noun}, {detail}.",
+                f"Write exactly {count} {noun} and use {marker} between them.",
+                f"Use {count} {noun} in all, {detail}.",
+            )
+            if separator != "blank_line"
+            else (
+                f"Keep the reply to exactly {count} {noun}, {detail}.",
+                f"Write exactly {count} {noun} and separate them with one blank line.",
+                f"Use {count} {noun} in all, {detail}.",
             )
         )
     if kind == "detectable_format:number_bullet_lists":
         count = int(check["num_bullets"])
+        noun = plural(count, "line")
+        bullet_noun = plural(count, "bullet")
         return rng.choice(
             (
-                f"Use exactly {count} markdown bullet lines.",
-                f"Format the substance as {count} markdown bullets, no more and no fewer.",
-                f"Include exactly {count} lines that start as markdown bullets.",
+                f"Use exactly {count} markdown bullet {noun}, each beginning with '* '.",
+                f"Format the substance as exactly {count} asterisk-marked markdown {bullet_noun}, each starting with '* '.",
+                f"Include exactly {count} lines that start with the markdown bullet marker '* '.",
             )
         )
     if kind == "detectable_format:number_markdown_headers":
         count = int(check["num_headers"])
+        noun = plural(count, "heading")
         return rng.choice(
             (
-                f"Open exactly {count} part{'s' if count != 1 else ''} with markdown headings.",
-                f"Use precisely {count} markdown heading{'s' if count != 1 else ''} in the reply.",
-                f"Structure the answer with exactly {count} markdown heading{'s' if count != 1 else ''}.",
+                f"Open exactly {count} {plural(count, 'part')} with markdown {noun}.",
+                f"Use precisely {count} markdown {noun} in the reply.",
+                f"Structure the answer with exactly {count} markdown {noun}.",
             )
         )
     if kind == "detectable_format:number_highlighted_sections":
         count = int(check["num_highlights"])
+        style = str(check.get("highlight_style", ""))
+        noun = plural(count, "phrase")
+        if style == "single":
+            style_text = "single asterisks, as in *this example*"
+            style_name = "single-asterisk"
+        elif style == "double":
+            style_text = "double asterisks, as in **this example**"
+            style_name = "double-asterisk"
+        else:
+            style_text = "asterisks"
+            style_name = "asterisk"
         return rng.choice(
             (
-                f"Mark at least {count} short phrases with single asterisks, as in *this example*.",
-                f"Use single-asterisk emphasis on no fewer than {count} separate phrases.",
-                f"Highlight a minimum of {count} distinct phrases with one asterisk on each side.",
+                f"Mark at least {count} short {noun} with {style_text}.",
+                f"Use {style_name} emphasis on no fewer than {count} separate {noun}.",
+                f"Highlight a minimum of {count} distinct {noun} with {style_text}.",
             )
         )
     if kind == "change_case:english_lowercase":
         return rng.choice(
             (
-                "write the whole response in lowercase letters, including names and the first letter of sentences.",
-                "use lowercase throughout; no capital letters may appear anywhere.",
-                "keep every alphabetic character in lowercase.",
+                "Write the whole response in lowercase letters, including names and the first letter of sentences.",
+                "Use lowercase throughout; no capital letters may appear anywhere.",
+                "Keep every alphabetic character in lowercase.",
             )
         )
     if kind == "change_case:english_capital":
         return rng.choice(
             (
-                "WRITE THE WHOLE RESPONSE IN CAPITAL LETTERS.",
-                "USE CAPITAL LETTERS THROUGHOUT, WITH NO LOWERCASE CHARACTERS.",
-                "PUT EVERY ALPHABETIC CHARACTER IN UPPERCASE.",
+                "Write the whole response in capital letters.",
+                "Use capital letters throughout, with no lowercase characters.",
+                "Put every alphabetic character in uppercase.",
             )
         )
     if kind == "length_constraints:number_words":
@@ -983,12 +1098,38 @@ def rule_instruction(check: dict[str, Any], rng: Any) -> str:
     raise ValueError(f"unsupported replay check {kind!r}")
 
 
-def requirement_text(checks: list[dict[str, Any]], rng: Any) -> str:
-    instructions = [rule_instruction(check, rng) for check in checks]
-    if len(instructions) == 1:
-        return rng.choice(LEADING_RULE_LINES) + " " + instructions[0]
-    lines = [f"{index}. {text}" for index, text in enumerate(instructions, 1)]
-    return rng.choice(LEADING_PAIR_LINES) + "\n" + "\n".join(lines)
+def without_final_period(text: str) -> str:
+    return text.rstrip().removesuffix(".")
+
+
+def lowercase_initial(text: str) -> str:
+    return text[:1].lower() + text[1:] if text else text
+
+
+def inline_requirement_text(base_text: str, instructions: list[str]) -> str:
+    stem = without_final_period(base_text)
+    pieces = [lowercase_initial(without_final_period(text)) for text in instructions]
+    if len(pieces) == 1:
+        return f"{stem}, and comply with this requirement: {pieces[0]}."
+    return f"{stem}, and comply with these requirements: {pieces[0]}; {pieces[1]}."
+
+
+def after_requirement_text(base_text: str, instructions: list[str], rng: Any) -> str:
+    framing = rng.choice(AFTER_RULE_FRAMINGS)
+    return base_text.rstrip() + "\n\n" + framing.format(rules=" ".join(instructions))
+
+
+def compose_rule_prompt(base_text: str, instructions: list[str], placement: str, rng: Any) -> str:
+    if placement == "inline":
+        return inline_requirement_text(base_text, instructions)
+    if placement == "after":
+        return after_requirement_text(base_text, instructions, rng)
+    raise ValueError(f"unsupported rule placement {placement!r}")
+
+
+def verse_task_text(topic: str, seed: int, base_text: str) -> str:
+    rng = stable_rng(seed, "instruction-verse", base_text)
+    return rng.choice(VERSE_TEMPLATES).format(topic=topic)
 
 
 def topic_task_pairs(seed: int) -> list[tuple[int, int, str]]:
@@ -1051,21 +1192,32 @@ def generated_row(
     task_index: int,
     families: list[str],
     seed: int,
+    state: Counter,
+    placement: str,
+    verse: bool,
 ) -> dict[str, Any]:
-    row_key = f"rule-{index}-{base_text}"
+    row_key = f"rule-{index}-{base_text}-{placement}-{verse}"
     rng = stable_rng(seed, "instruction-rule", row_key)
-    checks = [choose_family_check(family, rng) for family in families]
+    checks_by_family = {}
+    banned: frozenset[str] = frozenset()
+    for family in sorted(families, key=lambda item: item != "banned_words"):
+        checks_by_family[family] = choose_family_check(family, rng, state, topic, base_text, banned)
+        if family == "banned_words":
+            banned = frozenset(word.casefold() for word in checks_by_family[family]["forbidden_words"])
+    checks = [checks_by_family[family] for family in families]
     validate_replay_checks(checks)
-    content = base_text.rstrip() + "\n\n" + requirement_text(checks, rng)
+    instructions = [rule_instruction(check, rng) for check in checks]
+    content = compose_rule_prompt(base_text, instructions, placement, rng)
     return {
         "id": f"ir-rule-{index:06d}",
         "source": "instruction-replay",
         "messages": [{"role": "user", "content": content}],
         "checks": checks,
+        "rule_free_task": base_text,
         "meta": {
             "license": "CC0-1.0",
             "dataset": "project-written-instruction-replay",
-            "revision": "1",
+            "revision": "2",
             "group": f"instruction-replay-{index:06d}",
             "source_item": f"topic-{topic}",
             "prompt_kind": "rule",
@@ -1073,6 +1225,8 @@ def generated_row(
             "topic": topic,
             "base_prompt": base_text,
             "task_index": task_index,
+            "rule_placement": placement,
+            "verse": verse,
         },
     }
 
@@ -1089,6 +1243,7 @@ def build_rule_rows(
 ) -> tuple[list[dict[str, Any]], Counter]:
     rows = []
     stats: Counter = Counter()
+    generation_state: Counter = Counter()
     assignments = family_assignments(rule_rows * 2, seed)
     assignment_index = 0
     for topic_index, task_index, base_text in topic_task_pairs(seed):
@@ -1109,7 +1264,17 @@ def build_rule_rows(
             continue
         families = assignments[assignment_index]
         assignment_index += 1
-        row = generated_row(len(rows) + 1, base_text, topic, task_index, families, seed)
+        row_index = len(rows) + 1
+        verse = row_index % VERSE_FRACTION_DENOMINATOR in set(range(VERSE_ROWS_PER_TWENTY))
+        task_text = verse_task_text(topic, seed, base_text) if verse else base_text
+        placement = "inline" if row_index % 2 == 1 else "after"
+        try:
+            row = generated_row(
+                row_index, task_text, topic, task_index, families, seed, generation_state, placement, verse
+            )
+        except ValueError:
+            stats["unsatisfiable_or_unwordable_combination_dropped"] += 1
+            continue
         full_text = str(row["messages"][0]["content"])
         full_score, _full_match = max_jaccard_for(full_text, indexed_general)
         if full_score >= JACCARD_LIMIT:
@@ -1404,6 +1569,156 @@ def prompt_counts(rows: list[dict[str, Any]]) -> dict[str, Any]:
     }
 
 
+def word_minimum_bin(check: dict[str, Any]) -> str | None:
+    if str(check.get("type")) != "length_constraints:number_words" or str(check.get("relation")) != "at least":
+        return None
+    count = int(check["num_words"])
+    if 30 <= count <= 149:
+        return "30-149"
+    if 150 <= count <= 299:
+        return "150-299"
+    if 300 <= count <= 480:
+        return "300-480"
+    return "outside-30-480"
+
+
+def prompt_distribution(rows: list[dict[str, Any]]) -> dict[str, Any]:
+    separators: Counter = Counter()
+    highlight_styles: Counter = Counter()
+    markdown_types: Counter = Counter()
+    minimum_bins: Counter = Counter()
+    word_rules = 0
+    placements: Counter = Counter()
+    banned_sources: Counter = Counter()
+    required_sources: Counter = Counter()
+    verse = 0
+    for row in rows:
+        meta = row.get("meta") or {}
+        if meta.get("prompt_kind") != "rule":
+            continue
+        placements[str(meta.get("rule_placement", "unknown"))] += 1
+        verse += int(bool(meta.get("verse")))
+        base_text = str(meta.get("base_prompt") or row["messages"][0]["content"])
+        base_key = base_text.casefold()
+        topic_vocab = {word.casefold() for word in topic_vocabulary(str(meta.get("topic") or ""))}
+        for check in row.get("checks") or []:
+            kind = str(check.get("type"))
+            if kind == "length_constraints:number_paragraphs":
+                separators[str(check.get("separator", "***"))] += 1
+            elif kind == "detectable_format:number_highlighted_sections":
+                highlight_styles[str(check.get("highlight_style", "generic"))] += 1
+            elif kind == "detectable_format:number_bullet_lists":
+                markdown_types["explicit_asterisk_bullets"] += 1
+            elif kind == "detectable_format:number_markdown_headers":
+                markdown_types["markdown_headers"] += 1
+            elif kind == "keywords:forbidden_words":
+                words = [str(word).casefold() for word in check.get("forbidden_words") or []]
+                banned_sources[
+                    str(
+                        check.get("word_source")
+                        or ("task_text" if any(word in base_key for word in words) else "topic")
+                    )
+                ] += 1
+            elif kind == "keywords:existence":
+                words = [str(word).casefold() for word in check.get("keywords") or []]
+                required_sources[
+                    str(
+                        check.get("word_source")
+                        or ("topic" if any(word in topic_vocab or word in base_key for word in words) else "off_topic")
+                    )
+                ] += 1
+            else:
+                minimum = word_minimum_bin(check)
+                if kind == "length_constraints:number_words":
+                    word_rules += 1
+                if minimum:
+                    minimum_bins[minimum] += 1
+    total_banned = sum(banned_sources.values())
+    total_required = sum(required_sources.values())
+    total_markdown = sum(markdown_types.values())
+    total_minimums = sum(minimum_bins.values())
+    return {
+        "paragraph_separators": dict(sorted(separators.items())),
+        "highlight_styles": dict(sorted(highlight_styles.items())),
+        "markdown_types": dict(sorted(markdown_types.items())),
+        "requested_word_minimum_bins": dict(sorted(minimum_bins.items())),
+        "word_rule_instances": word_rules,
+        "rule_placements": dict(sorted(placements.items())),
+        "verse_rows": verse,
+        "verse_share": verse / sum(placements.values()) if placements else 0.0,
+        "banned_word_sources": dict(sorted(banned_sources.items())),
+        "banned_task_text_share": banned_sources["task_text"] / total_banned if total_banned else 0.0,
+        "required_word_sources": dict(sorted(required_sources.items())),
+        "required_off_topic_share": required_sources["off_topic"] / total_required if total_required else 0.0,
+        "explicit_bullet_share_of_markdown": (
+            markdown_types["explicit_asterisk_bullets"] / total_markdown if total_markdown else 0.0
+        ),
+        "high_minimum_300_480_share_of_word_minimums": (
+            minimum_bins["300-480"] / total_minimums if total_minimums else 0.0
+        ),
+        "high_minimum_300_480_share_of_word_rules": minimum_bins["300-480"] / word_rules if word_rules else 0.0,
+    }
+
+
+def sample_facets(row: dict[str, Any]) -> set[str]:
+    meta = row.get("meta") or {}
+    if meta.get("prompt_kind") != "rule":
+        return set()
+    facets = {f"family:{family}" for family in meta.get("rule_families") or []}
+    facets.add(f"placement:{meta.get('rule_placement')}")
+    if meta.get("verse"):
+        facets.add("verse")
+    for check in row.get("checks") or []:
+        if str(check.get("type")) == "length_constraints:number_paragraphs":
+            facets.add(f"separator:{check.get('separator', '***')}")
+        if str(check.get("type")) == "detectable_format:number_highlighted_sections":
+            facets.add(f"highlight:{check.get('highlight_style', 'generic')}")
+    return facets
+
+
+def select_sample_rows(
+    rows: list[dict[str, Any]], count: int = 30, require_coverage: bool = True
+) -> list[dict[str, Any]]:
+    rule_rows = [row for row in rows if (row.get("meta") or {}).get("prompt_kind") == "rule"]
+    required = {f"family:{family}" for family in FAMILY_ORDER}
+    required.update({"placement:inline", "placement:after", "verse"})
+    required.update({"separator:***", "separator:blank_line", "separator:---"})
+    required.update({"highlight:single", "highlight:double"})
+    selected = []
+    selected_ids = set()
+    covered = set()
+    while len(selected) < min(count, len(rule_rows)):
+        best = None
+        best_new = -1
+        for row in rule_rows:
+            if row["id"] in selected_ids:
+                continue
+            new_count = len(sample_facets(row) - covered)
+            if new_count > best_new or best is None:
+                best = row
+                best_new = new_count
+        if best is None:
+            break
+        selected.append(best)
+        selected_ids.add(best["id"])
+        covered.update(sample_facets(best))
+        if covered >= required and len(selected) < count:
+            remaining = [row for row in rule_rows if row["id"] not in selected_ids]
+            needed = count - len(selected)
+            selected.extend(remaining[:needed])
+            break
+    if len(selected) < count:
+        selected_ids = {row["id"] for row in selected}
+        selected.extend(row for row in rows if row["id"] not in selected_ids)
+        selected = selected[:count]
+    missing = sorted(required - covered)
+    if require_coverage and missing:
+        raise RuntimeError(f"30-row sample cannot cover required facets: {missing}")
+    if len(selected) != count:
+        raise RuntimeError(f"sample has {len(selected)} rows, expected {count}")
+    return selected
+
+
 def build_prompt_file(
     general_check_path: Path,
     output_dir: Path,
@@ -1430,16 +1745,31 @@ def build_prompt_file(
     report_path = output_dir / "overlap-report.json"
     write_json(report_path, report)
     sample_path = output_dir / "prompt-sample-30.jsonl"
-    write_jsonl(sample_path, rows[:30])
+    write_jsonl(sample_path, select_sample_rows(rows, require_coverage=rule_rows >= 100))
+    satisfiability = scan_prompt_rows(rows)
+    satisfiability_path = output_dir / "satisfiability-report.json"
+    write_json(satisfiability_path, satisfiability)
+    if satisfiability["failed_rows"]:
+        raise RuntimeError(f"mechanical satisfiability scan failed for {satisfiability['failed_rows']} rule rows")
     manifest = {
         "schema": 1,
         "seed": seed,
         "requested": {"rule_rows": rule_rows, "plain_rows": len(plain)},
-        "counts": {**prompt_counts(rows), **dict(sorted(selection_stats.items()))},
+        "counts": {
+            **prompt_counts(rows),
+            **dict(sorted(selection_stats.items())),
+            "distribution": prompt_distribution(rows),
+        },
         "general_check": {
             "path": str(general_check_path),
             "rows": len(general_rows),
             "sha256": sha256_file(general_check_path),
+        },
+        "satisfiability": {
+            "path": str(satisfiability_path),
+            "sha256": sha256_file(satisfiability_path),
+            "rule_rows": satisfiability["rule_rows"],
+            "passing_rows": satisfiability["passing_rows"],
         },
         "decontamination": {
             "path": str(report_path),

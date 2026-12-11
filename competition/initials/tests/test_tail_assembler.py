@@ -3,12 +3,29 @@ import unittest
 from pathlib import Path
 
 from competition.initials.data.tail_assembler import (
+    BASE_MODEL,
+    BASE_REVISION,
     assemble_tail,
+    existing_replay_partitions,
+    general_prompt_tokens,
     readback_layout,
+    typing_rows,
     validate_layout,
     verified_replay_rows,
 )
-from competition.initials.evaluation.jsonl import read_jsonl, write_jsonl
+from competition.initials.evaluation.jsonl import (
+    canonical_json,
+    read_jsonl,
+    sha256_file,
+    sha256_text,
+    write_json,
+    write_jsonl,
+)
+
+
+class SmallRenderer:
+    def count(self, messages):
+        return 20
 
 
 def typing_row(index):
@@ -79,10 +96,48 @@ class TailAssemblerTest(unittest.TestCase):
         existing += [existing_row(10 + index, 20) for index in range(4)]
         existing.append(loop_row(99))
         write_jsonl(existing_path, existing)
-        return typing_path, verified_path, existing_path, updates
+        verified_rows = read_jsonl(verified_path)
+        prompts = []
+        for row in verified_rows:
+            prompt = {
+                "id": row["id"],
+                "source": "instruction-replay",
+                "messages": [row["messages"][0]],
+                "meta": {"prompt_kind": row["meta"]["prompt_kind"]},
+            }
+            prompts.append(prompt)
+            row["meta"]["prompt_sha256"] = sha256_text(canonical_json(prompt))
+        write_jsonl(verified_path, verified_rows)
+        prompts_path = root / "prompts.jsonl"
+        write_jsonl(prompts_path, prompts)
+        drops_path = root / "drops.jsonl"
+        write_jsonl(drops_path, [])
+        manifest_path = root / "answers.manifest.json"
+        write_json(
+            manifest_path,
+            {
+                "schema": 1,
+                "model": BASE_MODEL,
+                "model_revision": BASE_REVISION,
+                "input": {"path": str(prompts_path), "rows": len(prompts), "sha256": sha256_file(prompts_path)},
+                "outputs": {
+                    "answers": {
+                        "path": str(verified_path),
+                        "rows": len(verified_rows),
+                        "sha256": sha256_file(verified_path),
+                    },
+                    "dropped": {"path": str(drops_path), "rows": 0, "sha256": sha256_file(drops_path)},
+                },
+            },
+        )
+        general_path = root / "general.jsonl"
+        write_jsonl(general_path, [{"id": "g1", "prompt": "unrelated evaluation text about zinc"}])
+        return typing_path, verified_path, existing_path, updates, manifest_path, general_path, prompts_path
 
     def assemble_small(self, root: Path):
-        typing_path, verified_path, existing_path, updates = self.write_fixture(root)
+        typing_path, verified_path, existing_path, updates, answer_manifest, general_path, _prompts = (
+            self.write_fixture(root)
+        )
         return assemble_tail(
             typing_path,
             verified_path,
@@ -97,6 +152,10 @@ class TailAssemblerTest(unittest.TestCase):
             rule_cap=2,
             plain_cap=2,
             long_replay_rows=1,
+            answer_manifest_path=answer_manifest,
+            general_check_path=general_path,
+            expected_prompt_sha256=sha256_file(_prompts),
+            renderer=SmallRenderer(),
         )
 
     def test_counts_layout_and_readback_order(self):
@@ -158,7 +217,7 @@ class TailAssemblerTest(unittest.TestCase):
             looping["messages"][-1]["content"] = " ".join(["lantern"] * 24)
             plain = verified_row(0, "letter-list")
             write_jsonl(path, [passing, failing, looping, plain])
-            rows, stats = verified_replay_rows(path, rule_cap=10, plain_cap=10, seed=42)
+            rows, stats = verified_replay_rows(path, rule_cap=10, plain_cap=10, seed=42, renderer=SmallRenderer())
             self.assertEqual([passing["id"], plain["id"]], [row["id"] for row in rows])
             self.assertEqual(1, stats["rule_candidates"])
             self.assertEqual(1, stats["plain_candidates"])
@@ -169,6 +228,65 @@ class TailAssemblerTest(unittest.TestCase):
         rows = []
         with self.assertRaises(ValueError):
             readback_layout(rows + [{"id": "x", "messages": [], "meta": {}}])
+
+    def test_existing_replay_removes_any_turn_loops_and_general_overlap(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            existing_path = root / "existing.jsonl"
+            multi = existing_row(1, 40)
+            multi["messages"] = [
+                {"role": "user", "content": "first question"},
+                {"role": "assistant", "content": " ".join(["loop"] * 30)},
+                {"role": "user", "content": "follow up"},
+                {"role": "assistant", "content": "clean final answer"},
+            ]
+            overlap = existing_row(2, 40)
+            overlap["messages"][0]["content"] = "alpha beta gamma delta"
+            clean = existing_row(3, 40)
+            write_jsonl(existing_path, [multi, overlap, clean])
+            general = general_prompt_tokens([{"id": "g", "prompt": "alpha beta gamma delta"}])
+            long_rows, ordinary_rows, review, stats = existing_replay_partitions(
+                existing_path, 42, general, SmallRenderer()
+            )
+            self.assertEqual([clean["id"]], [row["id"] for row in ordinary_rows])
+            self.assertEqual(1, stats["degenerate_loop_removed"])
+            self.assertEqual(1, stats["nonfinal_loop_rows_removed"])
+            self.assertEqual(1, stats["general_check_overlap_rows_removed"])
+            self.assertEqual(1, stats["eligible_rows"])
+            self.assertEqual(2, len(review))
+
+    def test_overlength_typing_rows_are_removed_before_deterministic_selection(self):
+        class OverRenderer:
+            def count(self, messages):
+                return 1100 if "overlong" in messages[-1]["content"] else 20
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            typing_path = root / "typing.jsonl"
+            rows = [typing_row(index) for index in range(43)]
+            rows[0]["messages"][-1]["content"] = "overlong"
+            write_jsonl(typing_path, rows)
+            selected, stats = typing_rows(typing_path, 42, 42, OverRenderer())
+            self.assertEqual(42, len(selected))
+            self.assertNotIn(rows[0]["id"], {row["id"] for row in selected})
+            self.assertEqual(1, stats["typing_over1024_dropped"])
+            self.assertEqual(42, stats["candidates"])
+
+    def test_binding_rule_rows_are_selected_before_nonbinding_rows(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "verified.jsonl"
+            rows = []
+            for index, binding in enumerate((False, False, True)):
+                row = verified_row(index, "rule")
+                row["meta"]["rule_binding"] = binding
+                rows.append(row)
+            write_jsonl(path, rows)
+            selected, stats = verified_replay_rows(path, rule_cap=2, plain_cap=0, seed=42, renderer=SmallRenderer())
+            ids = {row["id"] for row in selected if row["meta"]["prompt_kind"] == "rule"}
+            self.assertIn(rows[2]["id"], ids)
+            self.assertEqual(1, stats["rule_binding_selected"])
+            self.assertEqual(2, stats["rule_nonbinding_candidates"])
+            self.assertEqual(0.5, stats["rule_binding_share"])
 
 
 if __name__ == "__main__":

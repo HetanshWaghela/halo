@@ -8,6 +8,7 @@ from unittest.mock import patch
 from competition.initials.data.distill_prompts import OverlapCheck
 from competition.initials.data.general import normalized_key
 from competition.initials.data.instruction_replay import (
+    AFTER_RULE_FRAMINGS,
     LETTER_ROWS,
     PLAIN_ROWS,
     acronym_texts,
@@ -16,11 +17,16 @@ from competition.initials.data.instruction_replay import (
     longform_check,
     plain_prompt_rows,
     prompt_kind,
+    rule_instruction,
+    select_sample_rows,
     select_targeted,
     synthetic_letter_items,
     target_row,
     target_rows,
 )
+from competition.initials.data.instruction_satisfiability import scan_prompt_rows
+from competition.initials.data.instruction_vocab import OFFTOPIC_REQUIRED_WORDS
+from competition.initials.data.noise import stable_rng
 from competition.initials.data.rule_family_split import split_general_check
 from competition.initials.evaluation.constraints import check_constraint
 from competition.initials.evaluation.jsonl import read_jsonl
@@ -186,7 +192,24 @@ class InstructionReplayGeneratorTest(unittest.TestCase):
                     self.assertIn(check["type"], TRAIN_TYPE_FAMILY)
                     self.assertNotIn(check["type"], HELDOUT_TYPE_FAMILY)
                     if check["type"] == "length_constraints:number_paragraphs":
-                        self.assertEqual("blank_line", check.get("separator"))
+                        self.assertIn(check.get("separator"), {"***", "blank_line", "---"})
+                    if check["type"] == "detectable_format:number_bullet_lists":
+                        self.assertEqual("*", check.get("bullet_marker"))
+                        self.assertGreaterEqual(int(check["num_bullets"]), 1)
+                        self.assertLessEqual(int(check["num_bullets"]), 10)
+                    if check["type"] == "detectable_format:number_highlighted_sections":
+                        self.assertIn(check.get("highlight_style"), {"single", "double"})
+                        self.assertGreaterEqual(int(check["num_highlights"]), 1)
+                        self.assertLessEqual(int(check["num_highlights"]), 10)
+                    if check["type"] == "length_constraints:number_words":
+                        self.assertGreaterEqual(int(check["num_words"]), 30)
+                        self.assertLessEqual(int(check["num_words"]), 480)
+            for row in rule_rows:
+                self.assertIsInstance(row.get("rule_free_task"), str)
+                self.assertIn(row["meta"]["rule_placement"], {"inline", "after"})
+                text = row["messages"][0]["content"]
+                self.assertNotIn("1 phrases", text)
+                self.assertNotIn("1 separate phrases", text)
             kinds = Counter(row["meta"]["prompt_kind"] for row in rows)
             self.assertEqual(PLAIN_ROWS, kinds["letter-list"] + kinds["acronym"] + kinds["spelling"])
             self.assertEqual(LETTER_ROWS, kinds["letter-list"])
@@ -211,6 +234,120 @@ class InstructionReplayGeneratorTest(unittest.TestCase):
             self.assertEqual(10 + PLAIN_ROWS, report["counts"]["generated_rows"])
             sample = read_jsonl(Path(directory) / "prompt-sample-30.jsonl")
             self.assertEqual(30, len(sample))
+
+    def test_rule_framings_case_and_vocabularies_meet_round_ten_decisions(self):
+        self.assertGreaterEqual(len(set(AFTER_RULE_FRAMINGS)), 20)
+        self.assertGreaterEqual(len(OFFTOPIC_REQUIRED_WORDS), 300)
+        rng = stable_rng(42, "wording-test")
+        lower = rule_instruction({"type": "change_case:english_lowercase"}, rng)
+        upper = rule_instruction({"type": "change_case:english_capital"}, rng)
+        self.assertFalse(lower.islower())
+        self.assertFalse(upper.isupper())
+        self.assertTrue(lower[0].isupper())
+        self.assertTrue(upper[0].isupper())
+
+    def test_mechanical_scan_passes_hard_generated_combinations(self):
+        combinations = []
+        for separator in ("***", "blank_line", "---"):
+            combinations.append(
+                [
+                    {"type": "length_constraints:number_paragraphs", "num_paragraphs": 3, "separator": separator},
+                    {"type": "length_constraints:number_words", "relation": "at least", "num_words": 320},
+                ]
+            )
+        combinations.extend(
+            [
+                [
+                    {"type": "detectable_format:number_bullet_lists", "num_bullets": 2, "bullet_marker": "*"},
+                    {"type": "startend:quotation"},
+                ],
+                [
+                    {"type": "detectable_format:number_markdown_headers", "num_headers": 2},
+                    {"type": "startend:quotation"},
+                ],
+                [
+                    {
+                        "type": "detectable_format:number_highlighted_sections",
+                        "num_highlights": 3,
+                        "highlight_style": "double",
+                    },
+                    {"type": "change_case:english_lowercase"},
+                ],
+            ]
+        )
+        rows = []
+        for index, checks in enumerate(combinations):
+            rows.append(
+                {
+                    "id": f"hard-{index}",
+                    "messages": [{"role": "user", "content": "task"}],
+                    "checks": checks,
+                    "meta": {"prompt_kind": "rule"},
+                }
+            )
+        report = scan_prompt_rows(rows)
+        self.assertEqual(len(rows), report["passing_rows"])
+        self.assertEqual([], report["failures"])
+
+    def test_sample_selector_covers_every_required_facet(self):
+        families = [
+            "blank_paragraphs",
+            "markdown_bullets",
+            "highlights",
+            "lowercase",
+            "capitals",
+            "word_count",
+            "quotation",
+            "banned_words",
+            "required_words",
+        ]
+        rows = []
+        for index in range(30):
+            family = families[index % len(families)]
+            check = {"type": "startend:quotation"}
+            if family == "blank_paragraphs":
+                check = {
+                    "type": "length_constraints:number_paragraphs",
+                    "num_paragraphs": 2,
+                    "separator": "***" if index == 0 else ("blank_line" if index == 9 else "---"),
+                }
+            elif family == "highlights":
+                check = {
+                    "type": "detectable_format:number_highlighted_sections",
+                    "num_highlights": 1,
+                    "highlight_style": ("single", "double")[index % 2],
+                }
+            elif family == "markdown_bullets":
+                check = {"type": "detectable_format:number_bullet_lists", "num_bullets": 1, "bullet_marker": "*"}
+            elif family == "lowercase":
+                check = {"type": "change_case:english_lowercase"}
+            elif family == "capitals":
+                check = {"type": "change_case:english_capital"}
+            elif family == "word_count":
+                check = {"type": "length_constraints:number_words", "relation": "at least", "num_words": 30}
+            elif family == "banned_words":
+                check = {"type": "keywords:forbidden_words", "forbidden_words": ["topic"]}
+            elif family == "required_words":
+                check = {"type": "keywords:existence", "keywords": ["knot"]}
+            rows.append(
+                {
+                    "id": f"row-{index}",
+                    "messages": [{"role": "user", "content": "task"}],
+                    "checks": [check],
+                    "meta": {
+                        "prompt_kind": "rule",
+                        "rule_families": [family],
+                        "rule_placement": "inline" if index % 2 else "after",
+                        "verse": index == 0,
+                    },
+                }
+            )
+        sample = select_sample_rows(rows)
+        self.assertEqual(30, len(sample))
+        covered = set()
+        for row in sample:
+            covered.update(row["meta"]["rule_families"])
+        self.assertEqual(set(families), covered)
 
 
 if __name__ == "__main__":

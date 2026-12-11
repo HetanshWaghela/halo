@@ -71,8 +71,10 @@ def replay_prompts_command(output_dir: Path) -> list[str]:
     ]
 
 
-def replay_answers_command(input_path: Path, output_dir: Path, endpoint: str) -> list[str]:
-    return [
+def replay_answers_command(
+    input_path: Path, output_dir: Path, endpoint: str, expected_prompt_sha256: str = ""
+) -> list[str]:
+    command = [
         "python",
         "-m",
         "competition.initials.scripts.replay_base_answers",
@@ -93,10 +95,15 @@ def replay_answers_command(input_path: Path, output_dir: Path, endpoint: str) ->
         "--batch-size",
         "256",
     ]
+    if expected_prompt_sha256:
+        command.extend(["--expected-input-sha256", expected_prompt_sha256])
+    return command
 
 
 @app.function(image=modal_serve.image, gpu="H100", volumes={"/mnt/halo": modal_serve.volume}, timeout=90 * 60)
-def generate_replay_answers(run_name: str, commit: str, digest: str, max_items: int = 0) -> dict[str, Any]:
+def generate_replay_answers(
+    run_name: str, commit: str, digest: str, max_items: int = 0, prompt_sha256: str = ""
+) -> dict[str, Any]:
     start = time.time()
     for subdir in ("hf", "tmp", "billing"):
         (VOLUME_ROOT / subdir).mkdir(parents=True, exist_ok=True)
@@ -107,6 +114,8 @@ def generate_replay_answers(run_name: str, commit: str, digest: str, max_items: 
     print(f"commit={commit}", flush=True)
     print(f"serve_image_digest={digest}", flush=True)
     print(f"results={output_dir}", flush=True)
+    if not prompt_sha256:
+        raise ValueError("prompt_sha256 is required; rebuild locally, pin the artifact hash, and pass it explicitly")
     try:
         modal_serve.ensure_data_python(output_dir / "setup")
         tokenizer_info = ensure_tokenizer_files()
@@ -116,8 +125,15 @@ def generate_replay_answers(run_name: str, commit: str, digest: str, max_items: 
             "instruction replay prompt build",
         )
         input_path = output_dir / "instruction-replay-prompts.jsonl"
+        rebuilt_sha256 = sha256_file(input_path)
+        if rebuilt_sha256 != prompt_sha256:
+            raise ValueError(
+                f"rebuilt prompt sha256 mismatch: expected {prompt_sha256}, got {rebuilt_sha256}; "
+                "refusing to start the server"
+            )
+        print(f"prompt_sha256={rebuilt_sha256}", flush=True)
         with modal_serve.vllm_server([], output_dir / "vllm.server.log") as endpoint:
-            answer_command = replay_answers_command(input_path, output_dir, endpoint)
+            answer_command = replay_answers_command(input_path, output_dir, endpoint, prompt_sha256)
             if max_items:
                 answer_command.extend(["--max-items", str(max_items)])
             modal_serve.require_success(
@@ -133,6 +149,7 @@ def generate_replay_answers(run_name: str, commit: str, digest: str, max_items: 
             "commit": commit,
             "image_digest": digest,
             "seed": 42,
+            "prompt_sha256": prompt_sha256,
             "output_dir": str(output_dir),
             "tokenizer_files": tokenizer_info,
             "manifest": manifest,
@@ -157,9 +174,9 @@ def generate_replay_answers(run_name: str, commit: str, digest: str, max_items: 
 
 
 @app.local_entrypoint()
-def main(run_name: str = "friday-replay-base", max_items: int = 0) -> None:
+def main(run_name: str = "friday-replay-base", max_items: int = 0, prompt_sha256: str = "") -> None:
     document = generate_replay_answers.remote(
-        run_name, modal_serve.repo_commit(), modal_serve.image_digest(), max_items
+        run_name, modal_serve.repo_commit(), modal_serve.image_digest(), max_items, prompt_sha256
     )
     counts = document["manifest"]["counts"]
     print(f"rows={counts['rows']} dropped={counts['dropped']} yield={counts['row_yield']:.3f}")

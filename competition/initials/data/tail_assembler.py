@@ -2,13 +2,24 @@
 
 import argparse
 import heapq
+import json
+import unicodedata
 from collections import Counter
 from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
 from competition.initials.data.noise import stable_int
-from competition.initials.evaluation.jsonl import iter_jsonl, read_jsonl, sha256_file, write_json, write_jsonl
+from competition.initials.evaluation.jsonl import (
+    canonical_json,
+    iter_jsonl,
+    read_jsonl,
+    sha256_file,
+    sha256_text,
+    write_json,
+    write_jsonl,
+)
+from competition.initials.evaluation.rendering import RenderedLength
 from competition.initials.evaluation.rule_verifiers import repeated_ngram, rule_answer_passes, word_tokens
 
 SEED = 42
@@ -21,7 +32,13 @@ RULE_CAP = 1_300
 PLAIN_CAP = 128
 LONG_REPLAY_ROWS = 256
 LONG_REPLAY_WORDS = 400
+MAX_RENDERED_TOKENS = 1_024
+JACCARD_LIMIT = 0.5
 PLAIN_KINDS = {"letter-list", "acronym", "spelling"}
+BASE_MODEL = "nvidia/NVIDIA-Nemotron-3.5-Bolt-E2B-BF16"
+BASE_REVISION = "a72c56a64fbff24246ca8ffb44e7e445c1d08631"
+PINNED_TYPING_SHA256 = "e842424e70adaba81b4aeb2be75be0567729726f2fde941befb0b1cc17a99ee5"
+PINNED_EXISTING_REPLAY_SHA256 = "af40d15af19bb5617cd05d499eabdfa25990bdae9564b2520d4631c2eaab1232"
 
 
 def row_id(row: dict[str, Any], source: Path) -> str:
@@ -31,14 +48,66 @@ def row_id(row: dict[str, Any], source: Path) -> str:
     return value
 
 
-def final_assistant_text(row: dict[str, Any]) -> str:
+def prompt_row_hash(prompt: dict[str, Any]) -> str:
+    return sha256_text(canonical_json(prompt))
+
+
+def assistant_texts(row: dict[str, Any]) -> list[str]:
     messages = row.get("messages")
-    if not isinstance(messages, list) or not messages:
-        return ""
-    final = messages[-1]
-    if not isinstance(final, dict) or final.get("role") != "assistant":
-        return ""
-    return str(final.get("content") or "")
+    if not isinstance(messages, list):
+        return []
+    return [
+        str(message.get("content") or "")
+        for message in messages
+        if isinstance(message, dict) and message.get("role") == "assistant"
+    ]
+
+
+def user_texts(row: dict[str, Any]) -> list[str]:
+    messages = row.get("messages")
+    if not isinstance(messages, list):
+        return []
+    return [
+        str(message.get("content") or "")
+        for message in messages
+        if isinstance(message, dict) and message.get("role") == "user"
+    ]
+
+
+def final_assistant_text(row: dict[str, Any]) -> str:
+    texts = assistant_texts(row)
+    return texts[-1] if texts else ""
+
+
+def normalized_key(text: str) -> str:
+    chars = []
+    for char in unicodedata.normalize("NFC", text).casefold():
+        category = unicodedata.category(char)
+        chars.append(" " if category.startswith(("P", "S")) else char)
+    return " ".join("".join(chars).split())
+
+
+def token_set(text: str) -> frozenset[str]:
+    return frozenset(normalized_key(text).split())
+
+
+def jaccard(left: frozenset[str], right: frozenset[str]) -> float:
+    union = left | right
+    return len(left & right) / len(union) if union else 0.0
+
+
+def general_prompt_tokens(rows: list[dict[str, Any]]) -> dict[str, frozenset[str]]:
+    tokens = {}
+    for index, row in enumerate(rows, 1):
+        text = row.get("prompt")
+        if not isinstance(text, str) or not text:
+            messages = row.get("messages")
+            if isinstance(messages, list) and messages and isinstance(messages[0], dict):
+                text = messages[0].get("content")
+        if not isinstance(text, str) or not text:
+            raise ValueError(f"general-check row {index} has no prompt text")
+        tokens[str(row.get("id") or f"row-{index}")] = token_set(text)
+    return tokens
 
 
 def row_class(row: dict[str, Any]) -> str:
@@ -57,6 +126,33 @@ def typing_candidate(row: dict[str, Any]) -> bool:
     messages = row.get("messages") or []
     first_user = next((str(message.get("content", "")) for message in messages if message.get("role") == "user"), "")
     return bool(meta.get("split") == "train" and meta.get("letters") and "Letters:" in first_user)
+
+
+def rendered_length(row: dict[str, Any], renderer: Any, source: Path) -> int:
+    try:
+        actual = int(renderer.count(row["messages"]))
+    except (KeyError, TypeError, ValueError) as error:
+        raise ValueError(f"{source}: cannot render {row_id(row, source)}") from error
+    recorded = (row.get("meta") or {}).get("rendered_tokens")
+    if isinstance(recorded, int) and not isinstance(recorded, bool) and recorded != actual:
+        raise ValueError(
+            f"{source}: {row_id(row, source)} records {recorded} rendered tokens but the pinned renderer gives {actual}"
+        )
+    return actual
+
+
+def length_filtered(rows: Iterator[dict[str, Any]], renderer: Any, source: Path, stats: Counter, prefix: str):
+    for row in rows:
+        stats[f"{prefix}_rendered_candidates"] += 1
+        try:
+            rendered = rendered_length(row, renderer, source)
+        except ValueError:
+            stats[f"{prefix}_render_errors"] += 1
+            raise
+        if rendered > MAX_RENDERED_TOKENS:
+            stats[f"{prefix}_over1024_dropped"] += 1
+            continue
+        yield row
 
 
 def select_deterministic(
@@ -85,16 +181,97 @@ def select_deterministic(
     return [row for _key, _row_id, row in ordered], candidates
 
 
-def typing_rows(path: Path, count: int, seed: int) -> tuple[list[dict[str, Any]], dict[str, int]]:
-    selected, candidates = select_deterministic(
-        (row for row in iter_jsonl(path) if typing_candidate(row)), count, seed, "typing", path
+def typing_rows(path: Path, count: int, seed: int, renderer: Any) -> tuple[list[dict[str, Any]], dict[str, int]]:
+    stats: Counter = Counter()
+    candidates = (row for row in iter_jsonl(path) if typing_candidate(row))
+    selected, filtered_candidates = select_deterministic(
+        length_filtered(candidates, renderer, path, stats, "typing"), count, seed, "typing", path
     )
-    return selected, {"candidates": candidates, "selected": len(selected)}
+    return selected, {
+        **dict(sorted(stats.items())),
+        "candidates": filtered_candidates,
+        "selected": len(selected),
+    }
+
+
+def validate_answer_manifest(
+    manifest_path: Path,
+    answers_path: Path,
+    expected_prompt_sha256: str,
+    expected_rows: int | None = None,
+    expected_answer_sha256: str | None = None,
+) -> dict[str, Any]:
+    if not manifest_path.is_file():
+        raise ValueError(f"answer manifest does not exist: {manifest_path}")
+    document = json.loads(manifest_path.read_text(encoding="utf-8"))
+    if document.get("schema") != 1:
+        raise ValueError("answer manifest schema is not 1")
+    if document.get("model") != BASE_MODEL or document.get("model_revision") != BASE_REVISION:
+        raise ValueError("answer manifest is not for the pinned base model and revision")
+    input_info = document.get("input") or {}
+    if input_info.get("sha256") != expected_prompt_sha256:
+        raise ValueError(
+            f"answer manifest prompt sha256 {input_info.get('sha256')} does not match expected {expected_prompt_sha256}"
+        )
+    outputs = document.get("outputs") or {}
+    answer_info = outputs.get("answers") or {}
+    drop_info = outputs.get("dropped") or {}
+    answer_hash = sha256_file(answers_path)
+    if answer_info.get("sha256") != answer_hash:
+        raise ValueError("answer manifest answer sha256 does not match the answer file")
+    if expected_answer_sha256 is not None and answer_hash != expected_answer_sha256:
+        raise ValueError("answer file sha256 does not match the caller-pinned answer hash")
+    drop_path = Path(str(drop_info.get("path") or ""))
+    if not drop_path.is_file():
+        raise ValueError(f"answer drop file does not exist: {drop_path}")
+    drop_hash = sha256_file(drop_path)
+    if drop_info.get("sha256") != drop_hash:
+        raise ValueError("answer manifest drop sha256 does not match the drop file")
+    answers = read_jsonl(answers_path)
+    drops = read_jsonl(drop_path)
+    if answer_info.get("rows") != len(answers) or drop_info.get("rows") != len(drops):
+        raise ValueError("answer manifest row counts do not match its output files")
+    input_rows = int(input_info.get("rows") or 0)
+    if input_rows != len(answers) + len(drops):
+        raise ValueError("answer rows plus drop rows do not equal the prompt row count")
+    if expected_rows is not None and input_rows != expected_rows:
+        raise ValueError(f"answer manifest covers {input_rows} prompts, expected {expected_rows}")
+    return {
+        "manifest_path": str(manifest_path),
+        "manifest_sha256": sha256_file(manifest_path),
+        "answers_sha256": answer_hash,
+        "drops_sha256": drop_hash,
+        "drops_path": str(drop_path),
+        "input_rows": input_rows,
+        "answer_rows": len(answers),
+        "drop_rows": len(drops),
+        "prompt_path": str(input_info.get("path") or ""),
+    }
+
+
+def validate_answer_rows_match_prompts(
+    answers: list[dict[str, Any]], drops: list[dict[str, Any]], prompts_path: Path
+) -> None:
+    prompts = {str(row["id"]): row for row in read_jsonl(prompts_path)}
+    for collection, source in ((answers, Path("answers")), (drops, Path("drops"))):
+        for index, row in enumerate(collection, 1):
+            rid = row_id(row, source)
+            prompt = prompts.get(rid)
+            if prompt is None:
+                raise ValueError(f"{source}:{index}: {rid!r} is absent from the pinned prompt file")
+            expected_hash = prompt_row_hash(prompt)
+            recorded = str((row.get("meta") or {}).get("prompt_sha256") or row.get("prompt_sha256") or "")
+            if recorded != expected_hash:
+                raise ValueError(f"{source}:{index}: {rid!r} has a prompt-hash mismatch")
+            if source.name == "answers":
+                messages = row.get("messages") or []
+                if not messages or messages[0].get("content") != prompt["messages"][0]["content"]:
+                    raise ValueError(f"{source}:{index}: {rid!r} user text differs from the pinned prompt")
 
 
 def verified_replay_rows(
-    path: Path, rule_cap: int, plain_cap: int, seed: int
-) -> tuple[list[dict[str, Any]], dict[str, int]]:
+    path: Path, rule_cap: int, plain_cap: int, seed: int, renderer: Any
+) -> tuple[list[dict[str, Any]], dict[str, int | float]]:
     rows = read_jsonl(path)
     rule = []
     plain = []
@@ -110,9 +287,9 @@ def verified_replay_rows(
         if repeated_ngram(answer, 8, 3) is not None:
             stats["repeated_8gram_dropped"] += 1
             continue
-        rendered_tokens = meta.get("rendered_tokens")
-        if isinstance(rendered_tokens, int) and not isinstance(rendered_tokens, bool) and rendered_tokens > 1024:
-            stats["over_max_rendered_tokens_dropped"] += 1
+        rendered = rendered_length(row, renderer, path)
+        if rendered > MAX_RENDERED_TOKENS:
+            stats["over1024_dropped"] += 1
             continue
         if kind == "rule":
             checks = meta.get("checks")
@@ -132,27 +309,55 @@ def verified_replay_rows(
             plain.append(row)
         else:
             stats["unknown_kind_dropped"] += 1
-    rule.sort(key=lambda row: (stable_int(seed, "tail-rule-order", row_id(row, path)), row_id(row, path)))
+    binding_rows = [row for row in rule if (row.get("meta") or {}).get("rule_binding") is True]
+    nonbinding_rows = [row for row in rule if (row.get("meta") or {}).get("rule_binding") is not True]
+    binding_rows.sort(key=lambda row: (stable_int(seed, "tail-rule-order", row_id(row, path)), row_id(row, path)))
+    nonbinding_rows.sort(key=lambda row: (stable_int(seed, "tail-rule-order", row_id(row, path)), row_id(row, path)))
+    ordered_rule = [*binding_rows, *nonbinding_rows]
     plain.sort(key=lambda row: (stable_int(seed, "tail-plain-order", row_id(row, path)), row_id(row, path)))
-    selected_rule = rule[:rule_cap]
+    selected_rule = ordered_rule[:rule_cap]
     selected_plain = plain[:plain_cap]
+    binding_selected = sum((row.get("meta") or {}).get("rule_binding") is True for row in selected_rule)
     return [*selected_rule, *selected_plain], {
         **dict(sorted(stats.items())),
         "rule_candidates": len(rule),
+        "rule_binding_candidates": len(binding_rows),
+        "rule_nonbinding_candidates": len(nonbinding_rows),
         "rule_selected": len(selected_rule),
+        "rule_binding_selected": binding_selected,
+        "rule_binding_share": binding_selected / len(selected_rule) if selected_rule else 0.0,
         "plain_candidates": len(plain),
         "plain_selected": len(selected_plain),
     }
 
 
+def general_overlap_hit(
+    row: dict[str, Any], general_tokens: dict[str, frozenset[str]]
+) -> tuple[dict[str, Any], float] | tuple[None, float]:
+    best = 0.0
+    best_hit = None
+    rid = str(row.get("id"))
+    for turn_index, text in enumerate(user_texts(row)):
+        tokens = token_set(text)
+        for general_id, general in general_tokens.items():
+            score = jaccard(tokens, general)
+            if score > best:
+                best = score
+            if score >= JACCARD_LIMIT and best_hit is None:
+                best_hit = {"id": rid, "general_id": general_id, "jaccard": score, "user_turn": turn_index}
+    return best_hit, best
+
+
 def existing_replay_partitions(
-    path: Path, seed: int
-) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]], dict[str, int]]:
+    path: Path, seed: int, general_tokens: dict[str, frozenset[str]], renderer: Any
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]], dict[str, int | float]]:
     long_rows = []
     ordinary_rows = []
     loop_review = []
+    overlap_review = []
     stats: Counter = Counter()
     seen = set()
+    maximum_jaccard = 0.0
     for row in iter_jsonl(path):
         stats["rows"] += 1
         key_base = row_id(row, path)
@@ -160,7 +365,8 @@ def existing_replay_partitions(
             raise ValueError(f"duplicate row id {key_base!r} in {path}")
         seen.add(key_base)
         meta = row.get("meta") or {}
-        answer = final_assistant_text(row)
+        answers = assistant_texts(row)
+        answer = answers[-1] if answers else ""
         if not (
             meta.get("split") == "train"
             and meta.get("panel") == "general"
@@ -169,21 +375,36 @@ def existing_replay_partitions(
         ):
             stats["not_general_replay"] += 1
             continue
-        repeated = repeated_ngram(answer, 8, 3)
-        if repeated is not None:
-            gram, occurrences = repeated
+        looped_positions = [index for index, text in enumerate(answers) if repeated_ngram(text, 8, 3) is not None]
+        if looped_positions:
             stats["degenerate_loop_removed"] += 1
+            if looped_positions != [len(answers) - 1]:
+                stats["nonfinal_loop_rows_removed"] += 1
+            final_repeated = repeated_ngram(answers[-1], 8, 3)
+            gram, occurrences = final_repeated or ((), 0)
             loop_review.append(
                 {
                     "id": key_base,
+                    "looped_assistant_turns": looped_positions,
                     "answer_words": len(word_tokens(answer)),
                     "repeated_8gram": " ".join(gram),
                     "occurrences": occurrences,
                     "excerpt": answer[-360:],
-                    "reason": "word-level 8-gram repeated at least 3 times",
+                    "reason": "word-level 8-gram repeated at least 3 times in an assistant turn",
                 }
             )
             continue
+        hit, best = general_overlap_hit(row, general_tokens)
+        maximum_jaccard = max(maximum_jaccard, best)
+        if hit is not None:
+            stats["general_check_overlap_rows_removed"] += 1
+            overlap_review.append(hit)
+            continue
+        rendered = rendered_length(row, renderer, path)
+        if rendered > MAX_RENDERED_TOKENS:
+            stats["over1024_dropped"] += 1
+            continue
+        stats["eligible_rows"] += 1
         words = len(word_tokens(answer))
         item = (stable_int(seed, "tail-existing-order", key_base), key_base, row)
         if words >= LONG_REPLAY_WORDS:
@@ -194,10 +415,12 @@ def existing_replay_partitions(
             stats["ordinary_candidates"] += 1
     long_rows.sort()
     ordinary_rows.sort()
+    stats["max_existing_jaccard"] = maximum_jaccard
+    stats["overlap_review_rows"] = len(overlap_review)
     return (
         [row for _key, _row_id, row in long_rows],
         [row for _key, _row_id, row in ordinary_rows],
-        loop_review,
+        [*loop_review, *overlap_review],
         dict(stats),
     )
 
@@ -305,6 +528,13 @@ def validate_layout(
     }
 
 
+def require_input_hash(path: Path, expected: str | None, label: str) -> str:
+    actual = sha256_file(path)
+    if expected is not None and actual != expected:
+        raise ValueError(f"{label} sha256 mismatch: expected {expected}, got {actual}")
+    return actual
+
+
 def assemble_tail(
     typing_path: Path,
     verified_path: Path,
@@ -319,13 +549,38 @@ def assemble_tail(
     rule_cap: int = RULE_CAP,
     plain_cap: int = PLAIN_CAP,
     long_replay_rows: int = LONG_REPLAY_ROWS,
+    answer_manifest_path: Path | None = None,
+    general_check_path: Path | None = None,
+    expected_prompt_sha256: str | None = None,
+    tokenizer_dir: Path | None = None,
+    renderer: Any = None,
+    expected_typing_sha256: str | None = None,
+    expected_existing_replay_sha256: str | None = None,
+    expected_answer_rows: int | None = None,
 ) -> dict[str, Any]:
+    if answer_manifest_path is None or general_check_path is None or expected_prompt_sha256 is None:
+        raise ValueError("answer manifest, general check and expected prompt sha256 are required")
+    if renderer is None:
+        if tokenizer_dir is None:
+            raise ValueError("tokenizer_dir or a renderer is required for the assembler length proof")
+        renderer = RenderedLength(tokenizer_dir)
+    typing_hash = require_input_hash(typing_path, expected_typing_sha256, "typing input")
+    existing_hash = require_input_hash(existing_replay_path, expected_existing_replay_sha256, "existing replay input")
+    provenance = validate_answer_manifest(
+        answer_manifest_path, verified_path, expected_prompt_sha256, expected_rows=expected_answer_rows
+    )
+    answers = read_jsonl(verified_path)
+    drop_info = json.loads(answer_manifest_path.read_text(encoding="utf-8"))["outputs"]["dropped"]
+    drops = read_jsonl(Path(drop_info["path"]))
+    validate_answer_rows_match_prompts(answers, drops, Path(provenance["prompt_path"]))
+
     typing_count = updates * typing_per_update
     replay_count = updates * replay_per_update
-    typing, typing_stats = typing_rows(typing_path, typing_count, seed)
-    verified, verified_stats = verified_replay_rows(verified_path, rule_cap, plain_cap, seed)
+    typing, typing_stats = typing_rows(typing_path, typing_count, seed, renderer)
+    verified, verified_stats = verified_replay_rows(verified_path, rule_cap, plain_cap, seed, renderer)
+    general_tokens = general_prompt_tokens(read_jsonl(general_check_path))
     long_candidates, ordinary_candidates, loop_review, existing_stats = existing_replay_partitions(
-        existing_replay_path, seed
+        existing_replay_path, seed, general_tokens, renderer
     )
     long_selected = long_candidates[:long_replay_rows]
     ordinary_needed = replay_count - len(verified) - len(long_selected)
@@ -349,6 +604,9 @@ def assemble_tail(
     mixed_ids = [row_id(row, typing_path) for row in mixed]
     if len(set(mixed_ids)) != len(mixed_ids):
         raise ValueError("tail contains duplicate row ids")
+    for row in mixed:
+        if rendered_length(row, renderer, Path("selected-tail")) > MAX_RENDERED_TOKENS:
+            raise AssertionError("an over-cap row survived deterministic reselection")
     layout = validate_layout(mixed, microbatch_size, accumulation_microbatches, replay_per_update)
     if not layout["valid"]:
         raise RuntimeError(f"tail layout validation failed: {layout['failures'][:3]}")
@@ -366,9 +624,13 @@ def assemble_tail(
         "replay_rows": len(replay),
         "verified_rule_rows": verified_stats["rule_selected"],
         "verified_plain_rows": verified_stats["plain_selected"],
+        "verified_binding_rule_rows": verified_stats["rule_binding_selected"],
+        "verified_binding_share": verified_stats["rule_binding_share"],
         "existing_long_rows": len(long_selected),
         "existing_ordinary_rows": len(ordinary_selected),
         "degenerate_loop_rows_removed": existing_stats.get("degenerate_loop_removed", 0),
+        "general_check_overlap_rows_removed": existing_stats.get("general_check_overlap_rows_removed", 0),
+        "over1024": 0,
         **{f"typing_{key}": value for key, value in typing_stats.items()},
         **{f"verified_{key}": value for key, value in verified_stats.items()},
         **{f"existing_{key}": value for key, value in existing_stats.items()},
@@ -386,12 +648,16 @@ def assemble_tail(
             "plain_cap": plain_cap,
             "long_replay_rows": long_replay_rows,
             "long_replay_words": LONG_REPLAY_WORDS,
+            "max_rendered_tokens": MAX_RENDERED_TOKENS,
         },
         "inputs": {
-            "typing": {"path": str(typing_path), "sha256": sha256_file(typing_path)},
+            "typing": {"path": str(typing_path), "sha256": typing_hash},
             "verified_answers": {"path": str(verified_path), "sha256": sha256_file(verified_path)},
-            "existing_replay": {"path": str(existing_replay_path), "sha256": sha256_file(existing_replay_path)},
+            "answer_manifest": {"path": str(answer_manifest_path), "sha256": sha256_file(answer_manifest_path)},
+            "existing_replay": {"path": str(existing_replay_path), "sha256": existing_hash},
+            "general_check": {"path": str(general_check_path), "sha256": sha256_file(general_check_path)},
         },
+        "answer_provenance": provenance,
         "counts": counts,
         "layout": layout,
         "outputs": {
@@ -410,10 +676,16 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--typing", type=Path, required=True)
     parser.add_argument("--verified-answers", type=Path, required=True)
+    parser.add_argument("--answer-manifest", type=Path, required=True)
     parser.add_argument("--existing-replay", type=Path, required=True)
+    parser.add_argument("--general-check", type=Path, required=True)
+    parser.add_argument("--expected-prompt-sha256", required=True)
+    parser.add_argument("--tokenizer-dir", type=Path, required=True)
     parser.add_argument("--output-dir", type=Path, required=True)
     parser.add_argument("--seed", type=int, default=SEED)
     parser.add_argument("--updates", type=int, default=UPDATES)
+    parser.add_argument("--expected-typing-sha256")
+    parser.add_argument("--expected-existing-replay-sha256")
     args = parser.parse_args()
     manifest = assemble_tail(
         args.typing,
@@ -422,13 +694,18 @@ def main() -> None:
         args.output_dir,
         seed=args.seed,
         updates=args.updates,
+        answer_manifest_path=args.answer_manifest,
+        general_check_path=args.general_check,
+        expected_prompt_sha256=args.expected_prompt_sha256,
+        tokenizer_dir=args.tokenizer_dir,
+        expected_typing_sha256=args.expected_typing_sha256,
+        expected_existing_replay_sha256=args.expected_existing_replay_sha256,
     )
     counts = manifest["counts"]
     print(
         "rows={total_rows} typing={typing_rows} replay={replay_rows} "
-        "rule={verified_rule_rows} plain={verified_plain_rows} long={existing_long_rows} ordinary={existing_ordinary_rows}".format(
-            **counts
-        )
+        "rule={verified_rule_rows} plain={verified_plain_rows} long={existing_long_rows} ordinary={existing_ordinary_rows} "
+        "binding={verified_binding_rule_rows} over1024={over1024}".format(**counts)
     )
     print(f"layout_valid={manifest['layout']['valid']} tail_sha256={manifest['outputs']['tail']['sha256']}")
 

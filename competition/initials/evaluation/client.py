@@ -7,6 +7,13 @@ from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 
 
+class ChatServerError(RuntimeError):
+    def __init__(self, message: str, *, status: int | None = None, transient: bool = False) -> None:
+        super().__init__(message)
+        self.status = status
+        self.transient = transient
+
+
 class ChatClient:
     def __init__(self, base_url: str, timeout: float = 300.0) -> None:
         self.base_url = base_url.rstrip("/")
@@ -31,9 +38,13 @@ class ChatClient:
                 return json.loads(response.read().decode("utf-8"))
         except urllib.error.HTTPError as error:
             body = error.read().decode("utf-8", errors="replace")
-            raise RuntimeError(f"server returned HTTP {error.code}: {body[:1000]}") from error
-        except urllib.error.URLError as error:
-            raise RuntimeError(f"server request failed: {error.reason}") from error
+            transient = error.code in {408, 425, 429, 500, 502, 503, 504}
+            raise ChatServerError(
+                f"server returned HTTP {error.code}: {body[:1000]}", status=error.code, transient=transient
+            ) from error
+        except (urllib.error.URLError, TimeoutError, ConnectionError) as error:
+            reason = getattr(error, "reason", error)
+            raise ChatServerError(f"server request failed: {reason}", transient=True) from error
 
     def chat_batch(self, payloads: list[dict[str, Any]], workers: int) -> list[dict[str, Any]]:
         if not payloads:

@@ -1,4 +1,5 @@
 import unittest
+from pathlib import Path
 
 from competition.initials.evaluation.constraints import check_constraint
 from competition.initials.evaluation.rule_verifiers import (
@@ -93,3 +94,33 @@ class RuleVerifierTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class ReplayExactMarkerTest(unittest.TestCase):
+    def test_dash_separator_counts_only_dash_marked_paragraphs(self):
+        checks = [{"type": "length_constraints:number_paragraphs", "num_paragraphs": 3, "separator": "---"}]
+        self.assertTrue(rule_answer_passes("one\n---\ntwo\n---\nthree", checks))
+        self.assertFalse(rule_answer_passes("one\n\ntwo\n\nthree", checks))
+
+    def test_explicit_asterisk_bullets_do_not_count_dash_bullets(self):
+        checks = [{"type": "detectable_format:number_bullet_lists", "num_bullets": 2, "bullet_marker": "*"}]
+        self.assertTrue(rule_answer_passes("* one\n* two", checks))
+        self.assertFalse(rule_answer_passes("- one\n* two", checks))
+
+    def test_highlight_styles_are_exact_when_named(self):
+        single = [
+            {"type": "detectable_format:number_highlighted_sections", "num_highlights": 1, "highlight_style": "single"}
+        ]
+        double = [
+            {"type": "detectable_format:number_highlighted_sections", "num_highlights": 1, "highlight_style": "double"}
+        ]
+        self.assertTrue(rule_answer_passes("a *marked* phrase", single))
+        self.assertFalse(rule_answer_passes("a **marked** phrase", single))
+        self.assertTrue(rule_answer_passes("a **marked** phrase", double))
+        self.assertFalse(rule_answer_passes("a *marked* phrase", double))
+
+    def test_general_checker_file_is_not_required_for_replay_only_markers(self):
+        constraints_source = Path("competition/initials/evaluation/constraints.py").read_text(encoding="utf-8")
+        self.assertNotIn("highlight_style", constraints_source)
+        self.assertNotIn("bullet_marker", constraints_source)
+        self.assertNotIn('separator == "---"', constraints_source)

@@ -4,7 +4,7 @@ import re
 from collections import Counter
 from typing import Any
 
-from competition.initials.evaluation.constraints import constraint_results, validate_constraint_check
+from competition.initials.evaluation.constraints import check_constraint
 
 TRAIN_FAMILY_TYPES: dict[str, tuple[str, ...]] = {
     "blank_paragraphs": ("length_constraints:number_paragraphs",),
@@ -45,6 +45,52 @@ def train_family_for_check(check: dict[str, Any]) -> str:
     return family
 
 
+def replay_constraint_result(output: str, check: dict[str, Any]) -> bool:
+    kind = str(check["type"])
+    if kind == "detectable_format:number_bullet_lists" and "bullet_marker" in check:
+        marker = str(check["bullet_marker"])
+        if marker == "*":
+            count = len(re.findall(r"(?m)^\s*\*\s+", output))
+        elif marker == "-":
+            count = len(re.findall(r"(?m)^\s*-\s+", output))
+        else:
+            raise ValueError(f"unsupported bullet marker {marker!r}")
+        return count == int(check["num_bullets"])
+    if kind == "detectable_format:number_highlighted_sections" and "highlight_style" in check:
+        style = str(check["highlight_style"])
+        if style == "single":
+            count = len(re.findall(r"(?<!\*)\*[^\n*]+\*(?!\*)", output))
+        elif style == "double":
+            count = len(re.findall(r"(?<!\*)\*\*[^\n*]+\*\*(?!\*)", output))
+        else:
+            raise ValueError(f"unsupported highlight style {style!r}")
+        return count >= int(check["num_highlights"])
+    if kind == "length_constraints:number_paragraphs" and str(check.get("separator")) == "---":
+        pieces = re.split(r"\n?\s*---\s*\n?", output.strip())
+        return sum(1 for piece in pieces if piece.strip()) == int(check["num_paragraphs"])
+    return check_constraint(output, check)
+
+
+def replay_constraint_results(output: str, checks: list[dict[str, Any]]) -> dict[str, bool]:
+    type_counts = Counter(str(check.get("type", "invalid")) for check in checks if isinstance(check, dict))
+    results = {}
+    for index, check in enumerate(checks):
+        try:
+            kind = str(check["type"])
+            key = f"{index}:{kind}" if type_counts[kind] > 1 else kind
+            results[key] = replay_constraint_result(output, check)
+        except (KeyError, TypeError, ValueError):
+            results[f"{index}:invalid"] = False
+    return results
+
+
+def validate_replay_constraint_check(check: dict[str, Any]) -> None:
+    try:
+        replay_constraint_result("", check)
+    except (KeyError, TypeError, ValueError) as error:
+        raise ValueError(f"invalid replay constraint check {check!r}") from error
+
+
 def validate_replay_checks(checks: list[dict[str, Any]]) -> None:
     if not isinstance(checks, list) or not checks or len(checks) > 2:
         raise ValueError("replay rows need one or two rule checks")
@@ -52,7 +98,7 @@ def validate_replay_checks(checks: list[dict[str, Any]]) -> None:
     for check in checks:
         if not isinstance(check, dict):
             raise ValueError("every replay check must be an object")
-        validate_constraint_check(check)
+        validate_replay_constraint_check(check)
         families.append(train_family_for_check(check))
     if len(set(families)) != len(families):
         raise ValueError(f"duplicate rule family in {families}")
@@ -62,7 +108,7 @@ def validate_replay_checks(checks: list[dict[str, Any]]) -> None:
 
 def verify_rule_answer(answer: str, checks: list[dict[str, Any]]) -> dict[str, bool]:
     validate_replay_checks(checks)
-    return constraint_results(answer, checks)
+    return replay_constraint_results(answer, checks)
 
 
 def rule_answer_passes(answer: str, checks: list[dict[str, Any]]) -> bool:
