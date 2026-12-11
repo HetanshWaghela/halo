@@ -1,0 +1,21 @@
+{
+  "schema": 1,
+  "runs": [
+    {
+      "model": "/mnt/halo/adapters/round10/friday-instruction-tail/checkpoint-1024",
+      "panels": [
+        "val-long-u",
+        "val-everyday-u",
+        "val-short-u"
+      ],
+      "general": false,
+      "repeats": 2,
+      "decode": "filter",
+      "rank": "seqlogprob",
+      "draws": 128,
+      "temperature": 1.0,
+      "top-p": 1.0,
+      "data-version": "v3"
+    }
+  ]
+}

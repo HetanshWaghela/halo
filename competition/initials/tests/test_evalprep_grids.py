@@ -1,0 +1,92 @@
+import json
+import unittest
+from pathlib import Path
+
+from competition.initials.scripts.check_friday_grids import validation_panel_info
+from competition.initials.scripts.modal_serve import expand_grid_entries, load_grid
+
+GRID_DIR = Path(__file__).resolve().parents[1] / "evaluation" / "grids"
+TAIL_MODEL = "/mnt/halo/adapters/round10/friday-instruction-tail/checkpoint-1024"
+U_PANELS = ["val-long-u", "val-everyday-u", "val-short-u"]
+
+
+class EvalPrepGridsTest(unittest.TestCase):
+    def check_tail_grid(self, name: str, seeds: list[int]) -> None:
+        entries = expand_grid_entries(load_grid(GRID_DIR / name))
+        self.assertEqual(len(seeds), len(entries))
+        for entry, seed in zip(entries, seeds, strict=True):
+            self.assertEqual(TAIL_MODEL, entry["model"])
+            self.assertEqual(U_PANELS, entry["panels"])
+            self.assertEqual(seed, entry["seed"])
+            self.assertFalse(entry["general"])
+            self.assertEqual("v3", entry["data_version"])
+            self.assertEqual("filter", entry["options"]["decode"])
+            self.assertEqual("seqlogprob", entry["options"]["rank"])
+            self.assertEqual(128, entry["options"]["draws"])
+            self.assertEqual(1.0, entry["options"]["temperature"])
+            self.assertEqual(1.0, entry["options"]["top_p"])
+            self.assertIsNone(entry["options"]["row_limit"])
+
+    def test_tail_u_seed42_grid_shape(self):
+        self.check_tail_grid("evalprep-tail-u-filter128-seed42.grid.json", [42])
+
+    def test_tail_u_seed42_seed17_grid_shape(self):
+        self.check_tail_grid("evalprep-tail-u-filter128-seeds42-17.grid.json", [42, 17])
+
+    def test_u_panel_manifest_hashes_and_full_rows(self):
+        info = validation_panel_info()
+        self.assertEqual(524, info["val-long-u"]["rows"])
+        self.assertEqual(1000, info["val-everyday-u"]["rows"])
+        self.assertEqual(1500, info["val-short-u"]["rows"])
+        self.assertEqual(
+            "99804b5c3be5b71701f6735b454c248c0fa5ffa634188aa34ecde2684642f02a",
+            info["val-long-u"]["sha256"],
+        )
+        self.assertEqual(
+            "e8522d5db88b951788ffeeaef3e04b31b2131378a381cc1d2d2253691a44349e",
+            info["val-everyday-u"]["sha256"],
+        )
+        self.assertEqual(
+            "71123cade3383892bbc5931d2cc0fad4cb343cd4f39aa5d962de58a806b8e6eb",
+            info["val-short-u"]["sha256"],
+        )
+
+    def test_tail_cost_file_has_guarded_unique_capped_launch_lines(self):
+        document = json.loads((GRID_DIR / "evalprep-tail-u-filter128.cost.json").read_text(encoding="utf-8"))
+        self.assertEqual("prepared_not_launched", document["status"])
+        seed42 = document["alternatives"]["seed42_only"]
+        both = document["alternatives"]["seeds42_and_17_same_warm_container"]
+        self.assertEqual(30, seed42["hard_cap_minutes"])
+        self.assertEqual(50, both["hard_cap_minutes"])
+        self.assertIn("r10-evalprep-tail-u-filter128-s42-$(date -u", seed42["launch_line"])
+        self.assertIn("--mode grid", seed42["launch_line"])
+        self.assertIn("--hard-cap-minutes 30", seed42["launch_line"])
+        self.assertIn("evalprep-tail-u-filter128-seed42.grid.json", seed42["launch_line"])
+        self.assertIn("--hard-cap-minutes 50", both["launch_line"])
+        self.assertIn("evalprep-tail-u-filter128-seeds42-17.grid.json", both["launch_line"])
+        self.assertLess(seed42["expected_cost_usd_range"][1], seed42["cap_cost_usd"])
+        self.assertLess(both["expected_cost_usd_range"][1], both["cap_cost_usd"])
+
+    def test_base_cost_file_has_exact_public_commands_and_capped_launch_line(self):
+        document = json.loads((GRID_DIR / "evalprep-base-frozen-public.cost.json").read_text(encoding="utf-8"))
+        self.assertEqual("prepared_not_launched", document["status"])
+        self.assertEqual(130, document["hard_cap_minutes"])
+        self.assertIn("--mode frozen-public", document["launch_line"])
+        self.assertIn("--hard-cap-minutes 130", document["launch_line"])
+        self.assertIn("r10-evalprep-base-frozen-public-$(date -u", document["launch_line"])
+        commands = [row["command"] for row in document["invocations"]]
+        self.assertEqual(6, len(commands))
+        self.assertEqual(
+            "bash submission/eval_public.sh nvidia/NVIDIA-Nemotron-3.5-Bolt-E2B-BF16 42",
+            commands[0],
+        )
+        self.assertEqual(
+            "bash submission/eval_public.sh nvidia/NVIDIA-Nemotron-3.5-Bolt-E2B-BF16 73 instructed",
+            commands[-1],
+        )
+        self.assertTrue(document["settings"]["one_warm_vllm_server"])
+        self.assertLess(document["cautious_upper_cost_usd"], document["cap_cost_usd"])
+
+
+if __name__ == "__main__":
+    unittest.main()

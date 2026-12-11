@@ -1,0 +1,89 @@
+{
+  "base_revision": "a72c56a64fbff24246ca8ffb44e7e445c1d08631",
+  "cap_cost_usd": 9.29,
+  "cautious_upper_cost_usd": 8.02,
+  "cautious_upper_minutes": 112.13,
+  "cautious_upper_seconds": 6727.8,
+  "cost_rate_usd_per_h100_hour": 4.29,
+  "expected_cost_usd_range": [
+    7.17,
+    7.33
+  ],
+  "expected_minutes_range": [
+    100.31,
+    102.57
+  ],
+  "expected_seconds_range": [
+    6018.4,
+    6154.1
+  ],
+  "hard_cap_behavior": "The in-job deadline stops before the next judges-command invocation or kills the running invocation process group; completed artifacts, frozen-public-summary.json, frozen-public-stopped.json and billing records are written before the job exits nonzero.",
+  "hard_cap_minutes": 130,
+  "invocations": [
+    {
+      "command": "bash submission/eval_public.sh nvidia/NVIDIA-Nemotron-3.5-Bolt-E2B-BF16 42"
+    },
+    {
+      "command": "bash submission/eval_public.sh nvidia/NVIDIA-Nemotron-3.5-Bolt-E2B-BF16 17"
+    },
+    {
+      "command": "bash submission/eval_public.sh nvidia/NVIDIA-Nemotron-3.5-Bolt-E2B-BF16 73"
+    },
+    {
+      "command": "bash submission/eval_public.sh nvidia/NVIDIA-Nemotron-3.5-Bolt-E2B-BF16 42 instructed"
+    },
+    {
+      "command": "bash submission/eval_public.sh nvidia/NVIDIA-Nemotron-3.5-Bolt-E2B-BF16 17 instructed"
+    },
+    {
+      "command": "bash submission/eval_public.sh nvidia/NVIDIA-Nemotron-3.5-Bolt-E2B-BF16 73 instructed"
+    }
+  ],
+  "kind": "evalprep-cost-estimate",
+  "launch_line": "cd /Users/Hetansh/halo-comp/research-r10/eval-prep/repo && RUN_NAME=\"r10-evalprep-base-frozen-public-$(date -u +%Y%m%dT%H%M%SZ)\" && mkdir -p /Users/Hetansh/halo-comp/research-r10/eval-prep/out && /Users/Hetansh/halo-comp/bin/modal_guarded.sh \"/Users/Hetansh/halo-comp/research-r10/eval-prep/out/${RUN_NAME}.log\" run --detach competition/initials/scripts/modal_serve.py --mode frozen-public --run-name \"$RUN_NAME\" --hard-cap-minutes 130",
+  "measurement_basis": {
+    "cautious_instructed_prompt_factor": 1.1,
+    "fixed_overhead_seconds": 20.0,
+    "seconds_per_six_panel_seed_excluding_startup": 956.273,
+    "source": "repro-finish measured mean of the existing same-shape checkpoint frozen rows; review-spend directs using this shape for base-row planning",
+    "startup_seconds_range": [
+      260.8,
+      396.444
+    ]
+  },
+  "model": "nvidia/NVIDIA-Nemotron-3.5-Bolt-E2B-BF16",
+  "no_overwrite": "evaluate_frozen_public creates the run root atomically and refuses to start if /mnt/halo/results/<run-name> already exists; each per-seed output directory is also checked before invocation.",
+  "panels": [
+    "tm1-cai",
+    "turk",
+    "turk-corrected",
+    "dev",
+    "tm3",
+    "tm1"
+  ],
+  "rows_per_invocation": 3143,
+  "run": "plain base and instructed few-shot base rows on six committed frozen panels",
+  "schema": 1,
+  "settings": {
+    "data_version": "v3",
+    "decode": "filter",
+    "draws": 128,
+    "one_warm_vllm_server": true,
+    "rank": "seqlogprob",
+    "seeds": [
+      42,
+      17,
+      73
+    ],
+    "temperature": 1.0,
+    "top_p": 1.0
+  },
+  "status": "prepared_not_launched",
+  "stop_conditions": [
+    "nonzero eval_public.sh invocation",
+    "missing or mismatched aggregate summary",
+    "input hash mismatch inside eval_public.sh",
+    "hard time cap",
+    "more than two container startup failures in modal_guarded.sh"
+  ]
+}

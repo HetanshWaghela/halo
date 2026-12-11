@@ -1,0 +1,82 @@
+{
+  "alternatives": {
+    "seed42_only": {
+      "cap_cost_usd": 2.15,
+      "expected_cost_usd_range": [
+        1.58,
+        1.75
+      ],
+      "expected_minutes_range": [
+        22.16,
+        24.42
+      ],
+      "expected_seconds_range": [
+        1329.7,
+        1465.4
+      ],
+      "grid": "competition/initials/evaluation/grids/evalprep-tail-u-filter128-seed42.grid.json",
+      "hard_cap_minutes": 30,
+      "launch_line": "cd /Users/Hetansh/halo-comp/research-r10/eval-prep/repo && RUN_NAME=\"r10-evalprep-tail-u-filter128-s42-$(date -u +%Y%m%dT%H%M%SZ)\" && mkdir -p /Users/Hetansh/halo-comp/research-r10/eval-prep/out && /Users/Hetansh/halo-comp/bin/modal_guarded.sh \"/Users/Hetansh/halo-comp/research-r10/eval-prep/out/${RUN_NAME}.log\" run --detach competition/initials/scripts/modal_serve.py --mode grid --grid competition/initials/evaluation/grids/evalprep-tail-u-filter128-seed42.grid.json --run-name \"$RUN_NAME\" --hard-cap-minutes 30"
+    },
+    "seeds42_and_17_same_warm_container": {
+      "cap_cost_usd": 3.58,
+      "expected_cost_usd_range": [
+        2.83,
+        3.0
+      ],
+      "expected_minutes_range": [
+        39.64,
+        41.9
+      ],
+      "expected_seconds_range": [
+        2378.6,
+        2514.2
+      ],
+      "grid": "competition/initials/evaluation/grids/evalprep-tail-u-filter128-seeds42-17.grid.json",
+      "hard_cap_minutes": 50,
+      "incremental_seed17_cost_usd": 1.25,
+      "launch_line": "cd /Users/Hetansh/halo-comp/research-r10/eval-prep/repo && RUN_NAME=\"r10-evalprep-tail-u-filter128-s42s17-$(date -u +%Y%m%dT%H%M%SZ)\" && mkdir -p /Users/Hetansh/halo-comp/research-r10/eval-prep/out && /Users/Hetansh/halo-comp/bin/modal_guarded.sh \"/Users/Hetansh/halo-comp/research-r10/eval-prep/out/${RUN_NAME}.log\" run --detach competition/initials/scripts/modal_serve.py --mode grid --grid competition/initials/evaluation/grids/evalprep-tail-u-filter128-seeds42-17.grid.json --run-name \"$RUN_NAME\" --hard-cap-minutes 50"
+    }
+  },
+  "cost_rate_usd_per_h100_hour": 4.29,
+  "hard_cap_behavior": "The in-job deadline stops before the next grid entry or inside a running entry; completed artifacts, grid-summary.json, grid-stopped.json and billing records are written before the job exits nonzero.",
+  "kind": "evalprep-cost-estimate",
+  "measurement_basis": {
+    "entry_seconds_900_rows": 312.155,
+    "entry_seconds_per_row": 0.34683888888888886,
+    "fixed_seconds": 20.075,
+    "scaled_entry_seconds": 1048.8408,
+    "source": "decoder-check-filter128-round20-12120220 measured 900 rows; startup range uses decoder-check and prior measured vLLM-ready stages",
+    "startup_seconds_range": [
+      260.8,
+      396.444
+    ]
+  },
+  "model": "/mnt/halo/adapters/round10/friday-instruction-tail/checkpoint-1024",
+  "no_overwrite": "evaluate_grid creates the run root atomically and refuses to launch evaluation work if /mnt/halo/results/<run-name> already exists.",
+  "panels": [
+    "val-long-u",
+    "val-everyday-u",
+    "val-short-u"
+  ],
+  "rows": 3024,
+  "run": "tail full -u filter-128 baseline",
+  "schema": 1,
+  "settings": {
+    "data_version": "v3",
+    "decode": "filter",
+    "draws": 128,
+    "general": false,
+    "rank": "seqlogprob",
+    "seed": 42,
+    "temperature": 1.0,
+    "top_p": 1.0
+  },
+  "status": "prepared_not_launched",
+  "stop_conditions": [
+    "nonzero evaluation command",
+    "input hash mismatch",
+    "hard time cap",
+    "more than two container startup failures in modal_guarded.sh"
+  ]
+}
