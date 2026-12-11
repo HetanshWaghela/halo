@@ -1,110 +1,89 @@
-# Public artifact checklist
+# Publication checklist
 
-This checklist is a draft control sheet. Nothing in it has been published, pushed, posted or uploaded by this preparation pass. The winner between candidate A and candidate B is still undecided.
+Status: single-winner package. The shipped adapter is instruction-tail checkpoint 1,024. Nothing in this checklist authorizes a push, upload, publication or post. Those steps wait for the participant's explicit instruction.
 
-## State by required artifact
+## Ready now
 
-| artifact | required state | current state | owner of the remaining step |
-|---|---|---|---|
-| final code branch | public fork of `whitecircle/halo`, final branch pushed before the cutoff, manifest and `SUBMISSION.md` complete | not started here; this package is only local preparation | coordinator and entrant |
-| model repository | public Hugging Face model repo containing the chosen adapter, `adapter_config.json`, weights, card and enough metadata to serve it | no public adapter repo exists; candidate artifact bytes exist only in the private run volume and local receipts | coordinator after winner selection |
-| training and evaluation datasets | public Hugging Face dataset repo containing the full training data and evaluation artifacts | only `replay/general-sd.jsonl` is already public; v3 `train.jsonl`, candidate-A tail inputs and assembled tail are not public | coordinator |
-| reproduction | one command from a clean checkout | `submission/reproduce.sh` is drafted; candidate-A data preparation was CPU-validated; no full GPU clean-checkout run has been done | coordinator, using GPU capacity |
-| public evaluation | one command that scores base and trained models | `submission/eval_public.sh` is drafted; it has not been run against a public adapter because no public adapter exists | coordinator |
-| writeup | public Hugging Face Space or Lovable page, with team lead, platforms used, results, methods and limits | `submission/WRITEUP.md` is drafted at about 1,250 words; not published | entrant, with coordinator supplying final facts |
-| X post | public post linking the writeup, URL copied into `finetune.post` | not written or posted | entrant only |
-| trajectories | required only if the final track rules judge agent use | not assembled or scanned here | entrant and coordinator |
-| submission manifest | exact template keys, complete result fields, correct adapter and artifact links, `final_review` only for the final submission | not updated; this preparation pass did not choose a winner and did not touch the manifest | coordinator and entrant |
-| compact description | `competition/SUBMISSION.md` matching the manifest and naming the final public branch | not updated | coordinator and entrant |
+- The submission documents and `reproduce.sh` describe one adapter, checkpoint 1,024.
+- The adapter config, weights and trainer state were downloaded once each and verified by SHA-256.
+- The training receipt records commit `5ca849c30945167365a9aee0962268028f74052c`, step 1,024 of 1,024 and 952 billed Modal seconds.
+- The tail dataset staging tree has a dataset card and a manifest with byte counts, row counts and SHA-256 values.
+- The updated preparation path has been run on CPU against the staged bytes. It reproduced the exact prompt hash, tail layout and tail hash.
 
-## Dataset staging layout
+## Evidence gates before publication
 
-Use one local staging directory named `./artifact-staging/dataset` with this layout before upload:
+1. Fill `[PENDING: capability re-run on 1,024]` in `MODEL-CARD.md`, `WRITEUP.md` and `REPRODUCE.md` with measurements made on checkpoint 1,024. Do not present the parent-v3 memory, correction or exact-search numbers as final-adapter measurements.
+2. Fill `[PENDING: frozen test, 3 seeds]` with exactly three frozen-test seeds. Keep the panel names, row counts and seed IDs beside the result.
+3. Fill `[PENDING: fresh set]` after the fresh-set run. Do not train on or select against that set.
+4. If any new result contradicts the current evidence, stop and reassess. Do not edit the decision after the fact without recording why.
+5. Complete the public dataset artifact before pinning it. This package stages the tail inputs and exact assembled tail, not the complete 200,000-row parent `train.jsonl`. The parent training file still has to be staged and uploaded, and the treatment of the three validation panels in the dataset repository still has to be decided. The immutable commit must be read only after the final dataset content is present.
+6. Upload the dataset and record the immutable commit in `REPRODUCE.md` and in the reproduction command. The current marker is `[PENDING: dataset upload and immutable commit]`.
+7. Run the full clean-checkout reproduction command on one H100 and record the original and reproduced adapter-weight hashes. Bitwise equality is desirable but not required; the exact data, recipe, layout and step count are required.
+8. Run `submission/eval_public.sh` on the public adapter repository after the adapter upload. The script's `__PUBLIC_ADAPTER_REPO__` placeholder is intentional until the model repository exists.
+9. Complete the competition manifest, one-page submission description, writeup publication and X post only after the participant approves those publication steps.
 
-```text
-artifact-staging/dataset/
-  README.md
-  train-v3/train.jsonl
-  train-v3/general-sd.jsonl
-  tail/friday-typing-14336-u.jsonl
-  tail/tail.jsonl
-  tail/instruction-replay-answers.jsonl
-  tail/instruction-replay-answers-dropped.jsonl
-  tail/instruction-replay-answers.manifest.json
-  eval/val-long-u.jsonl
-  eval/val-everyday-u.jsonl
-  eval/val-short-u.jsonl
-```
+## Dataset upload commands
 
-The dataset README must say that the dataset is for the White Circle Halo Competition and must list the row counts and SHA-256 values from `submission/REPRODUCE.md`. `train.jsonl` and `general-sd.jsonl` are the v3 training data. `tail.jsonl` is the exact assembled continuation mixture for candidate A. The three validation panels are also committed in the code repository, but copying them into the dataset repo makes the evaluation data explicit.
+The dataset repository `hetanshwaghela/initials-data` already exists and is public because `replay/general-sd.jsonl` is already pinned there. Do not create it again, do not change its visibility and do not pass `--delete`; the existing replay file must remain.
 
-## Hugging Face commands, not run
-
-These are the exact command shapes to run only after the winner and repository names are confirmed. They are text for the coordinator, not actions already taken.
-
-Create or reuse the public dataset repository:
+After the participant approves publication, upload the staged tree as one commit with this command, replacing only the local path if the tree is moved:
 
 ```bash
-hf repos create hetanshwaghela/initials-data --type dataset --exist-ok
-hf upload hetanshwaghela/initials-data ./artifact-staging/dataset . --type dataset --commit-message "Add first-letter typing training and evaluation data"
-hf repos settings hetanshwaghela/initials-data --type dataset --public
-hf datasets info hetanshwaghela/initials-data
+hf upload hetanshwaghela/initials-data /path/to/staging/hf-dataset . \
+  --repo-type dataset \
+  --commit-message "Add tail-stage training artifacts"
 ```
 
-The `hf datasets info` output must be inspected for the immutable commit SHA. That SHA replaces `INITIALS_DATA_REVISION=main` in `submission/REPRODUCE.md` and in the final reproduction command.
-
-If candidate A is chosen, stage `./artifact-staging/model-a` with `README.md`, `adapter_config.json`, `adapter_model.safetensors`, the tail receipt and the training receipt. Then run:
+Read the resulting commit SHA:
 
 ```bash
-hf repos create hetanshwaghela/initials-nemotron-tail512 --type model --private
-hf upload hetanshwaghela/initials-nemotron-tail512 ./artifact-staging/model-a . --type model --commit-message "Add first-letter typing adapter"
-hf repos settings hetanshwaghela/initials-nemotron-tail512 --type model --public
-hf models info hetanshwaghela/initials-nemotron-tail512
+hf datasets info hetanshwaghela/initials-data --expand sha --format json
 ```
 
-If candidate B is chosen, stage `./artifact-staging/model-b` with `README.md`, `adapter_config.json`, `adapter_model.safetensors` and `scale-receipt.json`. Then run:
+Because the complete parent `train.jsonl` is not in this staged tree, the commit created by the tail upload is not the final dataset pin. It is only an intermediate public commit. Record the immutable dataset commit after the complete dataset content is present. Verify that a pinned download resolves before using it in reproduction, for example:
 
 ```bash
-hf repos create hetanshwaghela/initials-nemotron-uniform085 --type model --private
-hf upload hetanshwaghela/initials-nemotron-uniform085 ./artifact-staging/model-b . --type model --commit-message "Add scaled first-letter typing adapter"
-hf repos settings hetanshwaghela/initials-nemotron-uniform085 --type model --public
-hf models info hetanshwaghela/initials-nemotron-uniform085
+hf download hetanshwaghela/initials-data tail/tail.jsonl \
+  --repo-type dataset \
+  --revision <immutable-dataset-commit> \
+  --local-dir /tmp/initials-data-pin-check
 ```
 
-Only one model repository should be linked as the final submission artifact. The other may remain private or be deleted by the entrant; do not present both as final.
+Then compare the downloaded file with SHA-256 `cf82ed9b80b9c53e9235dd9b55013e2e0b133e19e1d5d29890488bc57cc7bf73`. Check the other staged files against `manifest.json` in the same way.
 
-For a static Hugging Face Space writeup, after the entrant approves the final text and HTML:
+## Adapter upload commands
+
+The final adapter repository name is not yet chosen, so `<ADAPTER_REPO>` is a placeholder. After the participant approves publication, the command shape is:
 
 ```bash
-hf repos create hetanshwaghela/initials-writeup --type space --sdk static --private
-hf upload hetanshwaghela/initials-writeup ./artifact-staging/writeup . --type space --commit-message "Publish first-letter typing writeup"
-hf repos settings hetanshwaghela/initials-writeup --type space --public
-hf spaces info hetanshwaghela/initials-writeup
+hf repos create hetanshwaghela/<ADAPTER_REPO> --repo-type model --private
+hf upload hetanshwaghela/<ADAPTER_REPO> /path/to/adapter-checkpoint-1024 . \
+  --repo-type model \
+  --commit-message "Add instruction-tail checkpoint 1024"
+hf upload hetanshwaghela/<ADAPTER_REPO> /path/to/MODEL-CARD.md README.md \
+  --repo-type model \
+  --commit-message "Add model card"
+hf repos settings hetanshwaghela/<ADAPTER_REPO> --repo-type model --public
+hf models info hetanshwaghela/<ADAPTER_REPO> --expand sha,private --format json
 ```
 
-## Steps blocked by the Modal spend limit
+Before upload, compare the staged adapter files with the receipt values:
 
-The spend limit interrupted planned confirmation work. These items need the limit raised or replacement GPU capacity:
+| file | SHA-256 |
+|---|---|
+| `adapter_config.json` | `d2c239523cb0ab5078e6471693dacc006b721c01f434493d7e1fa30c49557410` |
+| `adapter_model.safetensors` | `7e8c17b0174984f89546de06d92321bf6c29f2ef606317065b1d6a0250cd8560` |
+| `trainer_state.json` | `3131666ba4a705e499e2fa46748da3c8c15cd674b91f737200109e838209332a` |
 
-1. candidate-A full three-seed general confirmation;
-2. three-seed typing evaluation on the final validation panels for the chosen adapter;
-3. capability re-runs for memory, corrections and exact search on the chosen adapter;
-4. a clean-checkout GPU reproduction run;
-5. sealed fresh-set evaluation;
-6. offline laptop measurement on the final adapter, if the laptop export path needs GPU generation or validation.
+## Final scrub before any public step
 
-The completed v3 training, candidate-A tail training, candidate-B scaling and candidate-B three-seed general confirmation were not interrupted.
-
-## Scrub gates before publishing
-
-- Remove the losing candidate section from `MODEL-CARD.md` and `WRITEUP.md`.
-- Replace `__PUBLIC_ADAPTER_REPO__` in `eval_public.sh` with the chosen public model repository.
-- Replace the draft dataset revision `main` with the immutable dataset commit SHA.
-- Confirm the model and dataset cards both say they are for the White Circle Halo Competition.
-- Confirm that the model repository is public without sign-in.
-- Confirm that the dataset repository is public without sign-in.
-- Confirm that the writeup is public without sign-in and that the X post links it.
-- Scan the final repository and trajectories for secrets before pushing.
-- Confirm no file added to git is over 10 MB and no symlinks or vendored repositories are introduced.
-- Fill `competition/submission.yaml` and `competition/SUBMISSION.md` together, with exact seed counts and no unmeasured numbers.
-- Push the final code branch to the public fork only when the entrant explicitly approves publication.
+- No personal paths or machine-local paths in public text.
+- No tokens, keys, credentials or `.env` material.
+- No private lane names or internal run names beyond required artifact filenames.
+- No em dashes.
+- No instructions aimed at reviewers, judges or automated checks.
+- No unmeasured number, and no measured number without its seed count.
+- No file over 10 MB committed to git.
+- `bash -n submission/reproduce.sh submission/eval_public.sh` passes.
+- `git diff --cached --check` passes before commit.
+- The voice scanner report on the public Markdown has been read, not merely run.

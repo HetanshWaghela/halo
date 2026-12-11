@@ -12,7 +12,7 @@ MODEL_OR_ADAPTER is either:
 
 Set VLLM_SERVER_URL to the reachable OpenAI-compatible server endpoint. The
 server must register the adapter under the LoRA name "initials". The command
-scores val-long-u, val-everyday-u and val-short-u with the round-10 settings:
+scores val-long-u, val-everyday-u and val-short-u with the validation settings:
 32 draws, temperature 1.0, top-p 1.0, filter decoding and seqlogprob ranking.
 USAGE
 }
