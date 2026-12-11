@@ -11,7 +11,7 @@ import modal
 
 from competition.initials.data.tail_assembler import PINNED_EXISTING_REPLAY_SHA256, PINNED_TYPING_SHA256
 from competition.initials.evaluation.jsonl import sha256_file, write_json
-from competition.initials.scripts import modal_serve
+from competition.initials.scripts import modal_app, modal_serve
 from competition.initials.scripts.modal_checkpoints import link_checkpoints
 from competition.initials.scripts.modal_replay_answers import TOKENIZER_DIR, ensure_tokenizer_files
 from competition.initials.scripts.run_instruction_tail import run_integrated_tail
@@ -123,7 +123,8 @@ def persist_tail_outputs(output_dir: Path, persist_dir: Path, checkpoint_output:
 app = modal.App("initials-instruction-tail")
 
 
-@app.function(image=modal_serve.image, gpu="H100", volumes={"/mnt/halo": modal_serve.volume}, timeout=90 * 60)
+# Training needs the Halo training image (as the v3 run used); the vLLM serving image lacks its model classes.
+@app.function(image=modal_app.image, gpu="H100", volumes={"/mnt/halo": modal_app.volume}, timeout=90 * 60)
 def run_instruction_tail_modal(
     run_name: str,
     commit: str,
@@ -206,7 +207,7 @@ def run_instruction_tail_modal(
             "returncode": 0,
         },
     )
-    modal_serve.volume.commit()
+    modal_app.volume.commit()
     return document
 
 
@@ -232,7 +233,7 @@ def main(
     document = run_instruction_tail_modal.remote(
         run_name,
         modal_serve.repo_commit(),
-        modal_serve.image_digest(),
+        modal_app.image_digest(),
         answer_run_name,
         initial_adapter,
         prompt_sha256,

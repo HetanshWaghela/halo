@@ -161,3 +161,15 @@ class ModalInstructionTailTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TailTrainingImageTest(unittest.TestCase):
+    def test_tail_trains_on_the_halo_training_image_not_the_serving_image(self):
+        source = (Path(__file__).resolve().parents[1] / "scripts" / "modal_instruction_tail.py").read_text(
+            encoding="utf-8"
+        )
+        self.assertIn(
+            '@app.function(image=modal_app.image, gpu="H100", volumes={"/mnt/halo": modal_app.volume}', source
+        )
+        self.assertNotIn("image=modal_serve.image", source)
+        self.assertIn("modal_app.image_digest()", source)
