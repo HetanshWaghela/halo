@@ -10,13 +10,14 @@ The script trains the v3 parent, validates and assembles the verified instructio
 tail, trains 1,024 tail steps, and copies the final checkpoint.
 
 Outputs stay under /tmp. Set INITIALS_REPRODUCE_ROOT to choose another work
-directory. Set INITIALS_DATA_REVISION to the final immutable commit of
-hetanshwaghela/initials-data before publication; the default is main because the
-training and tail artifacts have not been uploaded yet. INITIALS_TAIL_ARTIFACT_DIR
+directory. The default dataset revision is the publication placeholder
+__PUBLIC_DATASET_REVISION__; replace it with the final immutable commit of
+hetanshwaghela/initials-data before publication. INITIALS_DATA_REVISION can
+override the revision for a pre-publication check. INITIALS_TAIL_ARTIFACT_DIR
 can point at a local tail directory and INITIALS_PARENT_DATA_DIR at a local
-processed v3 directory during the pre-publication check. INITIALS_PREPARE_ONLY=1
-stops after validating and assembling the data. INITIALS_REBUILD_PARENT_DATA=1
-rebuilds the parent data from source instead of using the pinned processed files.
+processed v3 directory during that check. INITIALS_PREPARE_ONLY=1 stops after
+validating and assembling the data. INITIALS_REBUILD_PARENT_DATA=1 rebuilds the
+parent data from source instead of using the pinned processed files.
 USAGE
 }
 
@@ -28,20 +29,25 @@ fi
 ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 cd "$ROOT"
 export PYTHONPATH="$ROOT${PYTHONPATH:+:$PYTHONPATH}"
-PYTHON_BIN=${PYTHON_BIN:-python}
+PYTHON_BIN=${PYTHON_BIN:-python3}
 
 WORK=${INITIALS_REPRODUCE_ROOT:-/tmp/initials-reproduce-checkpoint-1024}
 CHAIN_OUT=$WORK/chain
 DATA_REPO=${INITIALS_DATA_REPO:-hetanshwaghela/initials-data}
-DATA_REVISION=${INITIALS_DATA_REVISION:-main}
+DATA_REVISION=${INITIALS_DATA_REVISION:-__PUBLIC_DATASET_REVISION__}
 DATA_BASE_URL="https://huggingface.co/datasets/$DATA_REPO/resolve/$DATA_REVISION"
-REPLAY_URL="https://huggingface.co/datasets/hetanshwaghela/initials-data/resolve/14ad8d3ead15a3655a5fbe29ddbdead893006747/replay/general-sd.jsonl"
+REPLAY_URL="$DATA_BASE_URL/replay/general-sd.jsonl"
 BASE_URL="https://huggingface.co/nvidia/NVIDIA-Nemotron-3.5-Bolt-E2B-BF16/resolve/a72c56a64fbff24246ca8ffb44e7e445c1d08631"
 ORIGINAL_WEIGHT_SHA256=7e8c17b0174984f89546de06d92321bf6c29f2ef606317065b1d6a0250cd8560
 CONFIG_SHA256=d2c239523cb0ab5078e6471693dacc006b721c01f434493d7e1fa30c49557410
 
+if [ "$DATA_REVISION" = "__PUBLIC_DATASET_REVISION__" ]; then
+  echo "INITIALS_DATA_REVISION is still the publication placeholder; set it to the immutable public dataset commit" >&2
+  exit 2
+fi
 if [ "$DATA_REVISION" = main ]; then
-  echo "warning: INITIALS_DATA_REVISION is main; set it to the final immutable dataset commit for a pinned reproduction" >&2
+  echo "INITIALS_DATA_REVISION must be an immutable public dataset commit, not main" >&2
+  exit 2
 fi
 
 sha256_of() {
@@ -135,6 +141,20 @@ stage_tail_file instruction-replay-answers.manifest.json \
   "$ANSWER_DIR/instruction-replay-answers.manifest.json" \
   10c3f9ef1095bd93f543f4d331066e99caa1ba0f39ff024035557808cbda1374 \
   answer-manifest
+
+copy_and_check() {
+  source=$1
+  destination=$2
+  expected=$3
+  label=$4
+  if [ -e "$destination" ] && [ "$source" -ef "$destination" ]; then
+    check_sha256 "$destination" "$expected" "$label"
+    return 0
+  fi
+  cp "$source" "$destination"
+  check_sha256 "$destination" "$expected" "$label"
+}
+
 fetch "$REPLAY_URL" \
   "$EXISTING_REPLAY" \
   af40d15af19bb5617cd05d499eabdfa25990bdae9564b2520d4631c2eaab1232 \
@@ -186,16 +206,16 @@ mkdir -p "$PARENT_PROCESSED"
 if [ "${INITIALS_REBUILD_PARENT_DATA:-0}" = 1 ]; then
   printf 'rebuild_parent_data=1; train_chain will rebuild the parent data from pinned sources\n'
 elif [ -n "$PARENT_DATA_DIR" ]; then
-  cp "$PARENT_DATA_DIR/train.jsonl" "$PARENT_PROCESSED/train.jsonl"
-  check_sha256 "$PARENT_PROCESSED/train.jsonl" \
+  copy_and_check "$PARENT_DATA_DIR/train.jsonl" \
+    "$PARENT_PROCESSED/train.jsonl" \
     58db44304b5758eddb76caff94508bac88ba1c521ab8b00b39b0f230985f7438 \
     parent-train
-  cp "$PARENT_DATA_DIR/manifest.json" "$PARENT_PROCESSED/manifest.json"
-  check_sha256 "$PARENT_PROCESSED/manifest.json" \
+  copy_and_check "$PARENT_DATA_DIR/manifest.json" \
+    "$PARENT_PROCESSED/manifest.json" \
     699c41482015267e4f6323d205f9ec8ea25c8806e27ebd5f9650f05b3753fd56 \
     parent-data-manifest
-  cp "$PARENT_DATA_DIR/general-sd.jsonl" "$PARENT_PROCESSED/general-sd.jsonl"
-  check_sha256 "$PARENT_PROCESSED/general-sd.jsonl" \
+  copy_and_check "$PARENT_DATA_DIR/general-sd.jsonl" \
+    "$PARENT_PROCESSED/general-sd.jsonl" \
     af40d15af19bb5617cd05d499eabdfa25990bdae9564b2520d4631c2eaab1232 \
     parent-replay
 else
