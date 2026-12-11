@@ -394,6 +394,11 @@ class ModalServeTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "decode=regex"):
             modal_serve.validate_evaluation_options(options)
 
+    def test_slip_rejects_non_beam_decode_in_validation(self):
+        options = modal_serve.EvaluationOptions(decode="filter", slip="on")
+        with self.assertRaisesRegex(ValueError, "decode=beam"):
+            modal_serve.validate_evaluation_options(options)
+
     def test_result_tag_keeps_default_shape_and_separates_sweeps(self):
         spec = {"tag": "checkpoint-final"}
         default = modal_serve.EvaluationOptions()
@@ -523,6 +528,10 @@ class ModalServeTest(unittest.TestCase):
                     "beam-width": 16,
                     "base-prior": 0.25,
                     "repair-words": 1,
+                    "slip": "on",
+                    "slip-threshold": -0.68,
+                    "slip-penalty": 3.0,
+                    "slip-beam-width": 16,
                 }
             ],
         }
@@ -533,9 +542,17 @@ class ModalServeTest(unittest.TestCase):
         self.assertEqual("seqlogprob", options["rank"])
         self.assertEqual(16, options["beam_width"])
         self.assertEqual(0.25, options["base_prior"])
+        self.assertEqual("on", options["slip"])
+        self.assertEqual(-0.68, options["slip_threshold"])
+        beam_options = modal_serve.beam_runtime_options(modal_serve.EvaluationOptions(**options))
+        self.assertEqual("on", beam_options.slip)
+        self.assertEqual(-0.68, beam_options.slip_threshold)
+        self.assertEqual(16, beam_options.slip_beam_width)
         self.assertEqual(1, expanded[0]["position"])
         self.assertIn("beam16", expanded[0]["output_tag"])
         self.assertIn("baseprior0.25", expanded[0]["output_tag"])
+        self.assertIn("slip-0.68", expanded[0]["output_tag"])
+        self.assertIn("slippen3", expanded[0]["output_tag"])
 
     def test_grid_accepts_correction_and_memory_beam_options(self):
         document = {
