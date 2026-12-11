@@ -1,0 +1,57 @@
+{
+  "files": {
+    "gate300-aac.jsonl": {
+      "bytes": 55931,
+      "path": "gate300-aac.jsonl",
+      "rows": 75,
+      "sha256": "a8ca6f77315d19d7cb76f2d8969cd1d8631adb453afaee51f69290a69a93b1df"
+    },
+    "gate300.jsonl": {
+      "bytes": 259097,
+      "path": "gate300.jsonl",
+      "rows": 300,
+      "sha256": "ce450a546f23697c6fa5f8b8e7ce5be3ebacb0209642a3ff9550bd3c8a9cf5a1"
+    },
+    "gate300u.jsonl": {
+      "bytes": 266633,
+      "path": "gate300u.jsonl",
+      "rows": 300,
+      "sha256": "24bd75ec3f3369ef782e95935776e04b7b3db3c167af052fc40058d4b86f3f61"
+    },
+    "gate600u.jsonl": {
+      "bytes": 531720,
+      "path": "gate600u.jsonl",
+      "rows": 600,
+      "sha256": "05c2471f4d3e28c7f60ec9b08f555976b43f82b1c5ea03fde92455d45cfb3371"
+    },
+    "val-everyday-u.jsonl": {
+      "bytes": 930480,
+      "path": "val-everyday-u.jsonl",
+      "rows": 1000,
+      "sha256": "e8522d5db88b951788ffeeaef3e04b31b2131378a381cc1d2d2253691a44349e"
+    },
+    "val-long-u.jsonl": {
+      "bytes": 493990,
+      "path": "val-long-u.jsonl",
+      "rows": 524,
+      "sha256": "99804b5c3be5b71701f6735b454c248c0fa5ffa634188aa34ecde2684642f02a"
+    },
+    "val-short-u.jsonl": {
+      "bytes": 1378829,
+      "path": "val-short-u.jsonl",
+      "rows": 1500,
+      "sha256": "71123cade3383892bbc5931d2cc0fad4cb343cd4f39aa5d962de58a806b8e6eb"
+    }
+  },
+  "kind": "round-10-validation-panels",
+  "notes": {
+    "gate300": "seen validation rows; only its 75 AAC rows are diagnostic in the round-10 teacher gate",
+    "gate300-aac": "the 75 AAC rows of gate300.jsonl, in gate300 order",
+    "gate600u": "first 300 lines are byte-identical to gate300u.jsonl"
+  },
+  "schema": 1,
+  "sources": {
+    "seen": "/Users/Hetansh/halo-comp/research-r10/valsets/out/MANIFEST.json",
+    "unseen": "/Users/Hetansh/halo-comp/data-friday/MANIFEST2.json"
+  }
+}

@@ -4,6 +4,7 @@ import argparse
 import hashlib
 import json
 import math
+import re
 import shutil
 import struct
 from pathlib import Path
@@ -88,6 +89,25 @@ def is_lora_a_key(name: str) -> bool:
     return name.endswith((".lora_A.weight", ".lora_A.bias", ".lora_embedding_A.weight")) or ".lora_A." in name
 
 
+def parse_layer_range(value: str) -> tuple[int, int]:
+    match = re.fullmatch(r"(\d+)(?:-(\d+))?", value.strip())
+    if match is None:
+        raise ValueError("layer range must be N or FIRST-LAST")
+    first = int(match.group(1))
+    last = int(match.group(2) or first)
+    if last < first:
+        raise ValueError("layer range end must be at least its start")
+    return first, last
+
+
+def is_upper_mlp_lora_b_key(name: str, first_layer: int, last_layer: int) -> bool:
+    if not is_lora_b_key(name):
+        return False
+    layer = re.search(r"(?:^|\.)layers\.(\d+)(?:\.|$)", name)
+    module = re.search(r"(?:^|\.)(gate_proj|up_proj|down_proj)\.lora_(?:B|embedding_B)(?:\.|$)", name)
+    return layer is not None and module is not None and first_layer <= int(layer.group(1)) <= last_layer
+
+
 def _float_from_bytes(dtype: str, raw: bytes, index: int) -> float:
     if dtype == "F64":
         return float(struct.unpack_from("<d", raw, index)[0])
@@ -146,7 +166,12 @@ def _copy_sidecars(source: Path, target: Path) -> list[str]:
     return copied
 
 
-def scale_adapter(source: Path, target: Path, factor: float) -> dict[str, Any]:
+def scale_adapter(
+    source: Path,
+    target: Path,
+    factor: float,
+    upper_mlp_layers: tuple[int, int] | None = None,
+) -> dict[str, Any]:
     source = source.resolve()
     target = target.resolve()
     if not source.is_dir():
@@ -181,6 +206,15 @@ def scale_adapter(source: Path, target: Path, factor: float) -> dict[str, Any]:
     a_names = [name for name in tensor_names if is_lora_a_key(name)]
     if not b_names:
         raise ValueError(f"no lora_B tensors found in {weights_path}")
+    if upper_mlp_layers is None:
+        selected_b_names = b_names
+        selection = {"kind": "uniform"}
+    else:
+        first_layer, last_layer = upper_mlp_layers
+        selected_b_names = [name for name in b_names if is_upper_mlp_lora_b_key(name, first_layer, last_layer)]
+        if not selected_b_names:
+            raise ValueError(f"no upper-MLP lora_B tensors found in layers {first_layer}-{last_layer}")
+        selection = {"kind": "upper-mlp", "first_layer": first_layer, "last_layer": last_layer}
 
     if factor == 1.0:
         shutil.copyfile(weights_path, target / ADAPTER_WEIGHTS)
@@ -188,7 +222,7 @@ def scale_adapter(source: Path, target: Path, factor: float) -> dict[str, Any]:
     else:
         output = bytearray(data)
         changed = []
-        for name in b_names:
+        for name in selected_b_names:
             dtype, shape, (start, end) = _tensor_info(header, name)
             if end > len(data):
                 raise ValueError(f"tensor {name!r} extends beyond the safetensors payload")
@@ -200,14 +234,16 @@ def scale_adapter(source: Path, target: Path, factor: float) -> dict[str, Any]:
         "schema": 1,
         "operation": "peft_lora_b_scale",
         "lambda": factor,
+        "selection": selection,
         "source": str(source),
         "output": str(target),
         "input_sha256": input_hashes,
         "copied_files": copied,
-        "scaled_tensors": len(b_names),
+        "scaled_tensors": len(selected_b_names),
+        "lora_b_tensors": len(b_names),
         "changed_tensors": changed,
         "lora_a_tensors": len(a_names),
-        "semantics": "effective_delta = lambda * lora_B @ lora_A * peft_scaling; lora_A and adapter_config are unchanged",
+        "semantics": "effective_delta = lambda * lora_B @ lora_A * peft_scaling on the selected tensors; lora_A and adapter_config are unchanged",
         "output_sha256": {
             ADAPTER_CONFIG: sha256_file(target / ADAPTER_CONFIG),
             ADAPTER_WEIGHTS: sha256_file(target / ADAPTER_WEIGHTS),
@@ -224,8 +260,16 @@ def main() -> None:
     parser.add_argument("--input", required=True, type=Path, help="saved PEFT LoRA adapter directory")
     parser.add_argument("--output", required=True, type=Path, help="new scaled adapter directory")
     parser.add_argument("--lambda", dest="factor", required=True, type=float, help="effective LoRA scale")
+    parser.add_argument(
+        "--upper-mlp-layers",
+        help="scale only gate/up/down projection lora_B tensors in this layer range, for example 15-34",
+    )
     args = parser.parse_args()
-    receipt = scale_adapter(args.input, args.output, args.factor)
+    try:
+        upper_mlp_layers = parse_layer_range(args.upper_mlp_layers) if args.upper_mlp_layers else None
+    except ValueError as error:
+        parser.error(str(error))
+    receipt = scale_adapter(args.input, args.output, args.factor, upper_mlp_layers=upper_mlp_layers)
     print(f"scaled_tensors={receipt['scaled_tensors']} lambda={args.factor:g}")
     print(f"output={receipt['output']}")
     print(f"adapter_model_sha256={receipt['output_sha256'][ADAPTER_WEIGHTS]}")

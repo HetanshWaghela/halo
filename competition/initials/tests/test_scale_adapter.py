@@ -121,6 +121,36 @@ class ScaleAdapterTest(unittest.TestCase):
             b_name = "base_model.model.layers.0.self_attn.q_proj.lora_B.weight"
             self.assertEqual([0.0, 0.0, 0.0, 0.0], tensor_values(header, data, b_name))
 
+    def test_upper_mlp_selection_scales_only_gate_up_down_in_the_layer_range(self):
+        with tempfile.TemporaryDirectory() as directory:
+            source = Path(directory) / "adapter"
+            target = Path(directory) / "scaled"
+            source.mkdir()
+            (source / "adapter_config.json").write_text(
+                json.dumps({"peft_type": "LORA", "r": 2, "lora_alpha": 4}), encoding="utf-8"
+            )
+            names = [
+                "base_model.model.language_model.layers.15.mlp.gate_proj.lora_B.weight",
+                "base_model.model.language_model.layers.34.mlp.down_proj.lora_B.weight",
+                "base_model.model.language_model.layers.14.mlp.up_proj.lora_B.weight",
+                "base_model.model.language_model.layers.20.self_attn.q_proj.lora_B.weight",
+                "base_model.model.language_model.layers.15.mlp.gate_proj.lora_A.weight",
+            ]
+            tensors = {name: ("F32", [1, 1], [1.0]) for name in names}
+            (source / "adapter_model.safetensors").write_bytes(pack_safetensors(tensors))
+
+            receipt = scale_adapter(source, target, 0.5, upper_mlp_layers=(15, 34))
+
+            header, data = unpack_safetensors(target / "adapter_model.safetensors")
+            self.assertEqual([0.5], tensor_values(header, data, names[0]))
+            self.assertEqual([0.5], tensor_values(header, data, names[1]))
+            self.assertEqual([1.0], tensor_values(header, data, names[2]))
+            self.assertEqual([1.0], tensor_values(header, data, names[3]))
+            self.assertEqual([1.0], tensor_values(header, data, names[4]))
+            self.assertEqual(2, receipt["scaled_tensors"])
+            self.assertEqual(4, receipt["lora_b_tensors"])
+            self.assertEqual({"kind": "upper-mlp", "first_layer": 15, "last_layer": 34}, receipt["selection"])
+
     def test_output_must_not_exist(self):
         with tempfile.TemporaryDirectory() as directory:
             source = Path(directory) / "adapter"

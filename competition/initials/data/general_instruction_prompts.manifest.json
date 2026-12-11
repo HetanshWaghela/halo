@@ -1,0 +1,19 @@
+{
+  "counts": {
+    "instruction": 298
+  },
+  "kind": "instruction-only subset of general_prompts",
+  "output": {
+    "bytes": 205786,
+    "path": "general_instruction_prompts.jsonl",
+    "rows": 298,
+    "sha256": "b6dc4a76cf02953a14c4ad770750de6a4554b54a84a112f64b44e38b0fbe10de"
+  },
+  "schema": 1,
+  "selection": "category == \"instruction\"",
+  "source": {
+    "path": "general_prompts.jsonl",
+    "sha256": "33956f08f40a5c3dccda9e9583aab7d22187f9cb7757b8407262206402113d28"
+  },
+  "total_rows": 298
+}

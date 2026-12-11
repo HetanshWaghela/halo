@@ -80,6 +80,8 @@ PROCESSED_DATA_ROOTS = {
     "v3": Path("/tmp/initials-data/processed-v3"),
 }
 GENERAL_PROMPTS = Path("/workspace/competition/initials/data/general_prompts.jsonl")
+GENERAL_INSTRUCTION_PROMPTS = Path("/workspace/competition/initials/data/general_instruction_prompts.jsonl")
+GENERAL_INPUTS = {"all": GENERAL_PROMPTS, "instruction": GENERAL_INSTRUCTION_PROMPTS}
 DATA_PYTHON_DEPS = DATA_CACHE / "python-deps"
 DATA_PYTHON_REQUIREMENTS = ("pyarrow==24.0.0", "jinja2==3.1.6", "markupsafe==3.0.3")
 RESULTS_ROOT = VOLUME_ROOT / "results"
@@ -100,7 +102,15 @@ PANEL_KEYS = {
     "imagine-test": "imagine-test",
     "spanish": "spanish-original-test",
     "turk": "turk",
+    "gate300u": "gate300u",
+    "gate600u": "gate600u",
+    "gate300-aac": "gate300-aac",
+    "val-long-u": "val-long-u",
+    "val-everyday-u": "val-everyday-u",
+    "val-short-u": "val-short-u",
 }
+REPO_VALIDATION_PANELS = {"gate300u", "gate600u", "gate300-aac", "val-long-u", "val-everyday-u", "val-short-u"}
+VALIDATION_PANEL_MANIFEST = Path("competition/initials/evaluation/validation/validation-panels.manifest.json")
 EXACT_METRICS = ("exact_words@1", "exact_words@3", "exact_words@5")
 PROCESSED_CACHE_ROOT = VOLUME_ROOT / "processed-cache"
 VLLM_CACHE_VOLUME = VOLUME_ROOT / "vllm-cache"
@@ -160,7 +170,7 @@ GRID_PASS_THROUGH = {
     "memory-bonus": "memory_bonus",
     "memory-store": "memory_store",
 }
-GRID_ENTRY_KEYS = {"model", "panels", "general", "repeats", "data-version", *GRID_PASS_THROUGH}
+GRID_ENTRY_KEYS = {"model", "panels", "general", "general-input", "repeats", "data-version", *GRID_PASS_THROUGH}
 
 
 @dataclass(frozen=True)
@@ -512,6 +522,9 @@ def parse_grid_entry(value: Any, index: int) -> dict[str, Any]:
     general = value.get("general", True)
     if not isinstance(general, bool):
         raise ValueError(f"grid entry {index} general must be true or false")
+    general_input = value.get("general-input", "all")
+    if general_input not in GENERAL_INPUTS:
+        raise ValueError(f"grid entry {index} general-input must be one of {', '.join(sorted(GENERAL_INPUTS))}")
     if not panels and not general:
         raise ValueError(f"grid entry {index} needs panels unless general is true")
     repeats = value.get("repeats", 1)
@@ -534,6 +547,7 @@ def parse_grid_entry(value: Any, index: int) -> dict[str, Any]:
         "model": model.strip(),
         "panels": panels,
         "general": general,
+        "general_input": general_input,
         "repeats": repeats,
         "data_version": data_version,
         "options": dict(vars(normalized)),
@@ -579,6 +593,8 @@ def expand_grid_entries(entries: list[dict[str, Any]]) -> list[dict[str, Any]]:
         for repeat_index in range(entry["repeats"]):
             seed = repeat_seed(repeat_index)
             tag = result_tag(spec, options, seed)
+            if entry.get("general_input", "all") != "all":
+                tag = clean_name(f"{tag}-general-{entry['general_input']}", "result tag")
             if data_version != "v1" or override is not None:
                 tag = clean_name(f"{tag}-data-{data_version}", "result tag")
             if tag in seen_tags:
@@ -1124,13 +1140,27 @@ def prepare_evaluation_panels(panels: list[str], processed_dir: Path, log_dir: P
     prepare_runtime_panels(panels, processed_dir, data_version)
 
 
+def validation_panel_file(panel: str) -> tuple[Path, dict[str, Any]]:
+    manifest_path = workspace_root() / VALIDATION_PANEL_MANIFEST
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    filename = f"{panel}.jsonl"
+    files = manifest.get("files") or {}
+    if filename not in files:
+        raise ValueError(f"{manifest_path} has no pin for validation panel {panel!r}")
+    info = dict(files[filename])
+    path = manifest_path.parent / str(info["path"])
+    return path, info
+
+
 def panel_input(
     panel: str, processed_dir: Path = PROCESSED_DIR, cache_dir: Path = DATA_CACHE, data_version: str = "v1"
 ) -> dict[str, Any]:
     if panel not in PANEL_KEYS:
         raise ValueError(f"unknown panel {panel!r}")
     prepared_cache = prepared_eval_cache(data_version)
-    if panel in {"tm1-paper", "tm1-user2", "turk"}:
+    if panel in REPO_VALIDATION_PANELS:
+        path, info = validation_panel_file(panel)
+    elif panel in {"tm1-paper", "tm1-user2", "turk"}:
         prepared_path = prepared_cache / "prepared.json"
         prepared = json.loads(prepared_path.read_text(encoding="utf-8"))
         info = prepared["splits"][PANEL_KEYS[panel]]
@@ -1309,13 +1339,15 @@ def summarize_panel(panel: dict[str, Any], summary_path: Path) -> dict[str, Any]
     }
 
 
-def general_command(endpoint: str, tuned_model: str, output_dir: Path, seed: int = SEED) -> list[str]:
+def general_command(
+    endpoint: str, tuned_model: str, output_dir: Path, seed: int = SEED, input_path: Path = GENERAL_PROMPTS
+) -> list[str]:
     return [
         "python",
         "-m",
         "competition.initials.evaluation.general",
         "--input",
-        str(GENERAL_PROMPTS),
+        str(input_path),
         "--base-model",
         BASE_MODEL,
         "--tuned-model",
@@ -1409,11 +1441,15 @@ def self_distill_command(input_path: Path, output_dir: Path, endpoint: str, pool
     return command
 
 
-def run_general(endpoint: str, tuned_model: str, output_dir: Path, seed: int = SEED) -> dict[str, Any]:
+def run_general(
+    endpoint: str, tuned_model: str, output_dir: Path, seed: int = SEED, input_path: Path = GENERAL_PROMPTS
+) -> dict[str, Any]:
     if output_dir.exists():
         shutil.rmtree(output_dir)
     output_dir.mkdir(parents=True)
-    result = run_logged(general_command(endpoint, tuned_model, output_dir, seed=seed), output_dir / "general")
+    result = run_logged(
+        general_command(endpoint, tuned_model, output_dir, seed=seed, input_path=input_path), output_dir / "general"
+    )
     summary_path = output_dir / "summary.json"
     if not summary_path.is_file():
         raise RuntimeError(f"general check exited {result.returncode} before writing {summary_path}")
@@ -1632,16 +1668,19 @@ def run_evaluation_entry(
     processed_dir: Path,
     general: bool = True,
     data_version: str = "v1",
+    general_input: str = "all",
 ) -> dict[str, Any]:
     data_info = processed_data_info(processed_dir, data_version)
     panels_result = run_evaluation_panels(
         spec, panels, endpoint, output_dir, options, seed, processed_dir, data_version=data_version
     )
-    general_result = (
-        run_general(endpoint, spec["served_model"], output_dir / "general", seed=seed)
-        if general
-        else {"enabled": False, "categories": {}}
-    )
+    if general:
+        general_kwargs = {"seed": seed}
+        if general_input != "all":
+            general_kwargs["input_path"] = GENERAL_INPUTS[general_input]
+        general_result = run_general(endpoint, spec["served_model"], output_dir / "general", **general_kwargs)
+    else:
+        general_result = {"enabled": False, "categories": {}}
     training_selection = training_file_selection(spec, processed_dir)
     return {
         "panels": panels_result,
@@ -1807,6 +1846,7 @@ def run_grid_entries(
                 processed_dirs[data_version],
                 general=entry["general"],
                 data_version=data_version,
+                general_input=entry.get("general_input", "all"),
             )
         except Exception as error:  # noqa: BLE001 - one failed entry must not discard the rest of a paid grid
             elapsed = print_timing(f"entry-{position}-{entry['output_tag']}", entry_start)

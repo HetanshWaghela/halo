@@ -465,6 +465,27 @@ class ModalServeTest(unittest.TestCase):
         self.assertEqual([42, 17, 73], [row["seed"] for row in expanded])
         self.assertEqual(3, len({row["output_tag"] for row in expanded}))
 
+    def test_grid_accepts_instruction_only_general_input(self):
+        document = self.valid_grid_document()
+        document["runs"][0]["panels"] = []
+        document["runs"][0]["general"] = True
+        document["runs"][0]["general-input"] = "instruction"
+        entries = modal_serve.parse_grid_document(document)
+        self.assertEqual("instruction", entries[0]["general_input"])
+        expanded = modal_serve.expand_grid_entries(entries)
+        self.assertIn("general-instruction", expanded[0]["output_tag"])
+        document["runs"][0]["general-input"] = "knowledge"
+        with self.assertRaisesRegex(ValueError, "general-input"):
+            modal_serve.parse_grid_document(document)
+
+    def test_validation_panel_input_uses_committed_pins(self):
+        panel = modal_serve.panel_input("gate600u")
+        self.assertEqual(600, panel["rows"])
+        self.assertEqual("05c2471f4d3e28c7f60ec9b08f555976b43f82b1c5ea03fde92455d45cfb3371", panel["sha256"])
+        self.assertTrue(str(panel["path"]).endswith("competition/initials/evaluation/validation/gate600u.jsonl"))
+        self.assertTrue(Path(panel["path"]).is_file())
+        self.assertEqual(524, modal_serve.panel_input("val-long-u")["rows"])
+
     def test_grid_rejects_unknown_option_and_bad_values(self):
         document = self.valid_grid_document()
         document["runs"][0]["surprise"] = True

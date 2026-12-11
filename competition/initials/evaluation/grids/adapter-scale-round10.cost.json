@@ -1,0 +1,51 @@
+{
+  "adapter_materialization_commands": [
+    "python -m competition.initials.scripts.scale_adapter --input /mnt/halo/checkpoints/a31c3df9b3e1/initials-v3/checkpoint-13252 --output /mnt/halo/adapters/round10/initials-v3-checkpoint-13252-uniform075 --lambda 0.75",
+    "python -m competition.initials.scripts.scale_adapter --input /mnt/halo/checkpoints/a31c3df9b3e1/initials-v3/checkpoint-13252 --output /mnt/halo/adapters/round10/initials-v3-checkpoint-13252-uniform085 --lambda 0.85",
+    "python -m competition.initials.scripts.scale_adapter --input /mnt/halo/checkpoints/a31c3df9b3e1/initials-v3/checkpoint-13252 --output /mnt/halo/adapters/round10/initials-v3-checkpoint-13252-upper-mlp15-34-060 --lambda 0.6 --upper-mlp-layers 15-34",
+    "python -m competition.initials.scripts.scale_adapter --input /mnt/halo/checkpoints/a31c3df9b3e1/initials-v3/checkpoint-13252 --output /mnt/halo/adapters/round10/initials-v3-checkpoint-13252-upper-mlp15-34-075 --lambda 0.75 --upper-mlp-layers 15-34"
+  ],
+  "calculation": {
+    "instruction_seconds_per_scale": 39.268038748832865,
+    "scaling_entry_overhead_seconds": 88.0,
+    "student_pool_entry_overhead_seconds": 44.0,
+    "student_pool_generation_seconds": 164.51857209519366,
+    "typing_seconds_per_scale": 30.46640223985068
+  },
+  "estimate": {
+    "scaling_wall_seconds": 788.6722049434178,
+    "student_pool_wall_seconds": 208.51857209519366,
+    "total_cost_usd": 1.1883190093043454,
+    "total_wall_minutes": 16.61984628397686,
+    "total_wall_seconds": 997.1907770386115
+  },
+  "estimate_kind": "pre-run wall-clock estimate; no GPU job was run for this integration phase",
+  "grid": "adapter-scale-round10.grid.json",
+  "h100_hour_usd": 4.29,
+  "measured_inputs": {
+    "observed_entry_overhead_seconds": 44.0,
+    "old_draws": 128,
+    "old_five_panel_rows": 2143,
+    "old_five_panel_typing_entry_seconds": 522.316,
+    "old_general_one_seed_seconds_mean": 188.17033333333333,
+    "old_general_rows": 1428
+  },
+  "notes": [
+    "The dev panel itself is the 500-row dev-500 panel; no row-limit is set.",
+    "The instruction screen is the committed 298-row instruction-only subset of general_prompts.jsonl at one seed (42).",
+    "Scaling screens deliberately use 32 draws; 128 draws appear only in the gate/student-pool entry.",
+    "The student-pool entry writes grid-format scored-items artifacts for gate600u and the 75 seen-gate AAC rows.",
+    "Adapter artifacts are inputs to the grid and must be materialized with scale_adapter.py before launch."
+  ],
+  "schema": 1,
+  "work": {
+    "dev_draws_per_scale": 32,
+    "dev_rows_per_scale": 500,
+    "grid_entries": 11,
+    "instruction_items_per_scale": 298,
+    "instruction_seeds_per_scale": 1,
+    "scales": 5,
+    "student_pool_draws": 128,
+    "student_pool_rows": 675
+  }
+}

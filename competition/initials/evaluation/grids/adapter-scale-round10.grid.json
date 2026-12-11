@@ -1,0 +1,130 @@
+{
+  "schema": 1,
+  "runs": [
+    {
+      "model": "/mnt/halo/checkpoints/a31c3df9b3e1/initials-v3/checkpoint-13252",
+      "panels": [
+        "dev"
+      ],
+      "general": false,
+      "repeats": 1,
+      "draws": 32,
+      "temperature": 1.0,
+      "top-p": 1.0,
+      "decode": "filter",
+      "rank": "seqlogprob",
+      "data-version": "v3"
+    },
+    {
+      "model": "/mnt/halo/checkpoints/a31c3df9b3e1/initials-v3/checkpoint-13252",
+      "panels": [],
+      "general": true,
+      "general-input": "instruction",
+      "repeats": 1,
+      "data-version": "v3"
+    },
+    {
+      "model": "/mnt/halo/adapters/round10/initials-v3-checkpoint-13252-uniform075",
+      "panels": [
+        "dev"
+      ],
+      "general": false,
+      "repeats": 1,
+      "draws": 32,
+      "temperature": 1.0,
+      "top-p": 1.0,
+      "decode": "filter",
+      "rank": "seqlogprob",
+      "data-version": "v3"
+    },
+    {
+      "model": "/mnt/halo/adapters/round10/initials-v3-checkpoint-13252-uniform075",
+      "panels": [],
+      "general": true,
+      "general-input": "instruction",
+      "repeats": 1,
+      "data-version": "v3"
+    },
+    {
+      "model": "/mnt/halo/adapters/round10/initials-v3-checkpoint-13252-uniform085",
+      "panels": [
+        "dev"
+      ],
+      "general": false,
+      "repeats": 1,
+      "draws": 32,
+      "temperature": 1.0,
+      "top-p": 1.0,
+      "decode": "filter",
+      "rank": "seqlogprob",
+      "data-version": "v3"
+    },
+    {
+      "model": "/mnt/halo/adapters/round10/initials-v3-checkpoint-13252-uniform085",
+      "panels": [],
+      "general": true,
+      "general-input": "instruction",
+      "repeats": 1,
+      "data-version": "v3"
+    },
+    {
+      "model": "/mnt/halo/adapters/round10/initials-v3-checkpoint-13252-upper-mlp15-34-060",
+      "panels": [
+        "dev"
+      ],
+      "general": false,
+      "repeats": 1,
+      "draws": 32,
+      "temperature": 1.0,
+      "top-p": 1.0,
+      "decode": "filter",
+      "rank": "seqlogprob",
+      "data-version": "v3"
+    },
+    {
+      "model": "/mnt/halo/adapters/round10/initials-v3-checkpoint-13252-upper-mlp15-34-060",
+      "panels": [],
+      "general": true,
+      "general-input": "instruction",
+      "repeats": 1,
+      "data-version": "v3"
+    },
+    {
+      "model": "/mnt/halo/adapters/round10/initials-v3-checkpoint-13252-upper-mlp15-34-075",
+      "panels": [
+        "dev"
+      ],
+      "general": false,
+      "repeats": 1,
+      "draws": 32,
+      "temperature": 1.0,
+      "top-p": 1.0,
+      "decode": "filter",
+      "rank": "seqlogprob",
+      "data-version": "v3"
+    },
+    {
+      "model": "/mnt/halo/adapters/round10/initials-v3-checkpoint-13252-upper-mlp15-34-075",
+      "panels": [],
+      "general": true,
+      "general-input": "instruction",
+      "repeats": 1,
+      "data-version": "v3"
+    },
+    {
+      "model": "/mnt/halo/checkpoints/a31c3df9b3e1/initials-v3/checkpoint-13252",
+      "panels": [
+        "gate600u",
+        "gate300-aac"
+      ],
+      "general": false,
+      "repeats": 1,
+      "draws": 128,
+      "temperature": 1.0,
+      "top-p": 1.0,
+      "decode": "filter",
+      "rank": "seqlogprob",
+      "data-version": "v3"
+    }
+  ]
+}
