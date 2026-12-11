@@ -23,10 +23,11 @@ image = teacher_image()
 
 
 @app.function(image=image, cpu=2.0, memory=8192, volumes={"/mnt/halo": volume}, timeout=2 * 60 * 60)
-def prefetch_teacher_model(model_id: str, revision: str) -> dict[str, Any]:
-    """Download a teacher snapshot into the volume-backed HF cache without attaching a GPU."""
-    if not model_id.strip():
-        raise ValueError("model_id is required")
+def prefetch_teacher_model() -> dict[str, Any]:
+    """Download the pinned teacher snapshot into the volume-backed HF cache without attaching a GPU."""
+    validate_teacher_identity(TEACHER_MODEL_ID, TEACHER_REVISION)
+    model_id = TEACHER_MODEL_ID
+    revision = TEACHER_REVISION
     started = time.monotonic()
     from huggingface_hub import snapshot_download  # noqa: PLC0415
 
@@ -51,7 +52,7 @@ def prefetch_teacher_model(model_id: str, revision: str) -> dict[str, Any]:
 
 
 @app.local_entrypoint()
-def main(model_id: str = TEACHER_MODEL_ID, revision: str = TEACHER_REVISION) -> None:
-    validate_teacher_identity(model_id, revision)
-    result = prefetch_teacher_model.remote(model_id, revision)
+def main() -> None:
+    validate_teacher_identity(TEACHER_MODEL_ID, TEACHER_REVISION)
+    result = prefetch_teacher_model.remote()
     print(json.dumps(result, indent=2))

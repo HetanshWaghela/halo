@@ -365,8 +365,6 @@ PYTHONPATH=. modal run --detach competition/initials/scripts/modal_teacher_gate.
   --diagnostic-rows competition/initials/evaluation/validation/gate300.jsonl \
   --diagnostic-student-exact /mnt/halo/results/friday-gpu2-beam/initials-v3-checkpoint-13252-beam-rank-seqlogprob-data-v3/gate300/scored-items.jsonl \
   --run-name teacher-gate-r10-v1 \
-  --model-id google/gemma-4-26B-A4B-it \
-  --revision 4d7ae4984b7db7de8f8457170b3f1a419ee76d52 \
   --max-seconds 3776 \
   --max-cost-usd 4.50
 ```
@@ -440,6 +438,46 @@ PYTHONPATH=. modal run competition/initials/scripts/modal_teacher_gate.py \
 ```
 
 No second repair is allowed. The 11:15 IST rule is absolute: if the hardened gate has not passed its re-review by then, skip every teacher spend on Friday.
+
+## Hosted teacher tranche after a finalized pass
+
+Do not start this step from a `style_review_required` verdict. First download the finalized verdict and require both top-level fields to be true:
+
+```bash
+modal volume get initials-halo-runs /teacher-gate/teacher-gate-r10-v1/verdict.json - \
+  | python3 -c 'import json,sys; v=json.load(sys.stdin); print(v["status"], v["pass"])'
+```
+
+The output must be `complete True`. Upload the unseen-validation dialogue exclusions once, then run the default hosted route. It is a Modal CPU job only; generation is performed by the pinned `deepinfra` HF Inference Providers route and paid from HF credits, not by an H100.
+
+```bash
+modal volume put initials-halo-runs \
+  /Users/Hetansh/halo-comp/data-friday/exclude-dialogue-ids-u.txt \
+  /teacher-inputs/exclude-dialogue-ids-u.txt
+
+PYTHONPATH=. modal run --detach competition/initials/scripts/modal_teacher_tranche.py \
+  --route hosted \
+  --gate-verdict /mnt/halo/teacher-gate/teacher-gate-r10-v1/verdict.json \
+  --exclude-dialogue-ids /mnt/halo/teacher-inputs/exclude-dialogue-ids-u.txt \
+  --eval-panels competition/initials/evaluation/validation/gate300u.jsonl,competition/initials/evaluation/validation/gate600u.jsonl,competition/initials/evaluation/validation/gate300.jsonl,competition/initials/evaluation/validation/val-everyday-u.jsonl,competition/initials/evaluation/validation/val-long-u.jsonl,competition/initials/evaluation/validation/val-short-u.jsonl \
+  --run-name teacher-tranche-r10-v1 \
+  --row-target 16000 \
+  --hosted-max-cost-usd 40 \
+  --hosted-concurrency 8
+```
+
+The entry refuses before any paid request unless the finalized verdict passes the strict schema-2 check. It verifies the approved Hub revision, the live `deepinfra` conversational mapping and the router's reasoning-off, seed, max-token, temperature and top-p support before generation. Requests use the same messages and sampling as the 50-row hosted style read: max tokens 80, temperature 0.7, top-p 0.95, seeded nonzero generation. Concurrency is bounded at 8; HTTP 429 and 5xx responses retry with exponential backoff.
+
+Rows land under `/mnt/halo/teacher-tranche/teacher-tranche-r10-v1/`:
+
+- `teacher-tranche.jsonl`: accepted training rows;
+- `generation-attempts.jsonl`: every completed provider row, keyed by stable row id and prompt hash;
+- `hosted-spend.json`: the running token-count and HF-credit estimate;
+- `audit-100.jsonl`, `selected-seeds.jsonl`, `MANIFEST.json` and copied inputs.
+
+The hard spend cap is **$40 of HF credits**. The job records the running estimate after every row and admits no row whose conservative worst-case token charge would cross the cap. The pre-run estimate is about $0.47 to $0.96 for 16,000 accepted rows, so hitting the cap is a failure mode, not a normal finish. Stop conditions are `gate_refused`, `cap_exceeded`, `error` in `MANIFEST.json`, repeated provider failure after the retry budget, or a running estimate approaching $40. If the job stops, rerun the identical command and run name: completed rows are not requested again. A row-id or prompt-hash mismatch refuses the resume rather than mixing prompts.
+
+The old vLLM H100 implementation remains only as an explicit fallback with `--route self-hosted` (and its own `--max-cost-usd 2.00` GPU cap). Do not use it while the hosted provider route is healthy; using it means the hosted style read no longer measures the bulk serving stack.
 
 ## Conditional KL rescue
 

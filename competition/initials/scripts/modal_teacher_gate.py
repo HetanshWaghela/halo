@@ -615,8 +615,6 @@ def teacher_gate(
     fallback_rows_payload: dict[str, Any],
     *,
     run_name: str,
-    model_id: str,
-    revision: str,
     trust_remote_code: bool,
     template_kwargs_json: str,
     beam_width: int,
@@ -644,12 +642,12 @@ def teacher_gate(
         "run_name": run_name,
         "status": "running",
         "pass": False,
-        "model": {"id": model_id, "revision": revision, "trust_remote_code": trust_remote_code},
+        "model": {"id": TEACHER_MODEL_ID, "revision": TEACHER_REVISION, "trust_remote_code": trust_remote_code},
         "created_unix": time.time(),
     }
     model = None
     try:
-        validate_teacher_identity(model_id, revision)
+        validate_teacher_identity(TEACHER_MODEL_ID, TEACHER_REVISION)
         if smoke and not 1 <= smoke_rows <= 25:
             raise ValueError("smoke_rows must be from 1 to 25")
         if beam_width <= 0:
@@ -717,7 +715,7 @@ def teacher_gate(
             raise RuntimeError("CUDA is not available on the teacher gate worker")
         device = torch.device("cuda:0")
         tokenizer = AutoTokenizer.from_pretrained(
-            model_id, revision=revision or None, trust_remote_code=trust_remote_code
+            TEACHER_MODEL_ID, revision=TEACHER_REVISION, trust_remote_code=trust_remote_code
         )
         end_token_id = end_turn_token_id(tokenizer)
         prompt_info: dict[str, Any] = {"end_token_id": end_token_id, "template_kwargs": template_kwargs}
@@ -739,7 +737,7 @@ def teacher_gate(
         verdict["prompt_integrity"] = prompt_info
 
         cap.check("before teacher model load")
-        model = _load_exact_model(model_id, revision, trust_remote_code)
+        model = _load_exact_model(TEACHER_MODEL_ID, TEACHER_REVISION, trust_remote_code)
         cap.check("after teacher model load")
 
         if smoke:
@@ -970,8 +968,6 @@ def main(
     student_pools: str = "",
     fallback_rows: str = "",
     run_name: str = "teacher-gate-v1",
-    model_id: str = TEACHER_MODEL_ID,
-    revision: str = TEACHER_REVISION,
     trust_remote_code: bool = False,
     template_kwargs_json: str = "{}",
     style_prompt_repair: bool = False,
@@ -988,7 +984,7 @@ def main(
     finalize_only: bool = False,
     repair_style_only: bool = False,
 ) -> None:
-    validate_teacher_identity(model_id, revision)
+    validate_teacher_identity(TEACHER_MODEL_ID, TEACHER_REVISION)
     if finalize_only:
         verdict = finalize_teacher_gate.remote(
             run_name,
@@ -1005,8 +1001,6 @@ def main(
             read_payload(student_pools, "student-pools"),
             read_payload(fallback_rows, "fallback-rows"),
             run_name=run_name,
-            model_id=model_id,
-            revision=revision,
             trust_remote_code=trust_remote_code,
             template_kwargs_json=template_kwargs_json,
             beam_width=beam_width,

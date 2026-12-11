@@ -5,11 +5,13 @@ import math
 import sys
 import time
 import traceback
+import urllib.request
 from collections import Counter
 from pathlib import Path
 from typing import Any
 
 import modal
+from huggingface_hub import HfApi, InferenceClient
 
 _HERE = Path(__file__).resolve()
 REPO_ROOT = _HERE.parents[3] if len(_HERE.parents) > 3 else Path("/workspace")
@@ -19,6 +21,7 @@ if str(REPO_ROOT) not in sys.path:
 from competition.initials.data.noise import stable_shuffle  # noqa: E402
 from competition.initials.evaluation.jsonl import (  # noqa: E402
     canonical_json,
+    read_jsonl,
     sha256_file,
     sha256_text,
     write_json,
@@ -65,10 +68,31 @@ from competition.initials.teacher.gate import (  # noqa: E402
     checked_teacher_gate_verdict,
     validate_teacher_identity,
 )
+from competition.initials.teacher.hosted_style import (  # noqa: E402
+    HOSTED_PROVIDER,
+    validate_hosted_provider_info,
+    validate_router_model_info,
+)
+from competition.initials.teacher.hosted_tranche import (  # noqa: E402
+    HOSTED_TRANCHE_MAX_COST_USD,
+    HOSTED_TRANCHE_RETRIES,
+    HOSTED_TRANCHE_WORKERS,
+    HostedCostCapExceeded,
+    generate_hosted_tranche,
+)
+from competition.initials.teacher.selection import (  # noqa: E402
+    collect_teacher_pools,
+    ensure_teacher_source_files,
+    generated_reply_quality_reason,
+    prepare_teacher_pools,
+    select_teacher_seeds,
+    write_selection_debug,
+)
 
 app = modal.App("initials-teacher-tranche")
 volume = teacher_volume()
 image = teacher_image()
+HOSTED_MAX_SECONDS = 2 * 60 * 60
 
 
 def _json_object_payload(payload: dict[str, Any], name: str) -> dict[str, Any]:
@@ -87,8 +111,10 @@ def _json_object_payload(payload: dict[str, Any], name: str) -> dict[str, Any]:
     return value
 
 
-def _checked_gate_verdict(payload: dict[str, Any], model_id: str, revision: str) -> dict[str, Any]:
-    return checked_teacher_gate_verdict(_json_object_payload(payload, "teacher gate verdict"), model_id, revision)
+def _checked_gate_verdict(payload: dict[str, Any]) -> dict[str, Any]:
+    return checked_teacher_gate_verdict(
+        _json_object_payload(payload, "teacher gate verdict"), TEACHER_MODEL_ID, TEACHER_REVISION
+    )
 
 
 def _panel_rows(payload: dict[str, Any]) -> dict[str, list[dict[str, Any]]]:
@@ -168,6 +194,73 @@ def _audit_sample(rows: list[dict[str, Any]], seed: int, count: int) -> list[dic
     return [rows[index] for index in indices]
 
 
+def _prepare_tranche_inputs(
+    gate_payload: dict[str, Any],
+    exclude_payload: dict[str, Any],
+    panels_payload: dict[str, Any],
+    *,
+    row_target: int,
+    oversample: float,
+    everyday_share: float,
+    seed: int,
+    download_sources: bool,
+    selected_path: Path,
+) -> dict[str, Any]:
+    """Validate the gate and build the deterministic candidate rows shared by both routes."""
+    validate_teacher_identity(TEACHER_MODEL_ID, TEACHER_REVISION)
+    if row_target <= 0:
+        raise ValueError("row_target must be positive")
+    if oversample < 1.0:
+        raise ValueError("oversample must be at least 1")
+    gate_info = _checked_gate_verdict(gate_payload)
+    system_text = REPLY_PRIOR_SYSTEM_REPAIRED if gate_info["prompt_repair"] else REPLY_PRIOR_SYSTEM
+    excluded = load_excluded_dialogue_ids(exclude_payload.get("text", ""))
+    if not excluded and exclude_payload.get("remote_path"):
+        exclude_path = Path(str(exclude_payload["remote_path"]))
+        if not exclude_path.is_file():
+            raise FileNotFoundError(f"excluded-dialogue file is missing on the run volume: {exclude_path}")
+        excluded = load_excluded_dialogue_ids(exclude_path.read_text(encoding="utf-8"))
+    if not excluded:
+        raise ValueError("excluded-dialogue input is empty; refusing to risk held-out dialogue leakage")
+
+    lock_path = Path("/workspace/competition/initials/data/sources.lock")
+    lock = json.loads(lock_path.read_text(encoding="utf-8"))
+    raw_dir = DATA_CACHE / "raw"
+    source_check = ensure_teacher_source_files(lock, raw_dir, download_missing=download_sources)
+    pools, collect_stats = collect_teacher_pools(lock, raw_dir, seed)
+    prepared, prepare_stats = prepare_teacher_pools(pools, seed)
+    attempt_target = math.ceil(row_target * oversample)
+    seeds, selection_stats = select_teacher_seeds(
+        prepared,
+        seed=seed,
+        total_rows=attempt_target,
+        everyday_share=everyday_share,
+        excluded_dialogue_ids=excluded,
+    )
+    if not seeds:
+        raise RuntimeError("dialogue selection produced zero candidate rows")
+    selection_info = write_selection_debug(selected_path, seeds)
+    panels = _panel_rows(panels_payload)
+    panel_index = panel_target_index(panels)
+    panel_counts = {name: len(rows) for name, rows in sorted(panels.items())}
+    return {
+        "gate_info": gate_info,
+        "prompt_repair": bool(gate_info["prompt_repair"]),
+        "system_text": system_text,
+        "excluded": excluded,
+        "lock_path": lock_path,
+        "source_check": source_check,
+        "collect_stats": collect_stats,
+        "prepare_stats": prepare_stats,
+        "seeds": seeds,
+        "selection_stats": selection_stats,
+        "selection_info": selection_info,
+        "panels": panels,
+        "panel_index": panel_index,
+        "panel_counts": panel_counts,
+    }
+
+
 @app.function(image=image, gpu="H100", volumes={"/mnt/halo": volume}, timeout=3 * 60 * 60)
 def teacher_tranche(
     gate_payload: dict[str, Any],
@@ -175,8 +268,6 @@ def teacher_tranche(
     panels_payload: dict[str, Any],
     *,
     run_name: str,
-    model_id: str,
-    revision: str,
     trust_remote_code: bool,
     template_kwargs_json: str,
     seed: int,
@@ -210,59 +301,36 @@ def teacher_tranche(
         "schema": 1,
         "run_name": run_name,
         "status": "running",
-        "model": {"id": model_id, "revision": revision, "trust_remote_code": trust_remote_code},
+        "model": {"id": TEACHER_MODEL_ID, "revision": TEACHER_REVISION, "trust_remote_code": trust_remote_code},
         "created_unix": time.time(),
     }
     try:
-        validate_teacher_identity(model_id, revision)
-        if row_target <= 0:
-            raise ValueError("row_target must be positive")
-        if oversample < 1.0:
-            raise ValueError("oversample must be at least 1")
         if batch_size <= 0:
             raise ValueError("batch_size must be positive")
-        gate_info = _checked_gate_verdict(gate_payload, model_id, revision)
-        system_text = REPLY_PRIOR_SYSTEM_REPAIRED if gate_info["prompt_repair"] else REPLY_PRIOR_SYSTEM
-        excluded = load_excluded_dialogue_ids(exclude_payload.get("text", ""))
-        if not excluded and exclude_payload.get("remote_path"):
-            exclude_path = Path(str(exclude_payload["remote_path"]))
-            if not exclude_path.is_file():
-                raise FileNotFoundError(f"excluded-dialogue file is missing on the run volume: {exclude_path}")
-            excluded = load_excluded_dialogue_ids(exclude_path.read_text(encoding="utf-8"))
-        if not excluded:
-            raise ValueError("excluded-dialogue input is empty; refusing to risk held-out dialogue leakage")
-
-        from competition.initials.teacher.selection import (  # noqa: PLC0415
-            collect_teacher_pools,
-            ensure_teacher_source_files,
-            generated_reply_quality_reason,
-            prepare_teacher_pools,
-            select_teacher_seeds,
-            write_selection_debug,
-        )
-
-        lock_path = Path("/workspace/competition/initials/data/sources.lock")
-        lock = json.loads(lock_path.read_text(encoding="utf-8"))
-        raw_dir = DATA_CACHE / "raw"
-        source_check = ensure_teacher_source_files(lock, raw_dir, download_missing=download_sources)
-        pools, collect_stats = collect_teacher_pools(lock, raw_dir, seed)
-        prepared, prepare_stats = prepare_teacher_pools(pools, seed)
-        attempt_target = math.ceil(row_target * oversample)
-        seeds, selection_stats = select_teacher_seeds(
-            prepared,
-            seed=seed,
-            total_rows=attempt_target,
+        prepared_inputs = _prepare_tranche_inputs(
+            gate_payload,
+            exclude_payload,
+            panels_payload,
+            row_target=row_target,
+            oversample=oversample,
             everyday_share=everyday_share,
-            excluded_dialogue_ids=excluded,
+            seed=seed,
+            download_sources=download_sources,
+            selected_path=selected_path,
         )
-        if not seeds:
-            raise RuntimeError("dialogue selection produced zero candidate rows")
-        selection_info = write_selection_debug(selected_path, seeds)
+        gate_info = prepared_inputs["gate_info"]
+        system_text = prepared_inputs["system_text"]
+        excluded = prepared_inputs["excluded"]
+        lock_path = prepared_inputs["lock_path"]
+        source_check = prepared_inputs["source_check"]
+        collect_stats = prepared_inputs["collect_stats"]
+        prepare_stats = prepared_inputs["prepare_stats"]
+        seeds = prepared_inputs["seeds"]
+        selection_stats = prepared_inputs["selection_stats"]
+        selection_info = prepared_inputs["selection_info"]
+        panel_index = prepared_inputs["panel_index"]
+        panel_counts = prepared_inputs["panel_counts"]
         cap.check("after dialogue selection")
-
-        panels = _panel_rows(panels_payload)
-        panel_index = panel_target_index(panels)
-        panel_counts = {name: len(rows) for name, rows in sorted(panels.items())}
         template_kwargs = json.loads(template_kwargs_json or "{}")
         if not isinstance(template_kwargs, dict):
             raise ValueError("template_kwargs_json must decode to an object")
@@ -271,7 +339,7 @@ def teacher_tranche(
         from vllm import LLM, SamplingParams, TokensPrompt  # noqa: PLC0415
 
         tokenizer = AutoTokenizer.from_pretrained(
-            model_id, revision=revision or None, trust_remote_code=trust_remote_code
+            TEACHER_MODEL_ID, revision=TEACHER_REVISION, trust_remote_code=trust_remote_code
         )
         end_token_id = end_turn_token_id(tokenizer)
         rendered = _render_seed_prompts(tokenizer, seeds, template_kwargs, system_text)
@@ -279,10 +347,10 @@ def teacher_tranche(
         stop_ids = teacher_stop_token_ids(tokenizer)
         cap.check("before teacher engine load")
         engine_kwargs = {
-            "model": model_id,
-            "tokenizer": model_id,
-            "revision": revision or None,
-            "tokenizer_revision": revision or None,
+            "model": TEACHER_MODEL_ID,
+            "tokenizer": TEACHER_MODEL_ID,
+            "revision": TEACHER_REVISION,
+            "tokenizer_revision": TEACHER_REVISION,
             "trust_remote_code": trust_remote_code,
             "dtype": "bfloat16",
             "max_model_len": max_model_len,
@@ -379,8 +447,8 @@ def teacher_tranche(
                                 seed_row,
                                 reply,
                                 row_index=len(accepted_rows) + 1,
-                                model_id=model_id,
-                                model_revision=revision,
+                                model_id=TEACHER_MODEL_ID,
+                                model_revision=TEACHER_REVISION,
                                 decontamination=[],
                             )
                         )
@@ -486,14 +554,217 @@ def teacher_tranche(
     return manifest
 
 
+def _verified_hosted_client(timeout: float) -> InferenceClient:
+    """Verify the Hub revision, provider mapping and router capabilities before any paid request."""
+    validate_hosted_provider_info(
+        HfApi().model_info(TEACHER_MODEL_ID, expand=["inferenceProviderMapping"]), HOSTED_PROVIDER
+    )
+    with urllib.request.urlopen("https://router.huggingface.co/v1/models", timeout=timeout) as response:
+        validate_router_model_info(json.load(response), HOSTED_PROVIDER)
+    return InferenceClient(provider=HOSTED_PROVIDER, timeout=timeout)
+
+
+def _deadline_check(started: float, max_seconds: float) -> Any:
+    def check(stage: str) -> None:
+        elapsed = time.monotonic() - started
+        if elapsed >= max_seconds:
+            raise CapExceeded(f"hosted tranche time cap exceeded at {stage}: {elapsed:.1f}s of {max_seconds:.1f}s")
+
+    return check
+
+
+def _spend_document(path: Path) -> dict[str, Any]:
+    if not path.is_file():
+        return {}
+    try:
+        value = json.loads(path.read_text(encoding="utf-8"))
+    except json.JSONDecodeError:
+        return {}
+    return value if isinstance(value, dict) else {}
+
+
+@app.function(
+    image=image,
+    cpu=2.0,
+    memory=4096,
+    volumes={"/mnt/halo": volume},
+    timeout=HOSTED_MAX_SECONDS + 300,
+)
+def teacher_tranche_hosted(
+    gate_payload: dict[str, Any],
+    exclude_payload: dict[str, Any],
+    panels_payload: dict[str, Any],
+    *,
+    run_name: str,
+    seed: int,
+    row_target: int,
+    oversample: float,
+    everyday_share: float,
+    max_seconds: float,
+    max_cost_usd: float,
+    concurrency: int,
+    retries: int,
+    backoff_seconds: float,
+    request_timeout: float,
+    download_sources: bool,
+    audit_rows: int,
+) -> dict[str, Any]:
+    """Run the default bulk tranche through HF Inference Providers on a CPU worker."""
+    deprioritize_modal_client_path()
+    started = time.monotonic()
+    output_dir = VOLUME_ROOT / "teacher-tranche" / run_name
+    output_dir.mkdir(parents=True, exist_ok=True)
+    input_dir = output_dir / "inputs"
+    rows_path = output_dir / "teacher-tranche.jsonl"
+    audit_path = output_dir / "audit-100.jsonl"
+    attempts_path = output_dir / "generation-attempts.jsonl"
+    selected_path = output_dir / "selected-seeds.jsonl"
+    spend_path = output_dir / "hosted-spend.json"
+    manifest_path = output_dir / "MANIFEST.json"
+    error = None
+    hosted_generation: dict[str, Any] = {}
+    manifest: dict[str, Any] = {
+        "schema": 1,
+        "run_name": run_name,
+        "status": "running",
+        "route": "hosted",
+        "model": {"id": TEACHER_MODEL_ID, "revision": TEACHER_REVISION},
+        "created_unix": time.time(),
+    }
+    try:
+        validate_teacher_identity(TEACHER_MODEL_ID, TEACHER_REVISION)
+        if max_seconds <= 0:
+            raise ValueError("max_seconds must be positive")
+        if concurrency <= 0:
+            raise ValueError("concurrency must be positive")
+        prepared_inputs = _prepare_tranche_inputs(
+            gate_payload,
+            exclude_payload,
+            panels_payload,
+            row_target=row_target,
+            oversample=oversample,
+            everyday_share=everyday_share,
+            seed=seed,
+            download_sources=download_sources,
+            selected_path=selected_path,
+        )
+        gate_info = prepared_inputs["gate_info"]
+        client = _verified_hosted_client(request_timeout)
+        generation_started = time.monotonic()
+        commits = {"count": 0}
+
+        def commit_batch() -> None:
+            commits["count"] += 1
+            if commits["count"] == 1 or commits["count"] % 8 == 0:
+                volume.commit()
+
+        hosted_generation = generate_hosted_tranche(
+            prepared_inputs["seeds"],
+            client,
+            output_dir,
+            row_target=row_target,
+            panel_index=prepared_inputs["panel_index"],
+            excluded_dialogue_ids=prepared_inputs["excluded"],
+            prompt_repair=prepared_inputs["prompt_repair"],
+            seed=seed,
+            max_cost_usd=max_cost_usd,
+            max_workers=concurrency,
+            retries=retries,
+            backoff_seconds=backoff_seconds,
+            deadline_check=_deadline_check(generation_started, max_seconds),
+            batch_commit_hook=commit_batch,
+        )
+        volume.commit()
+        rows = read_jsonl(rows_path)
+        if not rows:
+            raise RuntimeError("teacher generation produced no acceptable rows")
+        validation = validate_teacher_training_rows(rows, prepared_inputs["excluded"])
+        audit = _audit_sample(rows, seed, audit_rows)
+        write_jsonl(audit_path, audit)
+        volume.commit()
+        generation_seconds = time.monotonic() - generation_started
+        manifest.update(
+            {
+                "status": "complete" if len(rows) >= row_target else "partial",
+                "input": {
+                    "sources_lock": {
+                        "path": str(prepared_inputs["lock_path"]),
+                        "sha256": sha256_file(prepared_inputs["lock_path"]),
+                    },
+                    "gate_verdict": copy_payload(gate_payload, input_dir / "teacher-gate-verdict.json"),
+                    "gate": gate_info,
+                    "excluded_dialogues": copy_payload(exclude_payload, input_dir / "exclude-dialogue-ids.txt"),
+                    "evaluation_panels": _copy_panel_inputs(panels_payload, input_dir),
+                    "evaluation_panel_rows": prepared_inputs["panel_counts"],
+                    "evaluation_panel_payloads_sha256": payload_list_hash(panels_payload),
+                },
+                "selection": {
+                    **prepared_inputs["selection_stats"],
+                    "collection": prepared_inputs["collect_stats"],
+                    "preparation": prepared_inputs["prepare_stats"],
+                    "source_check": prepared_inputs["source_check"],
+                    "selected_file": prepared_inputs["selection_info"],
+                },
+                "prompt": {
+                    "system_sha256": sha256_text(prepared_inputs["system_text"]),
+                    "prompt_repair": gate_info["prompt_repair"],
+                    "format": "openai-chat-messages",
+                },
+                "generation": {
+                    **hosted_generation,
+                    "oversample": oversample,
+                    "wall_seconds": generation_seconds,
+                    "rows_per_hour": len(rows) / generation_seconds * 3600 if generation_seconds else 0.0,
+                },
+                "validation": validation,
+                "artifacts": {
+                    "training_rows": file_info(rows_path),
+                    "audit_sample": file_info(audit_path),
+                    "generation_attempts": file_info(attempts_path),
+                    "selected_seeds": prepared_inputs["selection_info"],
+                    "hosted_spend": file_info(spend_path),
+                },
+            }
+        )
+    except GateVerdictRefused as exc:
+        error = {"type": "gate_refused", "message": str(exc)}
+        manifest["status"] = "gate_refused"
+    except (CapExceeded, HostedCostCapExceeded) as exc:
+        error = {"type": "cap_exceeded", "message": str(exc)}
+        manifest["status"] = "cap_exceeded"
+    except Exception as exc:  # the manifest is the operator-facing failure record
+        error = {"type": type(exc).__name__, "message": str(exc), "traceback": traceback.format_exc(limit=8)}
+        manifest["status"] = "error"
+    elapsed = time.monotonic() - started
+    if rows_path.is_file() and "artifacts" not in manifest:
+        manifest["artifacts"] = {"training_rows": file_info(rows_path)}
+    if attempts_path.is_file():
+        manifest.setdefault("artifacts", {})["generation_attempts"] = file_info(attempts_path)
+    if spend_path.is_file():
+        manifest.setdefault("artifacts", {})["hosted_spend"] = file_info(spend_path)
+    spend = hosted_generation.get("spend") or _spend_document(spend_path)
+    manifest["error"] = error
+    manifest["cost"] = {
+        "elapsed_seconds_including_output": elapsed,
+        "estimated_billed_seconds": math.ceil(elapsed),
+        "billable_resource": "modal-cpu-plus-hf-inference-providers",
+        "hf_provider_estimated_cost_usd": spend.get("estimated_cost_usd", 0.0),
+        "hf_provider_max_cost_usd": max_cost_usd,
+        "hf_provider_spend": spend,
+    }
+    write_json(manifest_path, manifest)
+    volume.commit()
+    print(canonical_json({"manifest": str(manifest_path), "status": manifest["status"]}), flush=True)
+    return manifest
+
+
 @app.local_entrypoint()
 def main(
     gate_verdict: str,
     exclude_dialogue_ids: str,
     eval_panels: str,
     run_name: str = "teacher-tranche-v1",
-    model_id: str = TEACHER_MODEL_ID,
-    revision: str = TEACHER_REVISION,
+    route: str = "hosted",
     trust_remote_code: bool = False,
     template_kwargs_json: str = "{}",
     seed: int = 42,
@@ -508,32 +779,63 @@ def main(
     gpu_memory_utilization: float = 0.90,
     max_seconds: float = 3000,
     max_cost_usd: float = 2.0,
+    hosted_max_seconds: float = HOSTED_MAX_SECONDS,
+    hosted_max_cost_usd: float = HOSTED_TRANCHE_MAX_COST_USD,
+    hosted_concurrency: int = HOSTED_TRANCHE_WORKERS,
+    hosted_retries: int = HOSTED_TRANCHE_RETRIES,
+    hosted_backoff_seconds: float = 1.0,
+    hosted_request_timeout: float = 120.0,
     download_sources: bool = False,
     audit_rows: int = 100,
 ) -> None:
-    validate_teacher_identity(model_id, revision)
-    manifest = teacher_tranche.remote(
-        read_payload(gate_verdict, "gate-verdict"),
-        read_payload(exclude_dialogue_ids, "exclude-dialogue-ids"),
-        compact_panel_payloads(eval_panels),
-        run_name=run_name,
-        model_id=model_id,
-        revision=revision,
-        trust_remote_code=trust_remote_code,
-        template_kwargs_json=template_kwargs_json,
-        seed=seed,
-        row_target=row_target,
-        oversample=oversample,
-        everyday_share=everyday_share,
-        batch_size=batch_size,
-        max_tokens=max_tokens,
-        temperature=temperature,
-        top_p=top_p,
-        max_model_len=max_model_len,
-        gpu_memory_utilization=gpu_memory_utilization,
-        max_seconds=max_seconds,
-        max_cost_usd=max_cost_usd,
-        download_sources=download_sources,
-        audit_rows=audit_rows,
-    )
+    validate_teacher_identity(TEACHER_MODEL_ID, TEACHER_REVISION)
+    if route not in {"hosted", "self-hosted"}:
+        raise ValueError("--route must be hosted or self-hosted")
+    gate_payload = read_payload(gate_verdict, "gate-verdict")
+    exclude_payload = read_payload(exclude_dialogue_ids, "exclude-dialogue-ids")
+    panels_payload = compact_panel_payloads(eval_panels)
+    if route == "hosted":
+        manifest = teacher_tranche_hosted.remote(
+            gate_payload,
+            exclude_payload,
+            panels_payload,
+            run_name=run_name,
+            seed=seed,
+            row_target=row_target,
+            oversample=oversample,
+            everyday_share=everyday_share,
+            max_seconds=hosted_max_seconds,
+            max_cost_usd=hosted_max_cost_usd,
+            concurrency=hosted_concurrency,
+            retries=hosted_retries,
+            backoff_seconds=hosted_backoff_seconds,
+            request_timeout=hosted_request_timeout,
+            download_sources=download_sources,
+            audit_rows=audit_rows,
+        )
+    else:
+        manifest = teacher_tranche.remote(
+            gate_payload,
+            exclude_payload,
+            panels_payload,
+            run_name=run_name,
+            trust_remote_code=trust_remote_code,
+            template_kwargs_json=template_kwargs_json,
+            seed=seed,
+            row_target=row_target,
+            oversample=oversample,
+            everyday_share=everyday_share,
+            batch_size=batch_size,
+            max_tokens=max_tokens,
+            temperature=temperature,
+            top_p=top_p,
+            max_model_len=max_model_len,
+            gpu_memory_utilization=gpu_memory_utilization,
+            max_seconds=max_seconds,
+            max_cost_usd=max_cost_usd,
+            download_sources=download_sources,
+            audit_rows=audit_rows,
+        )
     print(json.dumps({"status": manifest["status"], "cost": manifest["cost"]}, indent=2))
+    if manifest["status"] in {"error", "cap_exceeded", "gate_refused"}:
+        raise SystemExit(1)

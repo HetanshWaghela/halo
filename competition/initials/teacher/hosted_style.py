@@ -147,7 +147,8 @@ def validate_hosted_style_rows(
     }
 
 
-def _content_text(content: Any) -> str:
+def hosted_content_text(content: Any) -> str:
+    """Extract text from the OpenAI-compatible content shapes returned by hosted providers."""
     if isinstance(content, str):
         return content
     if isinstance(content, list):
@@ -159,8 +160,11 @@ def _content_text(content: Any) -> str:
     return str(content or "")
 
 
-def _usage_dict(output: Any) -> dict[str, int]:
+def hosted_usage_dict(output: Any) -> dict[str, int]:
+    """Extract token usage from either an object or a mapping-shaped provider response."""
     usage = getattr(output, "usage", None)
+    if usage is None and isinstance(output, dict):
+        usage = output.get("usage")
     if usage is None:
         return {}
     values = usage if isinstance(usage, dict) else vars(usage)
@@ -224,8 +228,8 @@ def generate_hosted_style_sample(
             if not choices:
                 raise RuntimeError(f"hosted style row {row['id']} returned no choices")
             message = getattr(choices[0], "message", None)
-            raw_text = _content_text(getattr(message, "content", ""))
-            usage = _usage_dict(output)
+            raw_text = hosted_content_text(getattr(message, "content", ""))
+            usage = hosted_usage_dict(output)
             prompt_tokens += int(usage.get("prompt_tokens", 0))
             completion_tokens += int(usage.get("completion_tokens", 0))
             estimated_cost = (prompt_tokens * input_usd_per_mtok + completion_tokens * output_usd_per_mtok) / 1_000_000

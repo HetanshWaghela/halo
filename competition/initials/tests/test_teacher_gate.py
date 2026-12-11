@@ -271,6 +271,41 @@ def test_non_soda_net_below_plus_10_fails_even_when_soda_carries_the_total():
     assert verdict["pass"] is False
 
 
+def test_non_soda_plus_10_boundary_passes_and_plus_9_closes_the_soda_hole():
+    rows = gate300_rows()
+    passing_states = states_for_specs(
+        rows,
+        {
+            "service": {"both": 80, "teacher_only": 10},
+            "nonhuman_everyday": {"both": 55, "teacher_only": 20},
+            "human": {"both": 30},
+        },
+    )
+    teacher, student = hit_flags(rows, passing_states)
+    passing = blind_verdict(rows, teacher, student, {str(row["id"]): False for row in rows})
+    assert passing["net_hits"] == 30
+    assert passing["non_soda"]["net_hits"] == 10
+    assert passing["checks"]["non_soda_net_at_least_plus_10"] is True
+    assert passing["pass"] is True
+
+    hole_states = states_for_specs(
+        rows,
+        {
+            "service": {"both": 80, "teacher_only": 9},
+            "nonhuman_everyday": {"both": 55, "teacher_only": 21},
+            "human": {"both": 30},
+        },
+    )
+    teacher, student = hit_flags(rows, hole_states)
+    hole = blind_verdict(rows, teacher, student, {str(row["id"]): False for row in rows})
+    assert hole["net_hits"] == 30
+    assert hole["by_source"]["soda"]["net_hits"] == 21
+    assert hole["non_soda"]["net_hits"] == 9
+    assert hole["human_written_everyday"]["net_hits"] == 0
+    assert hole["checks"]["non_soda_net_at_least_plus_10"] is False
+    assert hole["pass"] is False
+
+
 def test_negative_human_written_everyday_net_fails():
     rows = gate300_rows()
     states = dict(base_states(rows))

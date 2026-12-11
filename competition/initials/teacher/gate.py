@@ -235,14 +235,16 @@ def validate_unseen_gate_rows(rows: Sequence[dict[str, Any]], expected_rows: int
     digest = hashlib.sha256((("\n".join(row_ids(rows))) + "\n").encode("utf-8")).hexdigest()
     if digest != GATE_ID_DIGESTS[expected_rows]:
         raise ValueError("unseen gate rows do not match the frozen id sequence")
-    source_counts = Counter(str((row.get("meta") or {}).get("source", "")).lower() for row in rows)
-    if dict(source_counts) != EXPECTED_SOURCE_COUNTS[expected_rows]:
-        raise ValueError(f"unseen gate rows do not match the frozen source composition: {dict(source_counts)}")
     human_rows = sum(
         1 for row in rows if str((row.get("meta") or {}).get("source", "")).lower() in HUMAN_EVERYDAY_SOURCES
     )
     if human_rows != (40 if expected_rows == 300 else 80):
-        raise ValueError("unseen gate rows do not contain the frozen human-written everyday rows")
+        raise ValueError(
+            "unseen gate rows do not contain the frozen human-written everyday rows required by the source composition"
+        )
+    source_counts = Counter(str((row.get("meta") or {}).get("source", "")).lower() for row in rows)
+    if dict(source_counts) != EXPECTED_SOURCE_COUNTS[expected_rows]:
+        raise ValueError(f"unseen gate rows do not match the frozen source composition: {dict(source_counts)}")
     for index, row in enumerate(rows, 1):
         letters = str(row.get("letters", ""))
         if letters != letters_for(str(row.get("target", ""))):
