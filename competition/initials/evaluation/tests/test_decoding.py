@@ -5,7 +5,14 @@ import unittest
 
 from evaluation import decoding
 from evaluation._compat import letters_for
-from evaluation.decoding import draws_for_ranking, letters_match, letters_regex, matching_draws, parse_decode_mode
+from evaluation.decoding import (
+    draws_for_ranking,
+    letters_match,
+    letters_regex,
+    matching_draws,
+    parse_decode_mode,
+    visible_ranked_candidates,
+)
 from evaluation.scoring import rank_draws
 
 
@@ -98,6 +105,9 @@ class DecodingTest(unittest.TestCase):
         self.assertTrue(fallback)
         self.assertEqual(mismatched, selected)
         self.assertEqual(mismatched, draws_for_ranking(mismatched, letters, "free")[0])
+        ranked = rank_draws(selected, letters)
+        self.assertEqual([], visible_ranked_candidates(ranked, letters, "filter"))
+        self.assertEqual(ranked, visible_ranked_candidates(ranked, letters, "free"))
 
     def test_word_slots_match_prefixes_instead_of_exact_initials(self):
         letters = "oka w a t a trai tim"

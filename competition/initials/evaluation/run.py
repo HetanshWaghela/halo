@@ -26,6 +26,7 @@ from .decoding import (
     letters_match,
     letters_regex,
     max_tokens_for_letters,
+    visible_ranked_candidates,
 )
 from .jsonl import read_jsonl, sha256_file, sha256_text, write_json, write_jsonl
 from .panels import relabel_rows, training_texts_from_files
@@ -437,6 +438,10 @@ def _request_and_rank(
     else:
         ranked = legacy_ranked
         rank_fallback = True
+    visible_ranked = visible_ranked_candidates(ranked, constraint_letters, decode)
+    if len(visible_ranked) != len(ranked):
+        decode_info["display_suppressed_candidates"] = len(ranked) - len(visible_ranked)
+    ranked = visible_ranked
     pool = pool_for_item(candidates, row["target"], draws, ranked)
     public_request = dict(request_info)
     prompt_text = public_request.pop("prompt_text", None)

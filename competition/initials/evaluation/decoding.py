@@ -69,6 +69,13 @@ def matching_draws(draws: list[str], letters: str) -> list[str]:
     return [draw for draw in draws if letters_match(draw, letters)]
 
 
+def visible_ranked_candidates(ranked: list[dict[str, Any]], letters: str, decode: str) -> list[dict[str, Any]]:
+    """Suppress letter-invalid candidates at the display boundary of constrained decoding."""
+    if decode not in {"filter", "regex"}:
+        return list(ranked)
+    return [row for row in ranked if letters_match(str(row.get("text", "")), letters)]
+
+
 def draws_for_ranking(draws: list[str], letters: str, decode: str) -> tuple[list[str], bool]:
     """Return the draws to rank and whether filter mode had no matching draw."""
     parse_decode_mode(decode)
@@ -86,6 +93,9 @@ def decode_counts(items: list[dict[str, Any]], decode: str) -> dict[str, Any]:
         "draws": sum(len(item.get("draws", [])) for item in items),
         "letter_mismatches": sum(int(item.get("decode", {}).get("letter_mismatches", 0)) for item in items),
         "filter_fallbacks": sum(1 for item in items if item.get("decode", {}).get("filter_fallback", False)),
+        "display_suppressed_candidates": sum(
+            int(item.get("decode", {}).get("display_suppressed_candidates", 0)) for item in items
+        ),
     }
 
 

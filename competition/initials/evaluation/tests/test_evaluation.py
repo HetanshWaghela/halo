@@ -5,6 +5,7 @@ import threading
 import unittest
 from pathlib import Path
 
+import evaluation.mock_server as mock_server
 from evaluation._compat import letters_for
 from evaluation.baselines.ngram import beam_search, load_model, save_model, train_from_sentences
 from evaluation.fresh import build_files
@@ -175,6 +176,63 @@ class EvaluationTest(unittest.TestCase):
                 self.assertEqual(1.0, summary["scores"]["all"]["exact_words@1"]["rate"])
                 self.assertTrue((root / "out" / "per-item.jsonl").is_file())
         finally:
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=5)
+            with Handler.state.lock:
+                Handler.state.requests.clear()
+
+    def test_filter_fallback_is_suppressed_at_display_boundary(self) -> None:
+        server = serve("127.0.0.1", 0)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        original = mock_server._FIXTURES.get("q q")
+        mock_server._FIXTURES["q q"] = ["Zoo zoom."] * 8
+        try:
+            port = server.server_address[1]
+            with tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                prompt = "Conversation so far: (none)\n\nLetters: q q"
+                row = {
+                    "id": "x",
+                    "messages": [
+                        {"role": "user", "content": prompt},
+                        {"role": "assistant", "content": "Quick quiet."},
+                    ],
+                    "meta": {"letters": "q q", "group": "g", "wording": "new", "noise": "clean"},
+                }
+                items = root / "items.jsonl"
+                items.write_text(json.dumps(row) + "\n", encoding="utf-8")
+                args = argparse.Namespace(
+                    input_file=items,
+                    input_sha256=None,
+                    answers=None,
+                    cache=None,
+                    split="test",
+                    max_items=None,
+                    output_dir=root / "out",
+                    endpoint=f"http://127.0.0.1:{port}",
+                    model="mock",
+                    base_model=None,
+                    server_command=None,
+                    seed=42,
+                    batch_size=1,
+                    workers=1,
+                    timeout=10.0,
+                    wording=None,
+                    decode="filter",
+                )
+                summary = run(args)
+                self.assertEqual(1, summary["decode"]["filter_fallbacks"])
+                self.assertEqual(1, summary["decode"]["display_suppressed_candidates"])
+                item = read_jsonl(root / "out" / "per-item.jsonl")[0]
+                self.assertEqual([], item["ranked"])
+                self.assertEqual(0.0, summary["scores"]["all"]["exact_words@1"]["rate"])
+        finally:
+            if original is None:
+                mock_server._FIXTURES.pop("q q", None)
+            else:
+                mock_server._FIXTURES["q q"] = original
             server.shutdown()
             server.server_close()
             thread.join(timeout=5)
