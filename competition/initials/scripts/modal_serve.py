@@ -1026,8 +1026,18 @@ def terminate_process_group(process: subprocess.Popen[Any]) -> None:
         os.killpg(process.pid, signal.SIGTERM)
     except ProcessLookupError:
         return
-    with suppress(subprocess.TimeoutExpired):
-        process.wait(timeout=10.0)
+    term_deadline = time.monotonic() + 10.0
+    while True:
+        if not process_group_exists(process):
+            return
+        remaining = term_deadline - time.monotonic()
+        if remaining <= 0.0:
+            break
+        if process.poll() is None:
+            with suppress(subprocess.TimeoutExpired):
+                process.wait(timeout=min(0.1, remaining))
+        else:
+            time.sleep(min(0.05, remaining))
     try:
         os.killpg(process.pid, signal.SIGKILL)
     except ProcessLookupError:
