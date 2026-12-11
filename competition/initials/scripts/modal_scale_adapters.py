@@ -25,6 +25,7 @@ PARENT_ADAPTER = Path("/mnt/halo/checkpoints/a31c3df9b3e1/initials-v3/checkpoint
 OUTPUT_ROOT = Path("/mnt/halo/adapters/round10")
 SCALE_SPECS = (
     {"name": "initials-v3-checkpoint-13252-uniform075", "lambda": 0.75, "upper_mlp_layers": None},
+    {"name": "initials-v3-checkpoint-13252-uniform080", "lambda": 0.8, "upper_mlp_layers": None},
     {"name": "initials-v3-checkpoint-13252-uniform085", "lambda": 0.85, "upper_mlp_layers": None},
     {"name": "initials-v3-checkpoint-13252-upper-mlp15-34-060", "lambda": 0.6, "upper_mlp_layers": (15, 34)},
     {"name": "initials-v3-checkpoint-13252-upper-mlp15-34-075", "lambda": 0.75, "upper_mlp_layers": (15, 34)},

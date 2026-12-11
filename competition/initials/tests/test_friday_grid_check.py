@@ -64,6 +64,23 @@ class FridayGridCheckTest(unittest.TestCase):
         self.assertEqual("adapters/round10/friday-instruction-tail/checkpoint-512", paths[1])
         self.assertEqual("adapters/round10/friday-instruction-tail/checkpoint-1024", paths[2])
 
+    def test_scale_confirm_grid_covers_reference_and_two_scaled_adapters(self):
+        confirm = check_grid(ROOT / "scale-confirm-round13.grid.json", "scale-confirm")
+        paths = sorted({entry["volume_path"] for entry in confirm["model_paths"]})
+        self.assertEqual(
+            [
+                "adapters/round10/initials-v3-checkpoint-13252-uniform080",
+                "adapters/round10/initials-v3-checkpoint-13252-uniform085",
+                "checkpoints/a31c3df9b3e1/initials-v3/checkpoint-13252",
+            ],
+            paths,
+        )
+        self.assertGreater(confirm["covered_rows"], 0)
+
+    def test_scale_confirm_check_rejects_the_round10_scale_grid(self):
+        with self.assertRaises(ValueError):
+            check_grid(ROOT / "adapter-scale-round10.grid.json", "scale-confirm")
+
 
 if __name__ == "__main__":
     unittest.main()
