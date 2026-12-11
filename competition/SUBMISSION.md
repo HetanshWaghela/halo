@@ -18,7 +18,7 @@ This submission post-trains Nemotron 3.5 Bolt E2B for first-letter sentence expa
 
 ## Result
 
-The headline metric is exact words@3 equal-weighted across the six frozen panels. The adapter value is measured at 59.15 percent across seeds 42, 17 and 73. The previously quoted dev, tm1-cai and corrected-Turk subset mean is 62.62 percent, but that subset is diagnostic because the pre-measurement frozen grid defined all six panels. The plain base row is not measured yet, so this draft intentionally reports no comparative result. The measurement conditions are seeds 42, 17 and 73; 128 draws; temperature 1.0; top-p 1.0; filter decoding; sequence log-probability ranking; plain prompts; thinking disabled.
+The headline metric is exact words@3 equal-weighted across the six frozen panels. The adapter value is measured at 59.15 percent across seeds 42, 17 and 73. The plain base row is not measured yet, so this draft intentionally reports no comparative result. The measurement conditions are seeds 42, 17 and 73; 128 draws; temperature 1.0; top-p 1.0; filter decoding; sequence log-probability ranking; plain prompts; thinking disabled.
 
 ## How to reproduce
 
@@ -35,7 +35,7 @@ The command trains on one H100. Before publication, `INITIALS_DATA_REVISION` ins
 
 ## Limits
 
-The adapter is a research text-prediction component, not a complete communication aid and not a medical device. It needs a constrained decoder to guarantee that suggestions fit the typed letters. Exact search costs about 1 to 8 seconds per sentence on one H100 and is not the default path. Comparative frozen-test, fresh-item, checkpoint-1,024 capability, public-writeup, X-post, artifact-upload and offline-laptop evidence are still incomplete in this draft.
+The adapter is a research text-prediction component, not a complete communication aid and not a medical device. It needs a constrained decoder to guarantee that suggestions fit the typed letters. Exact search is slower than the default interactive path on one H100. Comparative frozen-test, fresh-item, checkpoint-1,024 capability, public-writeup, X-post, artifact-upload and offline-laptop evidence are still incomplete in this draft.
 
 ## Acknowledgment
 
