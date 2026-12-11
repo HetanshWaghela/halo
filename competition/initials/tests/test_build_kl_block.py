@@ -223,6 +223,41 @@ class BuildKlBlockTest(unittest.TestCase):
         self.assertEqual({"clean"}, {row["id"] for row in eligible})
         self.assertEqual(1, stats["general_check_overlap_rows_removed"])
 
+    def test_cli_defaults_to_the_shipped_recipe_for_the_in_place_sidecar(self):
+        args = kl.parse_args(
+            [
+                "--verified-answers",
+                "verified.jsonl",
+                "--existing-replay",
+                "existing.jsonl",
+                "--general-check",
+                "general.jsonl",
+                "--tokenizer-dir",
+                "tokenizer",
+                "--output-dir",
+                "out",
+            ]
+        )
+        self.assertEqual(kl.KLRESCUE_RECIPE, args.recipe)
+        self.assertEqual("initials-v4-klrescue.yaml", args.recipe.name)
+
+    def test_rule_shortfall_fails_instead_of_diluting(self):
+        vp, ep, gp = self.inputs()
+        with self.assertRaisesRegex(ValueError, "below the 7 minimum"):
+            kl.build_block(
+                vp,
+                ep,
+                gp,
+                self.tmp / "out",
+                TOKENIZER_DIR,
+                total_rows=20,
+                rule_cap=6,
+                plain_required=2,
+                min_rule_rows=7,
+                expected_existing_rows=None,
+                recipe_path=self.recipe(),
+            )
+
     def test_plain_shortfall_fails_instead_of_backfilling(self):
         vp, ep, gp = self.inputs()
         rows = [json.loads(line) for line in vp.read_text().splitlines()]
