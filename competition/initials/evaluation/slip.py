@@ -1,7 +1,7 @@
 """One-edit letter-input recovery for the exact constrained search."""
 
 import unicodedata
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, is_dataclass, replace
 from functools import cache
 from typing import Any
 
@@ -328,7 +328,10 @@ def merge_beam_candidates(
             if tier == 1 and edit is None:
                 continue
             logprob = float(row.logprob) - (float(penalty) if tier == 1 else 0.0)
-            candidate = type(row)(text=text, token_ids=row.token_ids, logprob=logprob)
+            if is_dataclass(row):
+                candidate = replace(row, text=text, token_ids=row.token_ids, logprob=logprob)
+            else:
+                candidate = type(row)(text=text, token_ids=row.token_ids, logprob=logprob)
             previous = merged.get(key)
             if previous is None or candidate.logprob > previous[0].logprob:
                 merged[key] = (candidate, tier)
