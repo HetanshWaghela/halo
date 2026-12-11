@@ -9,6 +9,7 @@ from typing import Any
 
 import modal
 
+from competition.initials.data.tail_assembler import PINNED_EXISTING_REPLAY_SHA256, PINNED_TYPING_SHA256
 from competition.initials.evaluation.jsonl import sha256_file, write_json
 from competition.initials.scripts import modal_serve
 from competition.initials.scripts.modal_checkpoints import link_checkpoints
@@ -132,6 +133,10 @@ def run_instruction_tail_modal(
     prompt_sha256: str,
     typing_path: str,
     existing_replay_path: str,
+    answer_sha256: str,
+    typing_sha256: str,
+    existing_replay_sha256: str,
+    expected_tail_sha256: str,
 ) -> dict[str, Any]:
     start = time.time()
     os.chdir("/workspace")
@@ -156,6 +161,10 @@ def run_instruction_tail_modal(
         Path("/workspace/competition/initials/recipes/initials-v3-instruction-tail.yaml"),
         Path(initial_adapter),
         prompt_sha256,
+        expected_answer_sha256=answer_sha256 or None,
+        expected_typing_sha256=typing_sha256 or None,
+        expected_existing_replay_sha256=existing_replay_sha256 or None,
+        expected_tail_sha256=expected_tail_sha256 or None,
     )
     training_root = checkpoint_root / TAIL_OUTPUT_NAME
     publish_root = modal_serve.VOLUME_ROOT / "adapters" / "round10" / run_name
@@ -209,9 +218,17 @@ def main(
     prompt_sha256: str = "",
     typing_path: str = "/mnt/halo/longdata/friday-typing-14336-u.jsonl",
     existing_replay_path: str = "/mnt/halo/distill/sd-v1/general-sd.jsonl",
+    answer_sha256: str = "",
+    typing_sha256: str = PINNED_TYPING_SHA256,
+    existing_replay_sha256: str = PINNED_EXISTING_REPLAY_SHA256,
+    expected_tail_sha256: str = "",
 ) -> None:
     if not prompt_sha256:
         raise ValueError("pass --prompt-sha256 from the regenerated prompt artifact")
+    if not answer_sha256:
+        raise ValueError("pass --answer-sha256 from the completed base-answer manifest")
+    if not expected_tail_sha256:
+        raise ValueError("pass --expected-tail-sha256 from the reviewed CPU dry run")
     document = run_instruction_tail_modal.remote(
         run_name,
         modal_serve.repo_commit(),
@@ -221,6 +238,10 @@ def main(
         prompt_sha256,
         typing_path,
         existing_replay_path,
+        answer_sha256,
+        typing_sha256,
+        existing_replay_sha256,
+        expected_tail_sha256,
     )
     print(
         json.dumps({"persist_dir": document["persist_dir"], "tail": document["receipt"]["outputs"]["tail"]}, indent=2)

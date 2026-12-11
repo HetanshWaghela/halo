@@ -229,6 +229,43 @@ class TailAssemblerTest(unittest.TestCase):
             self.assertEqual(1, stats["rule_check_failed_dropped"])
             self.assertEqual(1, stats["repeated_8gram_dropped"])
 
+
+    def test_dialogue_and_target_exclusions_remove_rows_before_selection(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            dialogues = {("typed-source", "dialogue-1")}
+            targets = {"100"}
+            typing_path = root / "typing.jsonl"
+            excluded_typing = typing_row(0)
+            excluded_typing["messages"][-1]["content"] = "100"
+            write_jsonl(typing_path, [excluded_typing])
+            selected, typing_stats = typing_rows(typing_path, 0, 42, SmallRenderer(), dialogues, targets)
+            self.assertEqual([], selected)
+            self.assertEqual(1, typing_stats["excluded_rows_dropped"])
+
+            verified_path = root / "verified.jsonl"
+            excluded_verified = verified_row(0, "rule")
+            excluded_verified["meta"]["source"] = "typed-source"
+            excluded_verified["meta"]["dialogue_id"] = "dialogue-1"
+            write_jsonl(verified_path, [excluded_verified])
+            rows, verified_stats = verified_replay_rows(
+                verified_path, rule_cap=1, plain_cap=0, seed=42, renderer=SmallRenderer(),
+                dialogue_exclusions=dialogues, target_exclusions=targets
+            )
+            self.assertEqual([], rows)
+            self.assertEqual(1, verified_stats["excluded_rows_dropped"])
+
+            existing_path = root / "existing.jsonl"
+            excluded_existing = existing_row(0, 20)
+            excluded_existing["messages"][-1]["content"] = "100"
+            write_jsonl(existing_path, [excluded_existing])
+            long_rows, ordinary_rows, _review, existing_stats = existing_replay_partitions(
+                existing_path, 42, {}, SmallRenderer(), dialogues, targets
+            )
+            self.assertEqual([], long_rows)
+            self.assertEqual([], ordinary_rows)
+            self.assertEqual(1, existing_stats["excluded_rows_dropped"])
+
     def test_layout_rejects_wrong_counts(self):
         rows = []
         with self.assertRaises(ValueError):

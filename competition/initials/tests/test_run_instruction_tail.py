@@ -160,6 +160,7 @@ class IntegratedTailTest(unittest.TestCase):
                 sha256_file(fixture["prompts"]),
                 expected_typing_sha256=sha256_file(fixture["typing"]),
                 expected_existing_replay_sha256=sha256_file(fixture["existing"]),
+                expected_answer_sha256=sha256_file(fixture["answers"]),
                 expected_answer_rows=4,
                 trainer=trainer,
                 renderer=SmallRenderer(),
@@ -218,6 +219,41 @@ class IntegratedTailTest(unittest.TestCase):
                 )
             self.assertEqual([], calls)
             self.assertFalse((root / "tail" / "tail.jsonl").exists())
+
+    def test_integrated_run_checks_the_tail_hash_before_training(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            fixture = self.write_fixture(root)
+            calls = []
+            with self.assertRaisesRegex(ValueError, "tail sha256 mismatch"):
+                run_integrated_tail(
+                    fixture["answer_manifest"],
+                    fixture["answers"],
+                    fixture["typing"],
+                    fixture["existing"],
+                    fixture["general"],
+                    fixture["tokenizer"],
+                    root / "tail",
+                    fixture["recipe"],
+                    fixture["adapter"],
+                    sha256_file(fixture["prompts"]),
+                    expected_typing_sha256=sha256_file(fixture["typing"]),
+                    expected_existing_replay_sha256=sha256_file(fixture["existing"]),
+                    expected_answer_sha256=sha256_file(fixture["answers"]),
+                    expected_tail_sha256="0" * 64,
+                    expected_answer_rows=4,
+                    trainer=lambda recipe, adapter: calls.append((recipe, adapter)),
+                    renderer=SmallRenderer(),
+                    assembler_options={
+                        "updates": fixture["updates"],
+                        "rule_cap": 2,
+                        "plain_cap": 2,
+                        "long_replay_rows": 1,
+                    },
+                )
+            self.assertEqual([], calls)
+            self.assertTrue((root / "tail" / "tail.jsonl").exists())
+
 
 
 if __name__ == "__main__":

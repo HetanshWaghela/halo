@@ -83,7 +83,10 @@ def run_integrated_tail(
     expected_prompt_sha256: str,
     expected_typing_sha256: str = PINNED_TYPING_SHA256,
     expected_existing_replay_sha256: str = PINNED_EXISTING_REPLAY_SHA256,
+    expected_answer_sha256: str | None = None,
+    expected_tail_sha256: str | None = None,
     expected_answer_rows: int | None = 1_528,
+    volume_input_root: Path | None = None,
     trainer: Trainer | None = None,
     renderer: Any = None,
     assembler_options: dict[str, Any] | None = None,
@@ -91,7 +94,12 @@ def run_integrated_tail(
     started = time.time()
     train_stage2.validate_adapter_dir(initial_adapter)
     answer_validation = validate_answer_manifest(
-        answer_manifest_path, answers_path, expected_prompt_sha256, expected_rows=expected_answer_rows
+        answer_manifest_path,
+        answers_path,
+        expected_prompt_sha256,
+        expected_rows=expected_answer_rows,
+        expected_answer_sha256=expected_answer_sha256,
+        volume_input_root=volume_input_root,
     )
     assemble_arguments = {
         "answer_manifest_path": answer_manifest_path,
@@ -101,6 +109,8 @@ def run_integrated_tail(
         "expected_typing_sha256": expected_typing_sha256,
         "expected_existing_replay_sha256": expected_existing_replay_sha256,
         "expected_answer_rows": expected_answer_rows,
+        "expected_answer_sha256": expected_answer_sha256,
+        "volume_input_root": volume_input_root,
         "renderer": renderer,
     }
     if assembler_options:
@@ -113,6 +123,9 @@ def run_integrated_tail(
         **assemble_arguments,
     )
     output_validation = validate_tail_outputs(manifest)
+    actual_tail_sha256 = manifest["outputs"]["tail"]["sha256"]
+    if expected_tail_sha256 is not None and actual_tail_sha256 != expected_tail_sha256:
+        raise ValueError(f"tail sha256 mismatch: expected {expected_tail_sha256}, got {actual_tail_sha256}")
     trainer = trainer or default_trainer
 
     receipt = {
@@ -131,6 +144,10 @@ def run_integrated_tail(
             "tokenizer_files": tokenizer_file_hashes(tokenizer_dir),
             "initial_adapter_files": adapter_hashes(initial_adapter),
             "expected_prompt_sha256": expected_prompt_sha256,
+            "expected_answer_sha256": expected_answer_sha256,
+            "expected_typing_sha256": expected_typing_sha256,
+            "expected_existing_replay_sha256": expected_existing_replay_sha256,
+            "expected_tail_sha256": expected_tail_sha256,
         },
         "answer_validation": answer_validation,
         "tail_manifest": manifest["manifest"],
@@ -169,7 +186,10 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--expected-prompt-sha256", required=True)
     parser.add_argument("--expected-typing-sha256", default=PINNED_TYPING_SHA256)
     parser.add_argument("--expected-existing-replay-sha256", default=PINNED_EXISTING_REPLAY_SHA256)
+    parser.add_argument("--expected-answer-sha256")
+    parser.add_argument("--expected-tail-sha256")
     parser.add_argument("--expected-answer-rows", type=int, default=1_528)
+    parser.add_argument("--volume-input-root", type=Path)
     return parser.parse_args(argv)
 
 
@@ -188,7 +208,10 @@ def main(argv: list[str] | None = None) -> None:
         args.expected_prompt_sha256,
         expected_typing_sha256=args.expected_typing_sha256,
         expected_existing_replay_sha256=args.expected_existing_replay_sha256,
+        expected_answer_sha256=args.expected_answer_sha256,
+        expected_tail_sha256=args.expected_tail_sha256,
         expected_answer_rows=args.expected_answer_rows,
+        volume_input_root=args.volume_input_root,
     )
     print(f"tail_sha256={receipt['outputs']['tail']['sha256']}")
     print(f"receipt={receipt['receipt']['path']}")

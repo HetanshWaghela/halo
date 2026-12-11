@@ -9,7 +9,9 @@ from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
+from competition.initials.data.contamination import normalize_words
 from competition.initials.data.noise import stable_int
+from competition.initials.data.typing_rows import load_dialogue_exclusions, load_target_texts
 from competition.initials.evaluation.jsonl import (
     canonical_json,
     iter_jsonl,
@@ -39,6 +41,9 @@ BASE_MODEL = "nvidia/NVIDIA-Nemotron-3.5-Bolt-E2B-BF16"
 BASE_REVISION = "a72c56a64fbff24246ca8ffb44e7e445c1d08631"
 PINNED_TYPING_SHA256 = "e842424e70adaba81b4aeb2be75be0567729726f2fde941befb0b1cc17a99ee5"
 PINNED_EXISTING_REPLAY_SHA256 = "af40d15af19bb5617cd05d499eabdfa25990bdae9564b2520d4631c2eaab1232"
+INITIALS_DIR = Path(__file__).resolve().parents[1]
+DEFAULT_DIALOGUE_EXCLUSIONS = INITIALS_DIR / "evaluation" / "validation" / "exclude-dialogue-ids-u.txt"
+DEFAULT_TARGET_EXCLUSIONS = INITIALS_DIR / "evaluation" / "validation" / "exclude-target-texts-u.txt"
 
 
 def row_id(row: dict[str, Any], source: Path) -> str:
@@ -108,6 +113,21 @@ def general_prompt_tokens(rows: list[dict[str, Any]]) -> dict[str, frozenset[str
             raise ValueError(f"general-check row {index} has no prompt text")
         tokens[str(row.get("id") or f"row-{index}")] = token_set(text)
     return tokens
+
+
+def load_tail_exclusions(
+    dialogue_path: Path = DEFAULT_DIALOGUE_EXCLUSIONS, target_path: Path = DEFAULT_TARGET_EXCLUSIONS
+) -> tuple[set[tuple[str, str]], set[str]]:
+    return load_dialogue_exclusions(dialogue_path), load_target_texts(target_path)
+
+
+def row_is_excluded(
+    row: dict[str, Any], dialogue_exclusions: set[tuple[str, str]], target_exclusions: set[str]
+) -> bool:
+    meta = row.get("meta") or {}
+    key = (str(meta.get("source", "")), str(meta.get("dialogue_id", "")))
+    target = normalize_words(final_assistant_text(row))
+    return key in dialogue_exclusions or target in target_exclusions
 
 
 def row_class(row: dict[str, Any]) -> str:
@@ -200,11 +220,27 @@ def select_deterministic(
     return [row for _key, _row_id, row in ordered], candidates
 
 
-def typing_rows(path: Path, count: int, seed: int, renderer: Any) -> tuple[list[dict[str, Any]], dict[str, int]]:
+def typing_rows(
+    path: Path,
+    count: int,
+    seed: int,
+    renderer: Any,
+    dialogue_exclusions: set[tuple[str, str]] | None = None,
+    target_exclusions: set[str] | None = None,
+) -> tuple[list[dict[str, Any]], dict[str, int]]:
     stats: Counter = Counter()
-    candidates = (row for row in iter_jsonl(path) if typing_candidate(row))
+
+    def candidates():
+        for row in iter_jsonl(path):
+            if not typing_candidate(row):
+                continue
+            if dialogue_exclusions is not None and row_is_excluded(row, dialogue_exclusions, target_exclusions or set()):
+                stats["excluded_rows_dropped"] += 1
+                continue
+            yield row
+
     selected, filtered_candidates = select_deterministic(
-        length_filtered(candidates, renderer, path, stats, "typing"), count, seed, "typing", path
+        length_filtered(candidates(), renderer, path, stats, "typing"), count, seed, "typing", path
     )
     return selected, {
         **dict(sorted(stats.items())),
@@ -213,12 +249,24 @@ def typing_rows(path: Path, count: int, seed: int, renderer: Any) -> tuple[list[
     }
 
 
+def localized_volume_path(path: Path, volume_input_root: Path | None) -> Path:
+    if volume_input_root is None:
+        return Path(path)
+    path = Path(path)
+    try:
+        relative = path.relative_to("/mnt/halo")
+    except ValueError:
+        return path
+    return Path(volume_input_root) / relative
+
+
 def validate_answer_manifest(
     manifest_path: Path,
     answers_path: Path,
     expected_prompt_sha256: str,
     expected_rows: int | None = None,
     expected_answer_sha256: str | None = None,
+    volume_input_root: Path | None = None,
 ) -> dict[str, Any]:
     if not manifest_path.is_file():
         raise ValueError(f"answer manifest does not exist: {manifest_path}")
@@ -240,7 +288,7 @@ def validate_answer_manifest(
         raise ValueError("answer manifest answer sha256 does not match the answer file")
     if expected_answer_sha256 is not None and answer_hash != expected_answer_sha256:
         raise ValueError("answer file sha256 does not match the caller-pinned answer hash")
-    drop_path = Path(str(drop_info.get("path") or ""))
+    drop_path = localized_volume_path(Path(str(drop_info.get("path") or "")), volume_input_root)
     if not drop_path.is_file():
         raise ValueError(f"answer drop file does not exist: {drop_path}")
     drop_hash = sha256_file(drop_path)
@@ -255,6 +303,7 @@ def validate_answer_manifest(
         raise ValueError("answer rows plus drop rows do not equal the prompt row count")
     if expected_rows is not None and input_rows != expected_rows:
         raise ValueError(f"answer manifest covers {input_rows} prompts, expected {expected_rows}")
+    prompt_path = localized_volume_path(Path(str(input_info.get("path") or "")), volume_input_root)
     return {
         "manifest_path": str(manifest_path),
         "manifest_sha256": sha256_file(manifest_path),
@@ -264,7 +313,7 @@ def validate_answer_manifest(
         "input_rows": input_rows,
         "answer_rows": len(answers),
         "drop_rows": len(drops),
-        "prompt_path": str(input_info.get("path") or ""),
+        "prompt_path": str(prompt_path),
     }
 
 
@@ -296,7 +345,13 @@ def validate_answer_rows_match_prompts(
 
 
 def verified_replay_rows(
-    path: Path, rule_cap: int, plain_cap: int, seed: int, renderer: Any
+    path: Path,
+    rule_cap: int,
+    plain_cap: int,
+    seed: int,
+    renderer: Any,
+    dialogue_exclusions: set[tuple[str, str]] | None = None,
+    target_exclusions: set[str] | None = None,
 ) -> tuple[list[dict[str, Any]], dict[str, int | float]]:
     rows = read_jsonl(path)
     rule = []
@@ -307,6 +362,9 @@ def verified_replay_rows(
         meta = row.get("meta") or {}
         kind = str(meta.get("prompt_kind", ""))
         answer = final_assistant_text(row)
+        if dialogue_exclusions is not None and row_is_excluded(row, dialogue_exclusions, target_exclusions or set()):
+            stats["excluded_rows_dropped"] += 1
+            continue
         if meta.get("model") != BASE_MODEL or meta.get("model_revision") != BASE_REVISION:
             stats["wrong_base_provenance_dropped"] += 1
             continue
@@ -384,7 +442,12 @@ def general_overlap_hit(
 
 
 def existing_replay_partitions(
-    path: Path, seed: int, general_tokens: dict[str, frozenset[str]], renderer: Any
+    path: Path,
+    seed: int,
+    general_tokens: dict[str, frozenset[str]],
+    renderer: Any,
+    dialogue_exclusions: set[tuple[str, str]] | None = None,
+    target_exclusions: set[str] | None = None,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]], dict[str, int | float]]:
     long_rows = []
     ordinary_rows = []
@@ -402,6 +465,9 @@ def existing_replay_partitions(
         meta = row.get("meta") or {}
         answers = assistant_texts(row)
         answer = answers[-1] if answers else ""
+        if dialogue_exclusions is not None and row_is_excluded(row, dialogue_exclusions, target_exclusions or set()):
+            stats["excluded_rows_dropped"] += 1
+            continue
         if not (
             meta.get("split") == "train"
             and meta.get("panel") == "general"
@@ -592,6 +658,10 @@ def assemble_tail(
     expected_typing_sha256: str | None = None,
     expected_existing_replay_sha256: str | None = None,
     expected_answer_rows: int | None = None,
+    expected_answer_sha256: str | None = None,
+    dialogue_exclusion_path: Path = DEFAULT_DIALOGUE_EXCLUSIONS,
+    target_exclusion_path: Path = DEFAULT_TARGET_EXCLUSIONS,
+    volume_input_root: Path | None = None,
 ) -> dict[str, Any]:
     if answer_manifest_path is None or general_check_path is None or expected_prompt_sha256 is None:
         raise ValueError("answer manifest, general check and expected prompt sha256 are required")
@@ -602,20 +672,29 @@ def assemble_tail(
     typing_hash = require_input_hash(typing_path, expected_typing_sha256, "typing input")
     existing_hash = require_input_hash(existing_replay_path, expected_existing_replay_sha256, "existing replay input")
     provenance = validate_answer_manifest(
-        answer_manifest_path, verified_path, expected_prompt_sha256, expected_rows=expected_answer_rows
+        answer_manifest_path,
+        verified_path,
+        expected_prompt_sha256,
+        expected_rows=expected_answer_rows,
+        expected_answer_sha256=expected_answer_sha256,
+        volume_input_root=volume_input_root,
     )
     answers = read_jsonl(verified_path)
-    drop_info = json.loads(answer_manifest_path.read_text(encoding="utf-8"))["outputs"]["dropped"]
-    drops = read_jsonl(Path(drop_info["path"]))
+    drops = read_jsonl(Path(provenance["drops_path"]))
     validate_answer_rows_match_prompts(answers, drops, Path(provenance["prompt_path"]))
 
     typing_count = updates * typing_per_update
     replay_count = updates * replay_per_update
-    typing, typing_stats = typing_rows(typing_path, typing_count, seed, renderer)
-    verified, verified_stats = verified_replay_rows(verified_path, rule_cap, plain_cap, seed, renderer)
+    dialogue_exclusions, target_exclusions = load_tail_exclusions(dialogue_exclusion_path, target_exclusion_path)
+    typing, typing_stats = typing_rows(
+        typing_path, typing_count, seed, renderer, dialogue_exclusions, target_exclusions
+    )
+    verified, verified_stats = verified_replay_rows(
+        verified_path, rule_cap, plain_cap, seed, renderer, dialogue_exclusions, target_exclusions
+    )
     general_tokens = general_prompt_tokens(read_jsonl(general_check_path))
     long_candidates, ordinary_candidates, loop_review, existing_stats = existing_replay_partitions(
-        existing_replay_path, seed, general_tokens, renderer
+        existing_replay_path, seed, general_tokens, renderer, dialogue_exclusions, target_exclusions
     )
     long_selected = long_candidates[:long_replay_rows]
     ordinary_needed = replay_count - len(verified) - len(long_selected)
@@ -692,6 +771,8 @@ def assemble_tail(
             "answer_manifest": {"path": str(answer_manifest_path), "sha256": sha256_file(answer_manifest_path)},
             "existing_replay": {"path": str(existing_replay_path), "sha256": existing_hash},
             "general_check": {"path": str(general_check_path), "sha256": sha256_file(general_check_path)},
+            "dialogue_exclusions": {"path": str(dialogue_exclusion_path), "sha256": sha256_file(dialogue_exclusion_path)},
+            "target_exclusions": {"path": str(target_exclusion_path), "sha256": sha256_file(target_exclusion_path)},
         },
         "answer_provenance": provenance,
         "counts": counts,
@@ -722,6 +803,11 @@ def main() -> None:
     parser.add_argument("--updates", type=int, default=UPDATES)
     parser.add_argument("--expected-typing-sha256")
     parser.add_argument("--expected-existing-replay-sha256")
+    parser.add_argument("--expected-answer-sha256")
+    parser.add_argument("--expected-answer-rows", type=int)
+    parser.add_argument("--volume-input-root", type=Path)
+    parser.add_argument("--dialogue-exclusions", type=Path, default=DEFAULT_DIALOGUE_EXCLUSIONS)
+    parser.add_argument("--target-exclusions", type=Path, default=DEFAULT_TARGET_EXCLUSIONS)
     args = parser.parse_args()
     manifest = assemble_tail(
         args.typing,
@@ -736,6 +822,11 @@ def main() -> None:
         tokenizer_dir=args.tokenizer_dir,
         expected_typing_sha256=args.expected_typing_sha256,
         expected_existing_replay_sha256=args.expected_existing_replay_sha256,
+        expected_answer_sha256=args.expected_answer_sha256,
+        expected_answer_rows=args.expected_answer_rows,
+        dialogue_exclusion_path=args.dialogue_exclusions,
+        target_exclusion_path=args.target_exclusions,
+        volume_input_root=args.volume_input_root,
     )
     counts = manifest["counts"]
     print(
