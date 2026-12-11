@@ -377,6 +377,7 @@ def constrained_beam_search(
     exact_slots: set[int] | frozenset[int] | None = None,
     banned_texts: set[str] | frozenset[str] | None = None,
     word_bonuses: tuple[SearchWordBonus, ...] = (),
+    deadline_check: Any | None = None,
 ) -> list[BeamCandidate] | tuple[list[BeamCandidate], dict[str, int]]:
     """Search letter-valid completions without renormalizing model probabilities.
 
@@ -421,6 +422,8 @@ def constrained_beam_search(
         finished_best: dict[str, float] = {}
 
         while active and stats["steps"] < max_new_tokens:
+            if deadline_check is not None:
+                deadline_check()
             end_values = logprobs[:, fsa.end_token_id].detach().cpu().tolist()
             for parent, beam in enumerate(active):
                 end_state = fsa.advance(beam.state, fsa.end_token_id)
@@ -457,6 +460,8 @@ def constrained_beam_search(
                 if past is None:
                     raise RuntimeError("model stopped returning past_key_values during search")
                 logprobs = _raw_logprobs(outputs.logits[:, -1, :])
+                if deadline_check is not None:
+                    deadline_check()
                 stats["forward_tokens"] += len(selected)
                 active = [
                     _Beam(
@@ -515,6 +520,7 @@ def batched_sequence_logprobs(
     completion_ids_list: list[list[int] | tuple[int, ...]],
     device: torch.device | str | None = None,
     batch_size: int = 8,
+    deadline_check: Any | None = None,
 ) -> list[float]:
     """Score same-prompt completions in length-homogeneous batches.
 
@@ -540,6 +546,8 @@ def batched_sequence_logprobs(
     for completion_length in sorted(by_length):
         group = by_length[completion_length]
         for offset in range(0, len(group), batch_size):
+            if deadline_check is not None:
+                deadline_check()
             chunk = group[offset : offset + batch_size]
             input_rows = [prompt + completion for _index, completion in chunk]
             ids = torch.tensor(input_rows, dtype=torch.long, device=device)
@@ -562,6 +570,8 @@ def batched_sequence_logprobs(
                     if not math.isfinite(total):
                         raise RuntimeError("sequence log-probability is not finite")
                     scores[index] = total
+            if deadline_check is not None:
+                deadline_check()
     return scores
 
 

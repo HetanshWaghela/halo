@@ -20,6 +20,8 @@ from competition.initials.evaluation.scoring import exact_at_k, rank_draws
 H100_HOUR_USD = 4.29
 TEACHER_MODEL_ID = "google/gemma-4-26B-A4B-it"
 TEACHER_REVISION = "4d7ae4984b7db7de8f8457170b3f1a419ee76d52"
+HOSTED_STYLE_ROUTE = "hf-inference-providers"
+HOSTED_STYLE_PROVIDER = "deepinfra"
 REPLY_PRIOR_SYSTEM = (
     "You are completing a dialogue. Write the next reply as the person labeled B. "
     "Write one natural reply of at most 25 words and nothing else."

@@ -60,7 +60,11 @@ from competition.initials.teacher.core import (  # noqa: E402
     training_row_for_reply,
     validate_teacher_training_rows,
 )
-from competition.initials.teacher.gate import GateVerdictRefused, checked_teacher_gate_verdict  # noqa: E402
+from competition.initials.teacher.gate import (  # noqa: E402
+    GateVerdictRefused,
+    checked_teacher_gate_verdict,
+    validate_teacher_identity,
+)
 
 app = modal.App("initials-teacher-tranche")
 volume = teacher_volume()
@@ -210,8 +214,7 @@ def teacher_tranche(
         "created_unix": time.time(),
     }
     try:
-        if not model_id.strip():
-            raise ValueError("model_id is required")
+        validate_teacher_identity(model_id, revision)
         if row_target <= 0:
             raise ValueError("row_target must be positive")
         if oversample < 1.0:
@@ -319,6 +322,7 @@ def teacher_tranche(
                         skip_special_tokens=False,
                     )
                     outputs = llm.generate(prompts, sampling)
+                    cap.check(f"after generation batch {batch_index}")
                     for seed_row, rendered_row, output in zip(seed_batch, rendered_batch, outputs, strict=True):
                         if len(accepted_rows) >= row_target:
                             break
@@ -507,6 +511,7 @@ def main(
     download_sources: bool = False,
     audit_rows: int = 100,
 ) -> None:
+    validate_teacher_identity(model_id, revision)
     manifest = teacher_tranche.remote(
         read_payload(gate_verdict, "gate-verdict"),
         read_payload(exclude_dialogue_ids, "exclude-dialogue-ids"),

@@ -32,6 +32,7 @@ from competition.initials.scripts.modal_teacher_common import (  # noqa: E402
     copy_payload,
     deprioritize_modal_client_path,
     jsonl_payload,
+    payload_hash,
     read_payload,
     teacher_image,
     teacher_volume,
@@ -40,12 +41,10 @@ from competition.initials.scripts.modal_teacher_common import (  # noqa: E402
 from competition.initials.teacher.core import (  # noqa: E402
     H100_HOUR_USD,
     REPLY_PRIOR_SYSTEM,
-    REPLY_PRIOR_SYSTEM_REPAIRED,
     TEACHER_MODEL_ID,
     TEACHER_REVISION,
     CapExceeded,
     CostCap,
-    clean_candidate_text,
     conversation_block_from_prompt,
     encode_rendered_prompt,
     end_turn_token_id,
@@ -54,14 +53,15 @@ from competition.initials.teacher.core import (  # noqa: E402
     normalize_panel_rows,
     render_chat_prompt,
     reply_prior_messages,
-    strip_empty_thought_prefix,
-    teacher_stop_token_ids,
 )
 from competition.initials.teacher.gate import (  # noqa: E402
     BLIND_GENERATION,
     GATE300U_ROWS,
+    GATE300U_SHA256,
     GATE600U_ROWS,
+    GATE600U_SHA256,
     LIKELIHOOD_RERANK,
+    SEEN_GATE300_SHA256,
     aac_diagnostic,
     artifact_rows_by_id,
     completion_ids_for_scoring,
@@ -71,10 +71,20 @@ from competition.initials.teacher.gate import (  # noqa: E402
     projection_seconds,
     rerank_candidates_by_teacher,
     row_ids,
-    style_sample_indices,
     unique_pool_texts,
+    validate_student_exact_artifact,
+    validate_student_pool_artifact,
+    validate_teacher_identity,
     validate_unseen_gate_rows,
     validation_domain,
+)
+from competition.initials.teacher.hosted_style import (  # noqa: E402
+    HOSTED_MAX_TOKENS,
+    HOSTED_PROVIDER,
+    HOSTED_ROUTE,
+    HOSTED_TEMPERATURE,
+    HOSTED_TOP_P,
+    validate_hosted_style_rows,
 )
 
 app = modal.App("initials-teacher-gate")
@@ -84,6 +94,52 @@ image = teacher_image()
 PROJECTION_CHECK_ROWS = 25
 PROJECTION_LIMIT_SECONDS = 35 * 60
 GATE_CAP_SECONDS = int(4.50 * 3600 / H100_HOUR_USD)
+
+
+def _require_payload_hash(payload: dict[str, Any], expected: str, name: str) -> None:
+    actual = payload_hash(payload)
+    if actual != expected:
+        raise ValueError(f"{name} sha256 mismatch: expected {expected}, got {actual or '<unavailable>'}")
+
+
+def _complete_generation_evidence(verdict: dict[str, Any]) -> tuple[str, dict[str, Any]]:
+    generation = verdict.get("generation") if isinstance(verdict.get("generation"), dict) else {}
+    if generation.get("fallback_triggered"):
+        return "fallback_rerank_predictions", generation.get("likelihood_rerank") or {}
+    return "blind_predictions", generation.get("blind_exact") or {}
+
+
+def _require_finalizable_run(output_dir: Path, verdict: dict[str, Any]) -> str:
+    if verdict.get("status") != "style_review_required":
+        raise ValueError("only a completed generation waiting for style review can be finalized")
+    artifact_key, evidence = _complete_generation_evidence(verdict)
+    if evidence.get("complete") is not True or evidence.get("rows_completed") != evidence.get("rows_total"):
+        raise ValueError("generation evidence is incomplete; refusing to finalize stale artifacts")
+    generation = verdict.get("generation") if isinstance(verdict.get("generation"), dict) else {}
+    style = generation.get("style") if isinstance(generation.get("style"), dict) else {}
+    if style.get("rows") not in (0, 50):
+        raise ValueError("the style generation state is malformed; refusing to finalize")
+    artifacts = verdict.get("artifacts") if isinstance(verdict.get("artifacts"), dict) else {}
+    if artifact_key not in artifacts:
+        raise ValueError("required prediction artifact metadata is missing")
+    active_style_key = "repaired_style_sample" if style.get("prompt_repair") else "style_sample"
+    if style.get("rows") == 50 and active_style_key not in artifacts:
+        raise ValueError("the active style sample artifact metadata is missing")
+    for key, info in artifacts.items():
+        filename = str((info or {}).get("path", ""))
+        expected = str((info or {}).get("sha256", ""))
+        path = output_dir / filename
+        if not filename or not path.is_file() or sha256_file(path) != expected:
+            raise ValueError(f"artifact {key} is missing or changed after generation")
+    if style.get("rows") == 50:
+        style_path = output_dir / str((artifacts.get(active_style_key) or {}).get("path", ""))
+        if not style_path.is_file():
+            raise ValueError("the active style sample artifact file is missing")
+        sample_hash = sha256_file(style_path)
+        if style.get("sample_sha256") != sample_hash:
+            raise ValueError("generation style evidence does not match the active style sample")
+        return sample_hash
+    return ""
 
 
 def _prompt_integrity(tokenizer: Any, rendered_rows: list[dict[str, Any]]) -> dict[str, Any]:
@@ -164,103 +220,6 @@ def _load_exact_model(model_id: str, revision: str, trust_remote_code: bool) -> 
     return model
 
 
-def _write_style_template(path: Path, sample_path: Path) -> None:
-    write_json(
-        path,
-        {
-            "schema": 1,
-            "sample_sha256": file_info(sample_path)["sha256"],
-            "bad_count": None,
-            "bad_row_ids": [],
-            "reviewer": "",
-            "notes": "Mark wrong-speaker replies, assistant boilerplate, thought or markup leaks, and unusable text.",
-        },
-    )
-
-
-def _run_style_sample(
-    rows: list[dict[str, Any]],
-    rendered_rows: list[dict[str, Any]],
-    output_path: Path,
-    template_path: Path,
-    *,
-    model: Any,
-    tokenizer: Any,
-    device: Any,
-    seed: int,
-    max_new_tokens: int,
-    temperature: float,
-    top_p: float,
-    cap: CostCap,
-    prompt_repair: bool = False,
-) -> dict[str, Any]:
-    import torch  # noqa: PLC0415
-
-    if len(rows) != len(rendered_rows):
-        raise ValueError("style rows and rendered prompts do not align")
-    stop_ids = teacher_stop_token_ids(tokenizer)
-    started = time.monotonic()
-    written = 0
-    with open(output_path, "w", encoding="utf-8") as handle:
-        for index, (row, rendered) in enumerate(zip(rows, rendered_rows, strict=True), 1):
-            cap.check(f"style reply {index}")
-            torch.manual_seed(seed + index)
-            if torch.cuda.is_available():
-                torch.cuda.manual_seed_all(seed + index)
-            input_ids = torch.tensor([rendered["prompt_ids"]], dtype=torch.long, device=device)
-            generate_kwargs = {
-                "input_ids": input_ids,
-                "max_new_tokens": max_new_tokens,
-                "do_sample": temperature > 0,
-                "eos_token_id": stop_ids,
-                "pad_token_id": stop_ids[0],
-                "use_cache": True,
-            }
-            if temperature > 0:
-                generate_kwargs["temperature"] = temperature
-                generate_kwargs["top_p"] = top_p
-            with torch.inference_mode():
-                generated = model.generate(**generate_kwargs)
-            generated_token_count = int(generated.shape[-1] - len(rendered["prompt_ids"]))
-            completion_ids = generated[0, len(rendered["prompt_ids"]) :].detach().cpu().tolist()
-            while completion_ids and completion_ids[-1] in stop_ids:
-                completion_ids.pop()
-            try:
-                raw_text = tokenizer.decode(
-                    completion_ids, skip_special_tokens=False, clean_up_tokenization_spaces=False
-                )
-            except TypeError:
-                raw_text = tokenizer.decode(completion_ids, skip_special_tokens=False)
-            reply = clean_candidate_text(strip_empty_thought_prefix(raw_text))
-            write_row(
-                handle,
-                {
-                    "id": row["id"],
-                    "source": str((row.get("meta") or {}).get("source", "")),
-                    "validation_domain": validation_domain(row),
-                    "conversation": rendered["conversation"],
-                    "reply": reply,
-                    "raw_text": raw_text,
-                    "completion_tokens": generated_token_count,
-                    "prompt_sha256": rendered["prompt_sha256"],
-                },
-            )
-            written += 1
-    volume.commit()
-    _write_style_template(template_path, output_path)
-    volume.commit()
-    return {
-        "rows": written,
-        "wall_seconds": time.monotonic() - started,
-        "max_new_tokens": max_new_tokens,
-        "temperature": temperature,
-        "top_p": top_p,
-        "seed": seed,
-        "stop_token_ids": stop_ids,
-        "prompt_repair": prompt_repair,
-    }
-
-
 def _run_exact_rows(
     rows: list[dict[str, Any]],
     rendered_rows: list[dict[str, Any]],
@@ -297,7 +256,9 @@ def _run_exact_rows(
                 fsa=fsa,
                 device=device,
                 return_stats=True,
+                deadline_check=lambda index=index: cap.check(f"{label} exact search inside row {index}"),
             )
+            cap.check(f"{label} exact search after row {index}")
             ranked_all = exact_beam_ranked(candidates)
             ranked = ranked_all[:3]
             scores = score_item(row["target"], ranked)
@@ -397,7 +358,9 @@ def _run_likelihood_rerank(
                 completion_ids,
                 device=device,
                 batch_size=batch_size,
+                deadline_check=lambda index=index: cap.check(f"fallback rerank inside row {index}"),
             )
+            cap.check(f"fallback rerank after row {index}")
             ranked_all = rerank_candidates_by_teacher(row["target"], texts, scores)
             ranked = ranked_all[:3]
             item_scores = score_item(row["target"], ranked)
@@ -471,7 +434,12 @@ def _decision_from_artifacts(
     style_review: dict[str, Any] | None,
     diagnostic: dict[str, Any] | None,
 ) -> dict[str, Any]:
-    teacher_hits = prediction_hit_map(rows, teacher_artifact_rows, "teacher predictions")
+    teacher_hits = prediction_hit_map(
+        rows,
+        teacher_artifact_rows,
+        "teacher predictions",
+        require_letter_valid=mode == BLIND_GENERATION,
+    )
     student_hits = prediction_hit_map(rows, student_artifact_rows, "student predictions", allow_extra=True)
     membership = None
     if mode == BLIND_GENERATION:
@@ -509,13 +477,100 @@ def _input_path(input_dir: Path, info: dict[str, Any] | None, default_name: str)
     return path
 
 
-def _score_existing_run(output_dir: Path, style_review: dict[str, Any] | None) -> dict[str, Any]:
+def _copy_hosted_style_sample(output_dir: Path, payload: dict[str, Any], prompt_repair: bool) -> Path:
+    if not payload:
+        raise ValueError("the hosted style sample is required for finalization")
+    filename = "style-sample-hosted-repair.jsonl" if prompt_repair else "style-sample-hosted.jsonl"
+    target = output_dir / filename
+    if payload.get("text"):
+        target.write_text(str(payload["text"]), encoding="utf-8")
+    else:
+        source = Path(str(payload.get("remote_path", "")))
+        if not source.is_file():
+            raise FileNotFoundError(f"hosted style sample is not available on the run volume: {source}")
+        target.write_bytes(source.read_bytes())
+    expected = payload_hash(payload)
+    if sha256_file(target) != expected:
+        raise ValueError("hosted style sample changed while it was copied into the run directory")
+    return target
+
+
+def _bind_hosted_style_sample(
+    output_dir: Path,
+    verdict: dict[str, Any],
+    rows: list[dict[str, Any]],
+    style_sample_payload: dict[str, Any],
+    *,
+    prompt_repair: bool,
+) -> str:
+    sample_path = _copy_hosted_style_sample(output_dir, style_sample_payload, prompt_repair)
+    sample_rows = read_jsonl(sample_path)
+    usage = validate_hosted_style_rows(sample_rows, rows, prompt_repair=prompt_repair)
+    sample_hash = sha256_file(sample_path)
+    generation = verdict.setdefault("generation", {})
+    prior_style = generation.get("style") if isinstance(generation.get("style"), dict) else {}
+    if prior_style:
+        generation.setdefault("style_h100_diagnostic", prior_style)
+    artifacts = verdict.setdefault("artifacts", {})
+    if not isinstance(artifacts, dict):
+        raise ValueError("verdict artifacts are malformed")
+    if prompt_repair:
+        if generation.get("style_repair_attempted") or prior_style.get("prompt_repair"):
+            raise ValueError("the one allowed style prompt repair has already been used")
+        if prior_style.get("rows") != 50:
+            raise ValueError("style repair requires the primary 50-row style sample to exist first")
+        if "repaired_style_sample" in artifacts:
+            raise ValueError("a repaired style sample artifact is already bound")
+        generation["style_primary"] = prior_style
+        generation["style_repair_attempted"] = True
+        artifact_key = "repaired_style_sample"
+    else:
+        if prior_style.get("prompt_repair"):
+            raise ValueError("a repaired run cannot be finalized with the primary style sample")
+        if "style_sample" in artifacts:
+            artifacts["local_style_sample_diagnostic"] = artifacts["style_sample"]
+        artifact_key = "style_sample"
+    artifacts[artifact_key] = file_info(sample_path)
+    generation["style"] = {
+        "rows": usage["rows"],
+        "sample_sha256": sample_hash,
+        "prompt_repair": prompt_repair,
+        "route": HOSTED_ROUTE,
+        "provider": HOSTED_PROVIDER,
+        "max_new_tokens": HOSTED_MAX_TOKENS,
+        "temperature": HOSTED_TEMPERATURE,
+        "top_p": HOSTED_TOP_P,
+        "usage": {key: usage[key] for key in ("prompt_tokens", "completion_tokens", "total_tokens")},
+    }
+    verdict["artifacts"] = artifacts
+    verdict["generation"] = generation
+    return sample_hash
+
+
+def _score_existing_run(
+    output_dir: Path,
+    style_review: dict[str, Any] | None,
+    style_sample_payload: dict[str, Any] | None = None,
+    *,
+    style_prompt_repair: bool = False,
+) -> dict[str, Any]:
     verdict_path = output_dir / "verdict.json"
     verdict = json.loads(verdict_path.read_text(encoding="utf-8"))
+    _require_finalizable_run(output_dir, verdict)
     input_dir = output_dir / "inputs"
     input_info = verdict.get("input") or {}
     generation = verdict.get("generation") or {}
     fallback = bool(generation.get("fallback_triggered"))
+    gate_rows = _input_rows(_input_path(input_dir, input_info.get("gate_rows"), "gate300u.jsonl"))
+    active_sample_hash = _bind_hosted_style_sample(
+        output_dir,
+        verdict,
+        gate_rows,
+        style_sample_payload or {},
+        prompt_repair=style_prompt_repair,
+    )
+    if style_review is not None and style_review.get("sample_sha256") != active_sample_hash:
+        raise ValueError("style review is not bound to the hosted style sample")
     if fallback:
         rows = _input_rows(_input_path(input_dir, input_info.get("fallback_rows"), "gate600u.jsonl"))
         teacher_rows = read_jsonl(output_dir / "teacher-rerank-scoring-predictions.jsonl")
@@ -552,7 +607,7 @@ def _score_existing_run(output_dir: Path, style_review: dict[str, Any] | None) -
     return verdict
 
 
-@app.function(image=image, gpu="H100", volumes={"/mnt/halo": volume}, timeout=GATE_CAP_SECONDS)
+@app.function(image=image, gpu="H100", volumes={"/mnt/halo": volume}, timeout=GATE_CAP_SECONDS + 300)
 def teacher_gate(
     gate_payload: dict[str, Any],
     student_exact_payload: dict[str, Any],
@@ -564,18 +619,14 @@ def teacher_gate(
     revision: str,
     trust_remote_code: bool,
     template_kwargs_json: str,
-    style_prompt_repair: bool,
-    seed: int,
     beam_width: int,
     rerank_batch_size: int,
-    style_max_new_tokens: int,
-    style_temperature: float,
-    style_top_p: float,
     max_seconds: float,
     max_cost_usd: float,
+    smoke: bool,
+    smoke_rows: int,
     diagnostic_rows_payload: dict[str, Any] | None = None,
     diagnostic_student_exact_payload: dict[str, Any] | None = None,
-    style_review_payload: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     deprioritize_modal_client_path()
     started = time.monotonic()
@@ -586,8 +637,6 @@ def teacher_gate(
     blind_path = output_dir / "teacher-blind-top3-predictions.jsonl"
     diagnostic_path = output_dir / "teacher-aac-diagnostic-predictions.jsonl"
     rerank_path = output_dir / "teacher-rerank-scoring-predictions.jsonl"
-    style_path = output_dir / "style-sample.jsonl"
-    style_template_path = output_dir / "style-review-template.json"
     verdict_path = output_dir / "verdict.json"
     error = None
     verdict: dict[str, Any] = {
@@ -600,14 +649,19 @@ def teacher_gate(
     }
     model = None
     try:
-        if not model_id.strip() or not revision.strip():
-            raise ValueError("a pinned teacher model_id and revision are required")
+        validate_teacher_identity(model_id, revision)
+        if smoke and not 1 <= smoke_rows <= 25:
+            raise ValueError("smoke_rows must be from 1 to 25")
         if beam_width <= 0:
             raise ValueError("beam_width must be positive")
+        _require_payload_hash(gate_payload, GATE300U_SHA256, "gate300u rows")
+        _require_payload_hash(fallback_rows_payload, GATE600U_SHA256, "gate600u rows")
         rows = normalize_panel_rows(jsonl_payload(gate_payload, "gate300u rows"), "gate300u rows")
         validate_unseen_gate_rows(rows, GATE300U_ROWS)
         student_exact_rows = jsonl_payload(student_exact_payload, "student exact predictions")
         student_pool_rows = jsonl_payload(student_pool_payload, "student pool predictions")
+        validate_student_exact_artifact(rows, student_exact_rows, "student exact predictions")
+        validate_student_pool_artifact(rows, student_pool_rows, "student pool predictions")
         student_hits = prediction_hit_map(rows, student_exact_rows, "student exact predictions", allow_extra=True)
         pool_membership = pool_target_membership(rows, student_pool_rows)
         fallback_rows = normalize_panel_rows(jsonl_payload(fallback_rows_payload, "gate600u rows"), "gate600u rows")
@@ -617,6 +671,7 @@ def teacher_gate(
         if fallback_rows[:GATE300U_ROWS] != rows:
             raise ValueError("the first 300 gate600u rows must match the gate300u rows exactly")
         artifact_rows_by_id(student_pool_rows, row_ids(fallback_rows), "student pool predictions", allow_extra=True)
+        validate_student_pool_artifact(fallback_rows, student_pool_rows, "student pool predictions")
         pool_target_membership(fallback_rows, student_pool_rows)
 
         diagnostic_rows = None
@@ -625,6 +680,7 @@ def teacher_gate(
         if diagnostic_rows_payload is not None or diagnostic_student_exact_payload is not None:
             if diagnostic_rows_payload is None or diagnostic_student_exact_payload is None:
                 raise ValueError("the AAC diagnostic needs both rows and student exact predictions")
+            _require_payload_hash(diagnostic_rows_payload, SEEN_GATE300_SHA256, "seen gate300 rows")
             diagnostic_rows = normalize_panel_rows(
                 jsonl_payload(diagnostic_rows_payload, "seen gate300 rows"), "seen gate300 rows"
             )
@@ -634,6 +690,7 @@ def teacher_gate(
             )
             if len(aac_rows) != 75:
                 raise ValueError(f"the seen gate300 input must contain exactly 75 AAC rows, got {len(aac_rows)}")
+            validate_student_exact_artifact(aac_rows, diagnostic_student_rows, "diagnostic student exact predictions")
             prediction_hit_map(
                 aac_rows, diagnostic_student_rows, "diagnostic student exact predictions", allow_extra=True
             )
@@ -651,7 +708,7 @@ def teacher_gate(
         template_kwargs = json.loads(template_kwargs_json or "{}")
         if not isinstance(template_kwargs, dict):
             raise ValueError("template_kwargs_json must decode to an object")
-        style_review = _json_object_payload(style_review_payload, "style review")
+        style_review = None
 
         import torch  # noqa: PLC0415
         from transformers import AutoTokenizer  # noqa: PLC0415
@@ -664,21 +721,15 @@ def teacher_gate(
         )
         end_token_id = end_turn_token_id(tokenizer)
         prompt_info: dict[str, Any] = {"end_token_id": end_token_id, "template_kwargs": template_kwargs}
+        exact_rows = rows[:smoke_rows] if smoke else rows
         exact_rendered = _render_rows(
-            tokenizer, rows, template_kwargs, system_text=REPLY_PRIOR_SYSTEM, label="blind gate"
+            tokenizer, exact_rows, template_kwargs, system_text=REPLY_PRIOR_SYSTEM, label="blind gate"
         )
         prompt_info["blind_gate"] = _prompt_integrity(tokenizer, exact_rendered)
         fallback_rendered = _render_rows(
             tokenizer, fallback_rows, template_kwargs, system_text=REPLY_PRIOR_SYSTEM, label="fallback rerank"
         )
         prompt_info["fallback_rerank"] = _prompt_integrity(tokenizer, fallback_rendered)
-        style_indices = style_sample_indices(len(rows), 50)
-        style_rows = [rows[index] for index in style_indices]
-        style_system = REPLY_PRIOR_SYSTEM_REPAIRED if style_prompt_repair else REPLY_PRIOR_SYSTEM
-        style_rendered = _render_rows(
-            tokenizer, style_rows, template_kwargs, system_text=style_system, label="style sample"
-        )
-        prompt_info["style_sample"] = _prompt_integrity(tokenizer, style_rendered)
         diagnostic_rendered = None
         if aac_rows is not None:
             diagnostic_rendered = _render_rows(
@@ -691,107 +742,121 @@ def teacher_gate(
         model = _load_exact_model(model_id, revision, trust_remote_code)
         cap.check("after teacher model load")
 
-        style_stats = _run_style_sample(
-            style_rows,
-            style_rendered,
-            style_path,
-            style_template_path,
-            model=model,
-            tokenizer=tokenizer,
-            device=device,
-            seed=seed,
-            max_new_tokens=style_max_new_tokens,
-            temperature=style_temperature,
-            top_p=style_top_p,
-            cap=cap,
-            prompt_repair=style_prompt_repair,
-        )
-
-        blind_predictions, blind_stats = _run_exact_rows(
-            rows,
-            exact_rendered,
-            blind_path,
-            model=model,
-            tokenizer=tokenizer,
-            device=device,
-            beam_width=beam_width,
-            cap=cap,
-            projection_check=True,
-            label="gate300u",
-        )
-        generation: dict[str, Any] = {
-            "style": style_stats,
-            "blind_exact": blind_stats,
-            "fallback_triggered": bool(blind_stats["fallback_triggered"]),
-        }
-        diagnostic_result = None
-        diagnostic_stats = None
-        decision = None
-        if blind_stats["fallback_triggered"]:
-            rerank_predictions, rerank_stats = _run_likelihood_rerank(
-                fallback_rows,
-                fallback_rendered,
-                student_pool_rows,
-                rerank_path,
+        if smoke:
+            blind_predictions, blind_stats = _run_exact_rows(
+                exact_rows,
+                exact_rendered,
+                blind_path,
                 model=model,
                 tokenizer=tokenizer,
                 device=device,
-                batch_size=rerank_batch_size,
+                beam_width=beam_width,
                 cap=cap,
+                projection_check=False,
+                label="gate300u-smoke",
             )
-            generation["likelihood_rerank"] = rerank_stats
-            if not rerank_stats["complete"]:
-                raise RuntimeError("fallback likelihood rerank did not complete all 600 rows")
-            decision = _decision_from_artifacts(
-                fallback_rows,
-                rerank_predictions,
-                student_pool_rows,
-                mode=LIKELIHOOD_RERANK,
-                student_pool_rows=None,
-                style_review=style_review,
-                diagnostic=None,
-            )
+            verdict["generation"] = {
+                "style": {"rows": 0, "prompt_repair": False},
+                "blind_exact": blind_stats,
+                "fallback_triggered": False,
+            }
+            verdict["smoke"] = {
+                "rows": len(exact_rows),
+                "complete": bool(blind_stats["complete"]),
+                "decision_use": "operational smoke only; never finalizable",
+            }
+            verdict["status"] = "smoke_complete" if blind_stats["complete"] else "error"
         else:
-            if not blind_stats["complete"]:
-                raise RuntimeError("blind exact generation did not complete all 300 rows")
-            if aac_rows is not None and diagnostic_rendered is not None and diagnostic_student_rows is not None:
-                diagnostic_predictions, diagnostic_stats = _run_exact_rows(
-                    aac_rows,
-                    diagnostic_rendered,
-                    diagnostic_path,
+            blind_predictions, blind_stats = _run_exact_rows(
+                rows,
+                exact_rendered,
+                blind_path,
+                model=model,
+                tokenizer=tokenizer,
+                device=device,
+                beam_width=beam_width,
+                cap=cap,
+                projection_check=True,
+                label="gate300u",
+            )
+            generation: dict[str, Any] = {
+                "style": {
+                    "rows": 0,
+                    "prompt_repair": False,
+                    "route": "pending_hf_inference_providers",
+                    "provider": HOSTED_PROVIDER,
+                },
+                "blind_exact": blind_stats,
+                "fallback_triggered": bool(blind_stats["fallback_triggered"]),
+            }
+            diagnostic_result = None
+            diagnostic_stats = None
+            decision = None
+            if blind_stats["fallback_triggered"]:
+                rerank_predictions, rerank_stats = _run_likelihood_rerank(
+                    fallback_rows,
+                    fallback_rendered,
+                    student_pool_rows,
+                    rerank_path,
                     model=model,
                     tokenizer=tokenizer,
                     device=device,
-                    beam_width=beam_width,
+                    batch_size=rerank_batch_size,
                     cap=cap,
-                    projection_check=False,
-                    label="aac-diagnostic",
                 )
-                generation["aac_diagnostic"] = diagnostic_stats
-                if diagnostic_stats["complete"]:
-                    diagnostic_teacher_hits = prediction_hit_map(
-                        aac_rows, diagnostic_predictions, "teacher AAC diagnostic predictions"
+                generation["likelihood_rerank"] = rerank_stats
+                if not rerank_stats["complete"]:
+                    raise RuntimeError("fallback likelihood rerank did not complete all 600 rows")
+                decision = _decision_from_artifacts(
+                    fallback_rows,
+                    rerank_predictions,
+                    student_pool_rows,
+                    mode=LIKELIHOOD_RERANK,
+                    student_pool_rows=None,
+                    style_review=style_review,
+                    diagnostic=None,
+                )
+            else:
+                if not blind_stats["complete"]:
+                    raise RuntimeError("blind exact generation did not complete all 300 rows")
+                if aac_rows is not None and diagnostic_rendered is not None and diagnostic_student_rows is not None:
+                    diagnostic_predictions, diagnostic_stats = _run_exact_rows(
+                        aac_rows,
+                        diagnostic_rendered,
+                        diagnostic_path,
+                        model=model,
+                        tokenizer=tokenizer,
+                        device=device,
+                        beam_width=beam_width,
+                        cap=cap,
+                        projection_check=False,
+                        label="aac-diagnostic",
                     )
-                    diagnostic_student_hits = prediction_hit_map(
-                        aac_rows, diagnostic_student_rows, "student AAC diagnostic predictions", allow_extra=True
-                    )
-                    diagnostic_result = aac_diagnostic(aac_rows, diagnostic_teacher_hits, diagnostic_student_hits)
-            decision = _decision_from_artifacts(
-                rows,
-                blind_predictions,
-                student_exact_rows,
-                mode=BLIND_GENERATION,
-                student_pool_rows=student_pool_rows,
-                style_review=style_review,
-                diagnostic=diagnostic_result,
-            )
-            decision["student_hits_precheck"] = sum(student_hits.values())
-            decision["student_pool_targets_present"] = sum(pool_membership.values())
-        verdict["generation"] = generation
-        verdict["decision"] = decision
-        verdict["aac_diagnostic"] = diagnostic_result
-        verdict["pass"] = bool(decision["pass"])
-        verdict["status"] = "complete" if style_review is not None else "style_review_required"
+                    generation["aac_diagnostic"] = diagnostic_stats
+                    if diagnostic_stats["complete"]:
+                        diagnostic_teacher_hits = prediction_hit_map(
+                            aac_rows, diagnostic_predictions, "teacher AAC diagnostic predictions"
+                        )
+                        diagnostic_student_hits = prediction_hit_map(
+                            aac_rows, diagnostic_student_rows, "student AAC diagnostic predictions", allow_extra=True
+                        )
+                        diagnostic_result = aac_diagnostic(aac_rows, diagnostic_teacher_hits, diagnostic_student_hits)
+                decision = _decision_from_artifacts(
+                    rows,
+                    blind_predictions,
+                    student_exact_rows,
+                    mode=BLIND_GENERATION,
+                    student_pool_rows=student_pool_rows,
+                    style_review=style_review,
+                    diagnostic=diagnostic_result,
+                )
+                decision["student_hits_precheck"] = sum(student_hits.values())
+                decision["student_pool_targets_present"] = sum(pool_membership.values())
+            verdict["generation"] = generation
+            verdict["decision"] = decision
+            verdict["aac_diagnostic"] = diagnostic_result
+            verdict["pass"] = bool(decision["pass"])
+            verdict["status"] = "complete" if style_review is not None else "style_review_required"
     except CapExceeded as exc:
         error = {"type": "cap_exceeded", "message": str(exc)}
         verdict["status"] = "cap_exceeded"
@@ -815,8 +880,6 @@ def teacher_gate(
         ("blind_predictions", blind_path),
         ("fallback_rerank_predictions", rerank_path),
         ("aac_diagnostic_predictions", diagnostic_path),
-        ("style_sample", style_path),
-        ("style_review_template", style_template_path),
     ):
         if path.is_file():
             artifacts[key] = file_info(path)
@@ -837,140 +900,65 @@ def teacher_gate(
     return verdict
 
 
-@app.function(image=image, gpu="H100", volumes={"/mnt/halo": volume}, timeout=30 * 60)
-def repair_teacher_style(
-    run_name: str,
-    *,
-    seed: int,
-    style_max_new_tokens: int,
-    style_temperature: float,
-    style_top_p: float,
-    max_seconds: float,
-    max_cost_usd: float,
-) -> dict[str, Any]:
-    """Regenerate only the 50-reply style sample with the one allowed repaired prompt."""
+@app.function(image=image, cpu=1.0, memory=4096, volumes={"/mnt/halo": volume}, timeout=10 * 60)
+def repair_teacher_style(run_name: str) -> dict[str, Any]:
+    """Reopen a completed style-only failure for the one hosted prompt repair."""
     deprioritize_modal_client_path()
-    started = time.monotonic()
     output_dir = VOLUME_ROOT / "teacher-gate" / run_name
     verdict_path = output_dir / "verdict.json"
     verdict = json.loads(verdict_path.read_text(encoding="utf-8"))
+    if verdict.get("status") != "complete":
+        raise RuntimeError("style repair requires a finalized primary style review")
     generation = verdict.get("generation") if isinstance(verdict.get("generation"), dict) else {}
     style = generation.get("style") if isinstance(generation.get("style"), dict) else {}
+    artifacts = verdict.get("artifacts") if isinstance(verdict.get("artifacts"), dict) else {}
     if generation.get("style_repair_attempted") or style.get("prompt_repair"):
         raise RuntimeError("the one allowed teacher style prompt repair has already been used")
-    blind_complete = bool((generation.get("blind_exact") or {}).get("complete")) and not generation.get(
-        "fallback_triggered"
-    )
-    rerank_complete = bool((generation.get("likelihood_rerank") or {}).get("complete"))
-    if not (blind_complete or rerank_complete):
-        raise RuntimeError("style repair requires a completed generation pass to preserve")
-    prior_elapsed = float((verdict.get("cost") or {}).get("elapsed_seconds_including_output") or 0.0)
-    cap = CostCap(max_seconds=max_seconds, max_cost_usd=max_cost_usd, elapsed_offset=prior_elapsed)
-    cap.check("before style repair input load")
-    input_dir = output_dir / "inputs"
-    input_info = verdict.get("input") or {}
-    rows = _input_rows(_input_path(input_dir, input_info.get("gate_rows"), "gate300u.jsonl"))
-    validate_unseen_gate_rows(rows, GATE300U_ROWS)
-    indices = style_sample_indices(len(rows), 50)
-    sample_rows = [rows[index] for index in indices]
-    prompt_info = verdict.get("prompt_integrity") if isinstance(verdict.get("prompt_integrity"), dict) else {}
-    template_kwargs = (
-        prompt_info.get("template_kwargs") if isinstance(prompt_info.get("template_kwargs"), dict) else {}
-    )
-    model = None
-    error = None
-    try:
-        import torch  # noqa: PLC0415
-        from transformers import AutoTokenizer  # noqa: PLC0415
-
-        if not torch.cuda.is_available():
-            raise RuntimeError("CUDA is not available on the teacher style repair worker")
-        device = torch.device("cuda:0")
-        model_info = verdict.get("model") if isinstance(verdict.get("model"), dict) else {}
-        model_id = str(model_info.get("id", ""))
-        revision = str(model_info.get("revision", ""))
-        trust_remote_code = bool(model_info.get("trust_remote_code"))
-        tokenizer = AutoTokenizer.from_pretrained(
-            model_id, revision=revision or None, trust_remote_code=trust_remote_code
-        )
-        rendered = _render_rows(
-            tokenizer,
-            sample_rows,
-            template_kwargs,
-            system_text=REPLY_PRIOR_SYSTEM_REPAIRED,
-            label="repaired style sample",
-        )
-        cap.check("before style repair model load")
-        model = _load_exact_model(model_id, revision, trust_remote_code)
-        cap.check("after style repair model load")
-        stats = _run_style_sample(
-            sample_rows,
-            rendered,
-            output_dir / "style-sample-repair.jsonl",
-            output_dir / "style-review-repair-template.json",
-            model=model,
-            tokenizer=tokenizer,
-            device=device,
-            seed=seed,
-            max_new_tokens=style_max_new_tokens,
-            temperature=style_temperature,
-            top_p=style_top_p,
-            cap=cap,
-            prompt_repair=True,
-        )
-        generation["style_primary"] = style
-        generation["style"] = stats
-        generation["style_repair_attempted"] = True
-        verdict["generation"] = generation
-        verdict["status"] = "style_review_required"
-        verdict["pass"] = False
-        verdict["decision"] = None
-        artifacts = verdict.get("artifacts") if isinstance(verdict.get("artifacts"), dict) else {}
-        for key, path in (
-            ("repaired_style_sample", output_dir / "style-sample-repair.jsonl"),
-            ("repaired_style_review_template", output_dir / "style-review-repair-template.json"),
-        ):
-            if path.is_file():
-                artifacts[key] = file_info(path)
-        verdict["artifacts"] = artifacts
-    except Exception as exc:  # the verdict is the operator-facing failure record
-        error = {"type": type(exc).__name__, "message": str(exc), "traceback": traceback.format_exc(limit=8)}
-        verdict["status"] = "error"
-        verdict["error"] = error
-    finally:
-        del model
-        gc.collect()
-        try:
-            import torch  # noqa: PLC0415
-
-            if torch.cuda.is_available():
-                torch.cuda.synchronize()
-                torch.cuda.empty_cache()
-        except Exception:  # noqa: BLE001 - cleanup must not mask the repair result
-            pass
-    elapsed = prior_elapsed + (time.monotonic() - started)
-    verdict["cost"] = {
-        **cap.snapshot(),
-        "elapsed_seconds_including_output": elapsed,
-        "estimated_cost_usd_including_output": elapsed * H100_HOUR_USD / 3600.0,
-        "estimated_billed_seconds": math.ceil(elapsed),
-    }
+    if style.get("rows") != 50 or style.get("route") != HOSTED_ROUTE or style.get("provider") != HOSTED_PROVIDER:
+        raise RuntimeError("style repair requires a completed hosted primary style sample")
+    if "style_sample" not in artifacts:
+        raise RuntimeError("the primary hosted style artifact is missing")
+    decision = verdict.get("decision") if isinstance(verdict.get("decision"), dict) else {}
+    checks = decision.get("checks") if isinstance(decision.get("checks"), dict) else {}
+    non_style = {key: value for key, value in checks.items() if key != "style_bad_rows_at_most_5"}
+    if not non_style or not all(value is True for value in non_style.values()):
+        raise RuntimeError("style repair is allowed only when every accuracy check already passes")
+    if checks.get("style_bad_rows_at_most_5") is not False:
+        raise RuntimeError("style repair is allowed only after the primary style check fails")
+    artifact_info = artifacts.get("style_sample") or {}
+    artifact_path = output_dir / str(artifact_info.get("path", ""))
+    if not artifact_path.is_file() or sha256_file(artifact_path) != str(artifact_info.get("sha256", "")):
+        raise RuntimeError("the primary hosted style artifact changed after finalization")
+    verdict["primary_style_decision"] = decision
+    verdict["decision"] = None
+    verdict["pass"] = False
+    verdict["status"] = "style_review_required"
+    verdict["style_repair_reopened_unix"] = time.time()
     write_json(verdict_path, verdict)
     volume.commit()
-    if error is not None:
-        raise RuntimeError(error["message"])
     print(canonical_json({"verdict": str(verdict_path), "status": verdict["status"]}), flush=True)
     return verdict
 
 
 @app.function(image=image, cpu=1.0, memory=4096, volumes={"/mnt/halo": volume}, timeout=10 * 60)
-def finalize_teacher_gate(run_name: str, style_review_payload: dict[str, Any]) -> dict[str, Any]:
+def finalize_teacher_gate(
+    run_name: str,
+    style_review_payload: dict[str, Any],
+    style_sample_payload: dict[str, Any],
+    *,
+    style_prompt_repair: bool,
+) -> dict[str, Any]:
     deprioritize_modal_client_path()
     style_review = _json_object_payload(style_review_payload, "style review")
     if style_review is None:
         raise ValueError("a completed style review is required")
     output_dir = VOLUME_ROOT / "teacher-gate" / run_name
-    verdict = _score_existing_run(output_dir, style_review)
+    verdict = _score_existing_run(
+        output_dir,
+        style_review,
+        style_sample_payload,
+        style_prompt_repair=style_prompt_repair,
+    )
     print(canonical_json({"verdict": str(output_dir / "verdict.json"), "pass": verdict["pass"]}), flush=True)
     return verdict
 
@@ -987,32 +975,29 @@ def main(
     trust_remote_code: bool = False,
     template_kwargs_json: str = "{}",
     style_prompt_repair: bool = False,
-    seed: int = 42,
     beam_width: int = 32,
     rerank_batch_size: int = 16,
-    style_max_new_tokens: int = 80,
-    style_temperature: float = 0.7,
-    style_top_p: float = 0.95,
     max_seconds: float = GATE_CAP_SECONDS,
     max_cost_usd: float = 4.50,
+    smoke: bool = False,
+    smoke_rows: int = 5,
     diagnostic_rows: str = "",
     diagnostic_student_exact: str = "",
     style_review: str = "",
+    style_sample: str = "",
     finalize_only: bool = False,
     repair_style_only: bool = False,
 ) -> None:
+    validate_teacher_identity(model_id, revision)
     if finalize_only:
-        verdict = finalize_teacher_gate.remote(run_name, read_payload(style_review, "style-review"))
-    elif repair_style_only:
-        verdict = repair_teacher_style.remote(
+        verdict = finalize_teacher_gate.remote(
             run_name,
-            seed=seed,
-            style_max_new_tokens=style_max_new_tokens,
-            style_temperature=style_temperature,
-            style_top_p=style_top_p,
-            max_seconds=max_seconds,
-            max_cost_usd=max_cost_usd,
+            read_payload(style_review, "style-review"),
+            read_payload(style_sample, "style-sample"),
+            style_prompt_repair=style_prompt_repair,
         )
+    elif repair_style_only:
+        verdict = repair_teacher_style.remote(run_name)
     else:
         verdict = teacher_gate.remote(
             read_payload(gate_rows, "gate-rows"),
@@ -1024,19 +1009,17 @@ def main(
             revision=revision,
             trust_remote_code=trust_remote_code,
             template_kwargs_json=template_kwargs_json,
-            style_prompt_repair=style_prompt_repair,
-            seed=seed,
             beam_width=beam_width,
             rerank_batch_size=rerank_batch_size,
-            style_max_new_tokens=style_max_new_tokens,
-            style_temperature=style_temperature,
-            style_top_p=style_top_p,
             max_seconds=max_seconds,
             max_cost_usd=max_cost_usd,
+            smoke=smoke,
+            smoke_rows=smoke_rows,
             diagnostic_rows_payload=read_payload(diagnostic_rows, "diagnostic-rows") if diagnostic_rows else None,
             diagnostic_student_exact_payload=read_payload(diagnostic_student_exact, "diagnostic-student-exact")
             if diagnostic_student_exact
             else None,
-            style_review_payload=read_payload(style_review, "style-review") if style_review else None,
         )
     print(json.dumps({"status": verdict["status"], "pass": verdict["pass"], "cost": verdict.get("cost")}, indent=2))
+    if verdict["status"] in {"error", "cap_exceeded"}:
+        raise SystemExit(1)

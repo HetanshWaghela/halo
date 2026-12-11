@@ -15,6 +15,7 @@ if str(REPO_ROOT) not in sys.path:
 
 from competition.initials.scripts.modal_teacher_common import teacher_image, teacher_volume  # noqa: E402
 from competition.initials.teacher.core import TEACHER_MODEL_ID, TEACHER_REVISION  # noqa: E402
+from competition.initials.teacher.gate import validate_teacher_identity  # noqa: E402
 
 app = modal.App("initials-teacher-prefetch")
 volume = teacher_volume()
@@ -51,5 +52,6 @@ def prefetch_teacher_model(model_id: str, revision: str) -> dict[str, Any]:
 
 @app.local_entrypoint()
 def main(model_id: str = TEACHER_MODEL_ID, revision: str = TEACHER_REVISION) -> None:
+    validate_teacher_identity(model_id, revision)
     result = prefetch_teacher_model.remote(model_id, revision)
     print(json.dumps(result, indent=2))

@@ -201,6 +201,39 @@ class BeamSearchTest(unittest.TestCase):
                 for expected, actual in zip(reference, result, strict=True):
                     self.assertAlmostEqual(expected.logprob, actual.logprob, delta=1e-4)
 
+    def test_beam_deadline_check_can_stop_inside_a_row(self) -> None:
+        calls = []
+
+        def stop():
+            calls.append(1)
+            raise RuntimeError("deadline")
+
+        with self.assertRaisesRegex(RuntimeError, "deadline"):
+            constrained_beam_search(
+                self.model,
+                self.tokenizer,
+                self.prompt,
+                "a c",
+                4,
+                5,
+                fsa=self.fsa,
+                deadline_check=stop,
+            )
+        self.assertEqual(1, len(calls))
+
+    def test_batched_scoring_deadline_check_can_stop_inside_a_row(self) -> None:
+        def stop():
+            raise RuntimeError("deadline")
+
+        with self.assertRaisesRegex(RuntimeError, "deadline"):
+            batched_sequence_logprobs(
+                self.model,
+                self.prompt,
+                [(4, 7, 3), (4, 5, 7, 3)],
+                batch_size=1,
+                deadline_check=stop,
+            )
+
     def test_batched_sequence_logprobs_match_independent_forward_passes(self) -> None:
         completions = [(4, 7, 3), (4, 5, 7, 3), (4, 7, 9, 3), (4, 5, 7, 9, 3)]
         for model in (self.model, tiny_gemma4_model()):

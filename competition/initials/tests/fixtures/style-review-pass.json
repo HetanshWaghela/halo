@@ -1,10 +1,11 @@
 {
   "schema": 1,
+  "sample_sha256": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
   "bad_count": 3,
   "bad_row_ids": [
-    "x",
-    "y",
-    "z"
+    "val-gate300u-abcd-000057-t06-clean",
+    "val-gate300u-abcd-001914-t01-clean",
+    "val-gate300u-abcd-002606-t14-clean"
   ],
   "reviewer": "fixture",
   "notes": "pass fixture"

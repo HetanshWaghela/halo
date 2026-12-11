@@ -8,6 +8,8 @@ import pytest
 
 from competition.initials.evaluation.jsonl import read_jsonl
 from competition.initials.teacher.core import (
+    TEACHER_MODEL_ID,
+    TEACHER_REVISION,
     CapExceeded,
     CostCap,
     conversation_block_from_prompt,
@@ -24,6 +26,8 @@ from competition.initials.teacher.core import (
 )
 from competition.initials.teacher.gate import (
     BLIND_GENERATION,
+    GATE300U_SHA256,
+    GATE600U_SHA256,
     LIKELIHOOD_RERANK,
     GateVerdictRefused,
     aac_diagnostic,
@@ -90,8 +94,16 @@ def seen_gate_rows():
     return load_rows("gate300-seen-aac.jsonl")
 
 
-def style_pass(bad_count=0):
-    return {"schema": 1, "bad_count": bad_count, "bad_row_ids": [f"bad-{index}" for index in range(bad_count)]}
+def style_pass(rows, bad_count=0):
+    sample_ids = [str(rows[index]["id"]) for index in style_sample_indices(len(rows), 50)]
+    return {
+        "schema": 1,
+        "sample_sha256": "f" * 64,
+        "bad_count": bad_count,
+        "bad_row_ids": sample_ids[:bad_count],
+        "reviewer": "test reviewer",
+        "notes": "synthetic review",
+    }
 
 
 def row_groups(rows):
@@ -154,7 +166,7 @@ def blind_verdict(rows, teacher, student, membership, review=None, diagnostic=No
         student,
         mode=BLIND_GENERATION,
         student_pool_target_present=membership,
-        style_review=style_pass() if review is None else review,
+        style_review=style_pass(rows) if review is None else review,
         diagnostic=diagnostic,
     )
 
@@ -237,6 +249,28 @@ def test_gain_with_mcnemar_p_at_0_06_fails_even_when_other_numeric_checks_pass()
     assert verdict["pass"] is False
 
 
+def test_non_soda_net_below_plus_10_fails_even_when_soda_carries_the_total():
+    rows = gate300_rows()
+    states = states_for_specs(
+        rows,
+        {
+            "service": {"both": 80, "teacher_only": 8},
+            "nonhuman_everyday": {"both": 55, "teacher_only": 22},
+            "human": {"both": 30},
+        },
+    )
+    teacher, student = hit_flags(rows, states)
+    verdict = blind_verdict(rows, teacher, student, {str(row["id"]): False for row in rows})
+    assert verdict["net_hits"] == 30
+    assert verdict["non_soda"]["rows"] == 190
+    assert verdict["non_soda"]["net_hits"] == 8
+    assert verdict["checks"]["net_hits_at_least_plus_30"] is True
+    assert verdict["checks"]["everyday_net_at_least_plus_8"] is True
+    assert verdict["checks"]["service_net_at_least_plus_8"] is True
+    assert verdict["checks"]["non_soda_net_at_least_plus_10"] is False
+    assert verdict["pass"] is False
+
+
 def test_negative_human_written_everyday_net_fails():
     rows = gate300_rows()
     states = dict(base_states(rows))
@@ -294,10 +328,30 @@ def test_fourteen_teacher_hits_absent_from_student_pool_fails_and_none_absent_pa
     assert blind_verdict(rows, teacher, student, absent_everywhere)["pass"] is True
 
 
-def test_student_pool_fixture_is_grid_format_and_pairs_with_the_real_gate_ids():
+def test_student_pool_grid_shape_and_pairing_with_the_real_gate_ids():
     rows = gate300_rows()
     rows600 = gate600_rows()
-    artifacts = read_jsonl(FIXTURES / "student-pool-gate600u-scored-items.jsonl")
+    artifacts = []
+    for index, row in enumerate(rows600):
+        present = index % 3 == 0
+        target = str(row["target"])
+        artifacts.append(
+            {
+                "id": row["id"],
+                "letters": row["letters"],
+                "draws": ([target] if present else []) + ["fixture alternative"] * (128 - int(present)),
+                "ranked": [{"text": target, "votes": 1, "letter_fit": 0, "first_draw": 0}] if present else [],
+                "candidates": [],
+                "pool": {
+                    "samples": 128,
+                    "target_in_pool": present,
+                    "unique_candidates": 1,
+                    "letter_valid_samples": 128,
+                    "letter_mismatch_samples": 0,
+                },
+                "scores": {"exact_words@3": present},
+            }
+        )
     assert len(artifacts) == 600
     assert len(artifacts[0]["draws"]) == 128
     assert {"draws", "ranked", "candidates", "pool", "scores"} <= set(artifacts[0])
@@ -323,7 +377,7 @@ def test_fallback_scoring_test_passes_at_plus_72_and_fails_at_plus_71():
             teacher,
             student,
             mode=LIKELIHOOD_RERANK,
-            style_review=style_pass(),
+            style_review=style_pass(rows),
         )
 
     passing = verdict_for(72)
@@ -383,10 +437,10 @@ def test_style_review_is_required_and_six_bad_rows_fail():
     )
     assert missing["style"]["status"] == "missing"
     assert missing["pass"] is False
-    six_bad = blind_verdict(rows, teacher, student, membership, review=style_pass(6))
+    six_bad = blind_verdict(rows, teacher, student, membership, review=style_pass(rows, 6))
     assert six_bad["checks"]["style_bad_rows_at_most_5"] is False
     assert six_bad["pass"] is False
-    five_bad = blind_verdict(rows, teacher, student, membership, review=style_pass(5))
+    five_bad = blind_verdict(rows, teacher, student, membership, review=style_pass(rows, 5))
     assert five_bad["pass"] is True
 
 
@@ -396,16 +450,16 @@ def test_prediction_hit_map_recomputes_exact_top3_from_artifact_ranked_rows():
     for index, row in enumerate(rows):
         text = row["target"] if index == 0 else f"wrong answer {index}"
         artifacts.append({"id": row["id"], "ranked": [{"text": "noise"}, {"text": "noise again"}, {"text": text}]})
-    hits = prediction_hit_map(rows, artifacts, "synthetic exact artifact")
+    hits = prediction_hit_map(rows, artifacts, "synthetic exact artifact", require_letter_valid=False)
     assert hits[rows[0]["id"]] is True
     assert hits[rows[1]["id"]] is False
     artifacts[1]["ranked"][2]["text"] = "still wrong"
     artifacts[1]["ranked"].append({"text": rows[1]["target"]})
-    hits = prediction_hit_map(rows, artifacts, "synthetic exact artifact")
+    hits = prediction_hit_map(rows, artifacts, "synthetic exact artifact", require_letter_valid=False)
     assert hits[rows[1]["id"]] is False, "the fourth candidate must not count as a top-3 hit"
     artifacts[1].pop("ranked")
     with pytest.raises(ValueError, match="ranked must be a list"):
-        prediction_hit_map(rows, artifacts, "synthetic exact artifact")
+        prediction_hit_map(rows, artifacts, "synthetic exact artifact", require_letter_valid=False)
 
 
 def test_rerank_candidates_marks_injected_gold_and_sorts_by_score():
@@ -495,22 +549,65 @@ def test_teacher_reply_quality_rejections():
     assert teacher_reply_problem("hello there") is None
 
 
-def test_tranche_gate_verdict_enforcement_and_prompt_repair_choice():
-    verdict = {
+def valid_gate_verdict():
+    sample_hash = "f" * 64
+    artifact_hash = "a" * 64
+    return {
+        "schema": 2,
         "status": "complete",
         "pass": True,
         "run_name": "gate-run",
-        "model": {"id": "teacher-model", "revision": "teacher-rev"},
+        "model": {"id": TEACHER_MODEL_ID, "revision": TEACHER_REVISION},
+        "input": {
+            "gate_rows": {"sha256": GATE300U_SHA256},
+            "fallback_rows": {"sha256": GATE600U_SHA256},
+            "student_exact": {"sha256": "b" * 64},
+            "student_pools": {"sha256": "c" * 64},
+        },
+        "artifacts": {
+            "blind_predictions": {"sha256": artifact_hash},
+            "style_sample": {"sha256": "0" * 64},
+            "repaired_style_sample": {"sha256": sample_hash},
+        },
         "decision": {
             "pass": True,
             "mode": "blind_generation",
             "measurement_kind": "blind_generation",
             "net_hits": 40,
-            "style": {"bad_count": 2},
+            "mcnemar_p": 0.001,
+            "by_domain": {"everyday": {"net_hits": 10}, "service": {"net_hits": 10}},
+            "human_written_everyday": {"rows": 40, "net_hits": 5},
+            "non_soda": {"rows": 190, "net_hits": 15},
+            "teacher_hits_absent_from_student_pool": 20,
+            "style": {"bad_count": 2, "sample_sha256": sample_hash},
+            "checks": {
+                "net_hits_at_least_plus_30": True,
+                "mcnemar_p_below_0_05": True,
+                "everyday_net_at_least_plus_8": True,
+                "service_net_at_least_plus_8": True,
+                "human_written_everyday_net_not_negative": True,
+                "non_soda_net_at_least_plus_10": True,
+                "teacher_hits_absent_from_student_pool_at_least_15": True,
+                "style_bad_rows_at_most_5": True,
+            },
         },
-        "generation": {"style": {"prompt_repair": True}},
+        "generation": {
+            "fallback_triggered": False,
+            "blind_exact": {"complete": True, "rows_completed": 300, "rows_total": 300},
+            "style": {
+                "prompt_repair": True,
+                "rows": 50,
+                "sample_sha256": sample_hash,
+                "route": "hf-inference-providers",
+                "provider": "deepinfra",
+            },
+        },
     }
-    info = checked_teacher_gate_verdict(verdict, "teacher-model", "teacher-rev")
+
+
+def test_tranche_gate_verdict_enforcement_and_prompt_repair_choice():
+    verdict = valid_gate_verdict()
+    info = checked_teacher_gate_verdict(verdict, TEACHER_MODEL_ID, TEACHER_REVISION)
     assert info == {
         "run_name": "gate-run",
         "mode": "blind_generation",
@@ -519,13 +616,25 @@ def test_tranche_gate_verdict_enforcement_and_prompt_repair_choice():
         "style_bad_count": 2,
         "prompt_repair": True,
     }
-    failed = {**verdict, "pass": False, "decision": {**verdict["decision"], "pass": False}}
+    failed = valid_gate_verdict()
+    failed["pass"] = False
+    failed["decision"]["pass"] = False
     with pytest.raises(GateVerdictRefused):
-        checked_teacher_gate_verdict(failed, "teacher-model", "teacher-rev")
+        checked_teacher_gate_verdict(failed, TEACHER_MODEL_ID, TEACHER_REVISION)
+    unfinished = valid_gate_verdict()
+    unfinished["status"] = "style_review_required"
     with pytest.raises(GateVerdictRefused):
-        checked_teacher_gate_verdict({**verdict, "status": "style_review_required"}, "teacher-model", "teacher-rev")
+        checked_teacher_gate_verdict(unfinished, TEACHER_MODEL_ID, TEACHER_REVISION)
     with pytest.raises(GateVerdictRefused):
-        checked_teacher_gate_verdict(verdict, "other-model", "teacher-rev")
+        checked_teacher_gate_verdict(verdict, "other-model", TEACHER_REVISION)
+    forged = valid_gate_verdict()
+    forged["decision"]["checks"]["net_hits_at_least_plus_30"] = False
+    with pytest.raises(GateVerdictRefused):
+        checked_teacher_gate_verdict(forged, TEACHER_MODEL_ID, TEACHER_REVISION)
+    unsealed = valid_gate_verdict()
+    unsealed["input"]["gate_rows"]["sha256"] = "0" * 64
+    with pytest.raises(GateVerdictRefused):
+        checked_teacher_gate_verdict(unsealed, TEACHER_MODEL_ID, TEACHER_REVISION)
 
 
 def test_style_review_fixture_is_valid_json():
