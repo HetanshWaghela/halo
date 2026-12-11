@@ -145,7 +145,8 @@ class BuildKlBlockTest(unittest.TestCase):
         self.assertEqual(4_800, kl.TOTAL_ROWS)
         self.assertEqual(1_300, kl.RULE_CAP)
         self.assertEqual(1_200, kl.MIN_RULE_ROWS)
-        self.assertEqual(128, kl.PLAIN_REQUIRED)
+        self.assertEqual(120, kl.PLAIN_REQUIRED)
+        self.assertEqual(128, kl.PLAIN_CAP)
         self.assertEqual({"letter-list", "acronym", "spelling"}, kl.PLAIN_KINDS)
         self.assertEqual(0.5, kl.JACCARD_LIMIT)
 
@@ -172,6 +173,38 @@ class BuildKlBlockTest(unittest.TestCase):
         self.assertIn("rule", classes[:8])
         self.assertIn("existing", classes[:8])
         self.assertNotEqual(["rule"] * 6 + ["plain"] * 2 + ["existing"] * 12, classes)
+
+    def test_plain_rows_are_used_up_to_the_cap_once_the_minimum_is_met(self):
+        verified = [
+            self.verified_row("rule-0", kind="rule", checks=[{"type": "keywords:existence", "keywords": ["useful"]}]),
+            self.verified_row("rule-1", kind="rule", checks=[{"type": "keywords:existence", "keywords": ["useful"]}]),
+        ]
+        verified.extend(self.verified_row(f"plain-{index}", kind="letter-list") for index in range(4))
+        existing = [self.existing_row(f"existing-{index}") for index in range(30)]
+        vp = self.tmp / "verified.jsonl"
+        ep = self.tmp / "existing.jsonl"
+        gp = self.tmp / "general.jsonl"
+        write_jsonl(vp, verified)
+        write_jsonl(ep, existing)
+        write_jsonl(gp, self.general_rows())
+        result = kl.build_block(
+            vp,
+            ep,
+            gp,
+            self.tmp / "out",
+            TOKENIZER_DIR,
+            total_rows=20,
+            rule_cap=2,
+            plain_required=2,
+            plain_cap=3,
+            min_rule_rows=2,
+            expected_existing_rows=None,
+            recipe_path=self.recipe(),
+        )
+        self.assertEqual(3, result["counts"]["plain_rows"])
+        self.assertEqual(15, result["counts"]["existing_rows"])
+        self.assertEqual(3, result["build"]["plain_cap"])
+        self.assertEqual(2, result["build"]["plain_required"])
 
     def test_heldout_rule_type_fails_closed(self):
         vp, ep, gp = self.inputs()

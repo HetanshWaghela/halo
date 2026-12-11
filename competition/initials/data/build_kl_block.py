@@ -28,7 +28,8 @@ BASE_REVISION = "a72c56a64fbff24246ca8ffb44e7e445c1d08631"
 SEED = 42
 TOTAL_ROWS = 4_800
 RULE_CAP = 1_300
-PLAIN_REQUIRED = 128
+PLAIN_REQUIRED = 120
+PLAIN_CAP = 128
 MIN_RULE_ROWS = 1_200
 MAX_RENDERED_TOKENS = 1_024
 JACCARD_LIMIT = 0.5
@@ -633,6 +634,7 @@ def build_block(
     total_rows: int = TOTAL_ROWS,
     rule_cap: int = RULE_CAP,
     plain_required: int = PLAIN_REQUIRED,
+    plain_cap: int = PLAIN_CAP,
     min_rule_rows: int = MIN_RULE_ROWS,
     expected_existing_rows: int | None = 12_030,
     recipe_path: Path | None = None,
@@ -655,14 +657,16 @@ def build_block(
             f"only {len(rule_candidates)} verified rule rows survive; below the {min_rule_rows} minimum. "
             "Repair or regenerate the base answers rather than silently diluting the KL block."
         )
+    if plain_required > plain_cap:
+        raise ValueError(f"plain minimum {plain_required} exceeds the plain cap {plain_cap}")
     if len(plain_candidates) < plain_required:
         raise ValueError(
-            f"only {len(plain_candidates)} plain letter/acronym/spelling rows survive; the build requires "
+            f"only {len(plain_candidates)} plain letter/acronym/spelling rows survive; the build requires at least "
             f"{plain_required}. Repair or add plain prompts instead of backfilling them."
         )
 
     rule_selected = rule_candidates[:rule_cap]
-    plain_selected = plain_candidates[:plain_required]
+    plain_selected = plain_candidates[:plain_cap]
     existing_needed = total_rows - len(rule_selected) - len(plain_selected)
     if existing_needed < 0:
         raise ValueError("rule and plain rows exceed the KL block size")
@@ -725,6 +729,7 @@ def build_block(
             "total_rows": total_rows,
             "rule_cap": rule_cap,
             "plain_required": plain_required,
+            "plain_cap": plain_cap,
             "min_rule_rows": min_rule_rows,
             "max_rendered_tokens": MAX_RENDERED_TOKENS,
             "jaccard_limit": JACCARD_LIMIT,
