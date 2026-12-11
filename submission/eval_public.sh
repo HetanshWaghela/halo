@@ -107,8 +107,8 @@ if [ -z "${VLLM_SERVER_URL:-}" ]; then
     if [ -f "$MODEL_OR_ADAPTER/adapter_config.json" ]; then
       ADAPTER_SERVING_PATH=$(cd "$MODEL_OR_ADAPTER" && pwd)
     else
-      if [ "$PUBLIC_ADAPTER_REVISION" = "__PUBLIC_ADAPTER_REVISION__" ] || [ -z "$PUBLIC_ADAPTER_REVISION" ]; then
-        echo "PUBLIC_ADAPTER_REVISION must name the immutable public adapter commit before the Hub adapter can be served reproducibly" >&2
+      if ! [[ "$PUBLIC_ADAPTER_REVISION" =~ ^[0-9a-f]{40}$ ]]; then
+        echo "PUBLIC_ADAPTER_REVISION must be a 40-character lowercase immutable public adapter commit before the Hub adapter can be served reproducibly" >&2
         exit 2
       fi
       ADAPTER_SERVING_PATH="$WORK/adapter-snapshot"

@@ -45,8 +45,8 @@ if [ "$DATA_REVISION" = "__PUBLIC_DATASET_REVISION__" ]; then
   echo "INITIALS_DATA_REVISION is still the publication placeholder; set it to the immutable public dataset commit" >&2
   exit 2
 fi
-if [ "$DATA_REVISION" = main ]; then
-  echo "INITIALS_DATA_REVISION must be an immutable public dataset commit, not main" >&2
+if ! [[ "$DATA_REVISION" =~ ^[0-9a-f]{40}$ ]]; then
+  echo "INITIALS_DATA_REVISION must be a 40-character lowercase immutable public dataset commit, not a branch or tag" >&2
   exit 2
 fi
 
