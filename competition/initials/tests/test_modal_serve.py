@@ -1620,6 +1620,16 @@ class ModalServeTest(unittest.TestCase):
                 mock.patch.object(modal_serve.BeamSession, "load", return_value=session),
                 mock.patch.object(modal_serve, "run_beam_evaluation_entry", side_effect=fake_evaluation),
                 mock.patch.object(modal_serve, "panel_input", fake_panel_input),
+                mock.patch.object(
+                    modal_serve,
+                    "load_rows",
+                    return_value=[{"id": f"row-{index}", "prompt": "prompt"} for index in range(5)],
+                ),
+                mock.patch.object(
+                    modal_serve,
+                    "measure_beam_smoke_base_prior",
+                    return_value={"per_candidate_seconds": 0.01, "candidates": 160, "wall_seconds": 1.6},
+                ),
                 mock.patch.object(modal_serve, "billing_record"),
                 self.assertRaisesRegex(RuntimeError, r"over the \$4 budget"),
             ):
@@ -1630,6 +1640,129 @@ class ModalServeTest(unittest.TestCase):
             self.assertTrue(summary["cost"]["over_budget"])
             self.assertEqual([20.0] * 5, summary["cost"]["row_times"])
             session.close.assert_called_once_with()
+
+    def test_beam_smoke_cost_adds_measured_base_prior_candidate_work(self):
+        estimate = modal_serve.beam_smoke_cost_estimate(
+            row_times=[0.1] * 5,
+            searches=100,
+            data_seconds=0.0,
+            load_seconds=60.0,
+            model_loads=1,
+            entry_count=11,
+            base_prior_rows=400,
+            base_prior_candidate_upper_bound=12_800,
+            base_prior_per_candidate_seconds=0.01,
+        )
+        self.assertEqual(400, estimate["base_prior_rows"])
+        self.assertEqual(12_800, estimate["base_prior_candidate_upper_bound"])
+        self.assertEqual("measured-per-candidate-upper-bound", estimate["base_prior_estimate_kind"])
+        self.assertAlmostEqual(128.0, estimate["base_prior_seconds"])
+        self.assertAlmostEqual(253.0, estimate["estimated_seconds"])
+
+    def test_beam_smoke_base_prior_measurement_uses_row_candidates(self):
+        session = mock.Mock()
+        rows = [{"id": "row-1", "prompt": "Conversation so far: (none)\n\nLetters: a c"}]
+        items = [{"candidates": [{"text": "A cat."}, {"text": "A cut."}]}]
+        with mock.patch.object(modal_serve, "base_scores", return_value=([0.0, 0.0], {"candidates": 2, "wall_seconds": 0.5})):
+            measurement = modal_serve.measure_beam_smoke_base_prior(session, rows, items)
+        self.assertEqual(1, measurement["rows"])
+        self.assertEqual(2, measurement["candidates"])
+        self.assertAlmostEqual(0.25, measurement["per_candidate_seconds"])
+
+    def test_teacher_beam_panel_failed_rows_stop_the_merged_entry(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            with (
+                mock.patch.object(modal_serve, "training_file_selection", return_value={"files": [], "recipe": None, "recipe_known": False}),
+                mock.patch.object(modal_serve, "processed_data_info", return_value={"manifest_sha256": "x"}),
+                mock.patch.object(modal_serve, "panel_input", return_value={"panel": "gate600u", "path": root / "gate600u.jsonl", "sha256": "x", "rows": 1}),
+                mock.patch.object(modal_serve, "evaluate_beam_panel"),
+                mock.patch.object(
+                    modal_serve,
+                    "summarize_panel",
+                    return_value={"failed_rows": {"count": 1, "rows": [{"id": "row-1"}]}},
+                ),
+                self.assertRaisesRegex(RuntimeError, "teacher beam panel gate600u"),
+            ):
+                modal_serve.run_beam_evaluation_entry(
+                    {"spec": "test"},
+                    ["gate600u"],
+                    mock.Mock(),
+                    root / "out",
+                    modal_serve.EvaluationOptions(decode="beam", rank="seqlogprob"),
+                    42,
+                    root / "processed",
+                    data_version="v3",
+                )
+
+    def test_expired_grid_deadline_stops_before_the_first_entry(self):
+        with (
+            mock.patch.object(modal_serve, "run_evaluation_entry") as evaluation,
+            self.assertRaisesRegex(modal_serve.EvaluationDeadlineExceeded, "grid entry 1"),
+        ):
+            modal_serve.run_grid_entries(
+                [{"position": 1, "output_tag": "stopped-entry"}],
+                "http://127.0.0.1:8123",
+                Path("/unused"),
+                {},
+                "grid-run",
+                "c" * 40,
+                "digest",
+                deadline=modal_serve.time.monotonic() - 1.0,
+            )
+        evaluation.assert_not_called()
+
+    def test_grid_hard_cap_timeout_writes_finished_entries_and_stopped_marker(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            entries = [
+                {
+                    "position": 1,
+                    "tag": "finished-entry",
+                    "seed": 42,
+                    "wall_seconds": 3.0,
+                    "output_dir": str(root / "finished-entry"),
+                }
+            ]
+            stopped = {
+                "reason": "hard_time_cap",
+                "message": "evaluation hard time cap fired before grid entry 2",
+                "hard_cap_minutes": 55.0,
+                "elapsed_seconds": 3301.0,
+                "completed_entries": 1,
+                "marker": "grid-stopped.json",
+            }
+            with mock.patch.object(modal_serve, "billing_record") as billing:
+                document = modal_serve.write_grid_run_outputs(
+                    root,
+                    "grid-run",
+                    "c" * 40,
+                    "digest",
+                    entries,
+                    {"data": 10.0},
+                    modal_serve.time.time(),
+                    hard_cap_minutes=55.0,
+                    stopped=stopped,
+                )
+            self.assertEqual(["finished-entry"], [entry["tag"] for entry in document["entries"]])
+            self.assertEqual("hard_time_cap", document["stopped"]["reason"])
+            marker = json.loads((root / "grid-stopped.json").read_text(encoding="utf-8"))
+            self.assertEqual("hard_time_cap", marker["reason"])
+            self.assertTrue((root / "grid-summary.json").is_file())
+            self.assertEqual(2, billing.call_args.args[2]["returncode"])
+
+    def test_run_logged_deadline_kills_the_panel_command_and_raises_stop(self):
+        with tempfile.TemporaryDirectory() as directory:
+            log_stem = Path(directory) / "panel-run"
+            with self.assertRaisesRegex(modal_serve.EvaluationDeadlineExceeded, "hard time cap"):
+                modal_serve.run_logged(
+                    [sys.executable, "-c", "import time; time.sleep(5)"],
+                    log_stem,
+                    cwd=str(Path(directory)),
+                    timeout=0.05,
+                )
+            self.assertTrue(log_stem.with_suffix(".stdout.log").is_file())
+            self.assertTrue(log_stem.with_suffix(".stderr.log").is_file())
 
     def test_compile_cache_env_sets_vllm_inductor_and_triton_roots(self):
         env = modal_serve.compile_cache_env(Path("/mnt/halo/vllm-cache/sessions/one"))

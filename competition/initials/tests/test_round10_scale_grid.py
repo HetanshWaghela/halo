@@ -39,6 +39,10 @@ class Round10ScaleGridTest(unittest.TestCase):
         self.assertEqual(32, cost["work"]["dev_draws_per_scale"])
         self.assertEqual(128, cost["work"]["student_pool_draws"])
         self.assertLess(cost["estimate"]["total_cost_usd"], 2.0)
+        self.assertAlmostEqual(1628.28, cost["estimate"]["cold_cache"]["total_wall_seconds"])
+        self.assertAlmostEqual(1.940367, cost["estimate"]["cold_cache"]["total_cost_usd"])
+        self.assertAlmostEqual(997.1907770386115, cost["estimate"]["warm_cache"]["total_wall_seconds"])
+        self.assertAlmostEqual(1.1883190093043454, cost["estimate"]["warm_cache"]["total_cost_usd"])
         self.assertEqual(1, len(cost["adapter_materialization_commands"]))
         self.assertIn("modal_scale_adapters.py", cost["adapter_materialization_commands"][0])
         self.assertEqual(

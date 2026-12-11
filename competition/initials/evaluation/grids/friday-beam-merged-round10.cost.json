@@ -77,8 +77,8 @@
     }
   ],
   "notes": [
-    "The beam-smoke cost projection is authoritative on Friday. Do not launch the merged grid if it projects over budget.",
-    "Base-prior rescoring is not represented as a row search in the static count; the estimate above carries a separate 0.8 to 2.4 minute allowance.",
+    "The beam smoke measures base-prior candidate rescoring on its five rows and adds the measured per-candidate cost at the merged grid candidate-count upper bound. Do not launch the merged grid if it projects over budget.",
+    "Base-prior rescoring is not represented as a row search in the static count; the static estimate carries a separate 0.8 to 2.4 minute allowance, while the smoke replaces that allowance with its measurement.",
     "Every entry writes per-item and scored-items artifacts with every returned candidate score for the later CPU calibration fit."
   ]
 }

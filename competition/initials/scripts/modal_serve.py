@@ -26,7 +26,14 @@ REPO_ROOT = _HERE.parents[3] if len(_HERE.parents) > 3 else Path("/workspace")
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from competition.initials.evaluation.beam_runtime import BeamOptions, BeamSession, evaluate_beam_panel  # noqa: E402
+from competition.initials.evaluation.beam_runtime import (  # noqa: E402
+    BeamOptions,
+    BeamSession,
+    EvaluationDeadlineExceeded,
+    evaluate_beam_panel,
+    reject_evaluation_deadline_passed,
+)
+from competition.initials.evaluation.beam_search import BeamCandidate  # noqa: E402
 from competition.initials.evaluation.decoding import parse_decode_mode  # noqa: E402
 from competition.initials.evaluation.jsonl import read_jsonl, sha256_file, write_json, write_jsonl  # noqa: E402
 from competition.initials.evaluation.memory import MEMORY_MODES, build_name_rows  # noqa: E402
@@ -41,8 +48,10 @@ from competition.initials.evaluation.rerank import (  # noqa: E402
     parse_rank_mode,
     validate_rank_decode,
 )
+from competition.initials.evaluation.run import load_rows  # noqa: E402
 from competition.initials.evaluation.server import free_port  # noqa: E402
 from competition.initials.scripts import pick_checkpoint  # noqa: E402
+from competition.initials.scripts.beam_eval import base_scores  # noqa: E402
 
 IMAGE_TAG = "public.ecr.aws/whitecircle/halo:vllm-0.32.0-1.3.0"
 VOLUME_NAME = "initials-halo-runs"
@@ -127,6 +136,10 @@ REPEAT_SEEDS = (42, 17, 73)
 H100_HOURLY_COST_USD = 4.29
 BEAM_SMOKE_BUDGET_USD = 4.0
 BEAM_SMOKE_ENTRY_OVERHEAD_SECONDS = 5.0
+BEAM_SMOKE_BASE_PRIOR_REFERENCE_ROWS = 400
+BEAM_SMOKE_BASE_PRIOR_UPPER_SECONDS = 144.0
+GRID_FALLBACK_TIMEOUT_SECONDS = 110 * 60
+TEACHER_BEAM_PANELS = frozenset({"gate600u", "gate300"})
 VLLM_LORA_RANKS = (64, 128, 256, 320, 512)
 DATA_INPUT_FILES = (
     "competition/initials/common/letters.py",
@@ -800,10 +813,13 @@ def vllm_launch_command(
     return command
 
 
-def wait_for_health(url: str, process: subprocess.Popen[Any], timeout: float = 1800.0) -> None:
+def wait_for_health(
+    url: str, process: subprocess.Popen[Any], timeout: float = 1800.0, evaluation_deadline: float | None = None
+) -> None:
     deadline = time.monotonic() + timeout
     target = url.rstrip("/") + "/health"
     while time.monotonic() < deadline:
+        reject_evaluation_deadline_passed(evaluation_deadline, "vLLM server startup")
         if process.poll() is not None:
             raise RuntimeError(f"vLLM exited with status {process.returncode}; see its server log")
         try:
@@ -817,7 +833,9 @@ def wait_for_health(url: str, process: subprocess.Popen[Any], timeout: float = 1
 
 
 @contextmanager
-def vllm_server(adapters: list[tuple[str, Path]], log_path: Path, max_lora_rank: int = 64):
+def vllm_server(
+    adapters: list[tuple[str, Path]], log_path: Path, max_lora_rank: int = 64, deadline: float | None = None
+):
     port = free_port()
     command = vllm_launch_command(port, adapters, max_lora_rank=max_lora_rank)
     log_path.parent.mkdir(parents=True, exist_ok=True)
@@ -839,7 +857,7 @@ def vllm_server(adapters: list[tuple[str, Path]], log_path: Path, max_lora_rank:
             process = subprocess.Popen(command, cwd="/workspace", stdout=log, stderr=subprocess.STDOUT, env=env)
             url = f"http://127.0.0.1:{port}"
             try:
-                wait_for_health(url, process)
+                wait_for_health(url, process, evaluation_deadline=deadline)
                 yield url
             finally:
                 process.terminate()
@@ -849,13 +867,16 @@ def vllm_server(adapters: list[tuple[str, Path]], log_path: Path, max_lora_rank:
                     process.kill()
                     process.wait(timeout=10.0)
     finally:
-        merge_start = time.monotonic()
-        merged = copy_tree_atomic(session_cache, shared_cache)
-        print(
-            f"compile-cache-merge files={merged['files']} bytes={merged['bytes']} "
-            f"seconds={time.monotonic() - merge_start:.3f}",
-            flush=True,
-        )
+        if deadline is not None and time.monotonic() >= deadline:
+            print("compile-cache-merge skipped=evaluation hard time cap fired", flush=True)
+        else:
+            merge_start = time.monotonic()
+            merged = copy_tree_atomic(session_cache, shared_cache)
+            print(
+                f"compile-cache-merge files={merged['files']} bytes={merged['bytes']} "
+                f"seconds={time.monotonic() - merge_start:.3f}",
+                flush=True,
+            )
         if session_cache.exists():
             shutil.rmtree(session_cache)
 
@@ -907,16 +928,19 @@ def data_python_available() -> bool:
     return subprocess.run(data_python_probe_command(), env=subprocess_env(), capture_output=True).returncode == 0
 
 
-def ensure_data_python(log_dir: Path) -> None:
+def ensure_data_python(log_dir: Path, deadline: float | None = None) -> None:
     if data_python_available():
         return
+    reject_evaluation_deadline_passed(deadline, "data Python dependency install")
     if DATA_PYTHON_DEPS.exists():
         raise RuntimeError(f"cached Python dependency directory is present but unusable: {DATA_PYTHON_DEPS}")
     temporary = DATA_CACHE / f"python-deps-install-{socket.gethostname()}-{os.getpid()}"
     if temporary.exists():
         shutil.rmtree(temporary)
     temporary.parent.mkdir(parents=True, exist_ok=True)
-    result = run_logged(data_python_install_command(temporary), log_dir / "data-python-install")
+    result = run_logged(
+        data_python_install_command(temporary), log_dir / "data-python-install", **deadline_timeout_kwargs(deadline)
+    )
     require_success(result, "data Python dependency install")
     try:
         temporary.rename(DATA_PYTHON_DEPS)
@@ -930,10 +954,33 @@ def ensure_data_python(log_dir: Path) -> None:
         raise RuntimeError(f"data Python dependencies do not import after installation into {DATA_PYTHON_DEPS}")
 
 
-def run_logged(command: list[str], log_stem: Path, cwd: str = "/workspace") -> subprocess.CompletedProcess:
+def seconds_until_deadline(deadline: float | None) -> float | None:
+    if deadline is None:
+        return None
+    return max(0.001, deadline - time.monotonic())
+
+
+def deadline_kwargs(deadline: float | None) -> dict[str, float]:
+    return {"deadline": deadline} if deadline is not None else {}
+
+
+def deadline_timeout_kwargs(deadline: float | None) -> dict[str, float]:
+    return {"timeout": seconds_until_deadline(deadline)} if deadline is not None else {}
+
+
+def run_logged(
+    command: list[str], log_stem: Path, cwd: str = "/workspace", timeout: float | None = None
+) -> subprocess.CompletedProcess:
     log_stem.parent.mkdir(parents=True, exist_ok=True)
     print("command=" + " ".join(command), flush=True)
-    result = subprocess.run(command, cwd=cwd, env=subprocess_env(), text=True, capture_output=True)
+    try:
+        result = subprocess.run(command, cwd=cwd, env=subprocess_env(), text=True, capture_output=True, timeout=timeout)
+    except subprocess.TimeoutExpired as error:
+        stdout = error.stdout.decode(errors="replace") if isinstance(error.stdout, bytes) else error.stdout or ""
+        stderr = error.stderr.decode(errors="replace") if isinstance(error.stderr, bytes) else error.stderr or ""
+        log_stem.with_suffix(".stdout.log").write_text(stdout, encoding="utf-8")
+        log_stem.with_suffix(".stderr.log").write_text(stderr, encoding="utf-8")
+        raise EvaluationDeadlineExceeded(f"evaluation hard time cap fired inside {log_stem.name}") from error
     log_stem.with_suffix(".stdout.log").write_text(result.stdout, encoding="utf-8")
     log_stem.with_suffix(".stderr.log").write_text(result.stderr, encoding="utf-8")
     if result.returncode:
@@ -981,11 +1028,16 @@ def data_build_commands(
 
 
 def rebuild_data(
-    log_dir: Path, spanish: bool = False, output_dir: Path = PROCESSED_DIR, data_version: str = "v1"
+    log_dir: Path,
+    spanish: bool = False,
+    output_dir: Path = PROCESSED_DIR,
+    data_version: str = "v1",
+    deadline: float | None = None,
 ) -> None:
-    ensure_data_python(log_dir)
+    ensure_data_python(log_dir, **deadline_kwargs(deadline))
     for command, name in data_build_commands(spanish, output_dir, data_version):
-        require_success(run_logged(command, log_dir / name), name)
+        reject_evaluation_deadline_passed(deadline, f"{name} subprocess")
+        require_success(run_logged(command, log_dir / name, **deadline_timeout_kwargs(deadline)), name)
 
 
 def spanish_output_error(cache_dir: Path = DATA_CACHE) -> str | None:
@@ -1025,7 +1077,9 @@ def ensure_spanish_data(log_dir: Path) -> None:
         raise RuntimeError(f"freshly built Spanish data failed verification: {error}")
 
 
-def prepare_processed_data(commit: str, log_dir: Path, spanish: bool = False, data_version: str = "v1") -> Path:
+def prepare_processed_data(
+    commit: str, log_dir: Path, spanish: bool = False, data_version: str = "v1", deadline: float | None = None
+) -> Path:
     validate_data_version(data_version)
     data_start = time.monotonic()
     root = workspace_root()
@@ -1043,11 +1097,11 @@ def prepare_processed_data(commit: str, log_dir: Path, spanish: bool = False, da
         print_timing("data", data_start)
         return cache_dir / "processed"
 
-    ensure_data_python(log_dir)
+    ensure_data_python(log_dir, **deadline_kwargs(deadline))
     staging = PROCESSED_CACHE_ROOT / ("building-" + unique_name())
     if staging.exists():
         shutil.rmtree(staging)
-    rebuild_data(log_dir, spanish=spanish, output_dir=staging / "processed", data_version=data_version)
+    rebuild_data(log_dir, spanish=spanish, output_dir=staging / "processed", data_version=data_version, **deadline_kwargs(deadline))
     error = processed_output_error(staging / "processed")
     if error:
         raise RuntimeError(f"freshly built processed data failed verification: {error}")
@@ -1159,21 +1213,27 @@ def prepare_runtime_panels(panels: list[str], processed_dir: Path, data_version:
         )
 
 
-def prepare_evaluation_panels(panels: list[str], processed_dir: Path, log_dir: Path, data_version: str = "v1") -> None:
+def prepare_evaluation_panels(
+    panels: list[str], processed_dir: Path, log_dir: Path, data_version: str = "v1", deadline: float | None = None
+) -> None:
     prepared_cache = prepared_eval_cache(data_version)
     if "tm1-user2" in panels or "tm1-paper" in panels:
+        reject_evaluation_deadline_passed(deadline, "tm1 panel preparation")
         require_success(
             run_logged(
                 prepare_panel_command(processed_dir / "manifest.json", prepared_cache, "tm1-user2"),
                 log_dir / "prepare-tm1-paper",
+                **deadline_timeout_kwargs(deadline),
             ),
             "tm1-user2 preparation",
         )
     if "turk" in panels or "turk-noise" in panels:
+        reject_evaluation_deadline_passed(deadline, "Turk panel preparation")
         require_success(
             run_logged(
                 prepare_panel_command(TURK_MANIFEST, prepared_cache, "turk", default_training_files(processed_dir)),
                 log_dir / "prepare-turk",
+                **deadline_timeout_kwargs(deadline),
             ),
             "turk preparation",
         )
@@ -1482,13 +1542,21 @@ def self_distill_command(input_path: Path, output_dir: Path, endpoint: str, pool
 
 
 def run_general(
-    endpoint: str, tuned_model: str, output_dir: Path, seed: int = SEED, input_path: Path = GENERAL_PROMPTS
+    endpoint: str,
+    tuned_model: str,
+    output_dir: Path,
+    seed: int = SEED,
+    input_path: Path = GENERAL_PROMPTS,
+    deadline: float | None = None,
 ) -> dict[str, Any]:
+    reject_evaluation_deadline_passed(deadline, "general evaluation")
     if output_dir.exists():
         shutil.rmtree(output_dir)
     output_dir.mkdir(parents=True)
     result = run_logged(
-        general_command(endpoint, tuned_model, output_dir, seed=seed, input_path=input_path), output_dir / "general"
+        general_command(endpoint, tuned_model, output_dir, seed=seed, input_path=input_path),
+        output_dir / "general",
+        **deadline_timeout_kwargs(deadline),
     )
     summary_path = output_dir / "summary.json"
     if not summary_path.is_file():
@@ -1656,11 +1724,13 @@ def run_evaluation_panels(
     seed: int,
     processed_dir: Path,
     data_version: str = "v1",
+    deadline: float | None = None,
 ) -> dict[str, Any]:
     panel_results: dict[str, Any] = {}
     training_selection = training_file_selection(spec, processed_dir)
     data_info = processed_data_info(processed_dir, data_version)
     for panel_name in panels:
+        reject_evaluation_deadline_passed(deadline, f"{panel_name} panel evaluation")
         panel = panel_input(panel_name, processed_dir=processed_dir, data_version=data_version)
         panel_dir = output_dir / panel_name
         result = run_logged(
@@ -1692,6 +1762,7 @@ def run_evaluation_panels(
                 processed_manifest_sha256=data_info["manifest_sha256"],
             ),
             panel_dir / "run",
+            **deadline_timeout_kwargs(deadline),
         )
         require_success(result, f"{panel_name} evaluation")
         panel_results[panel_name] = summarize_panel(panel, panel_dir / "summary.json")
@@ -1709,16 +1780,19 @@ def run_evaluation_entry(
     general: bool = True,
     data_version: str = "v1",
     general_input: str = "all",
+    deadline: float | None = None,
 ) -> dict[str, Any]:
     data_info = processed_data_info(processed_dir, data_version)
     panels_result = run_evaluation_panels(
-        spec, panels, endpoint, output_dir, options, seed, processed_dir, data_version=data_version
+        spec, panels, endpoint, output_dir, options, seed, processed_dir, data_version=data_version, **deadline_kwargs(deadline)
     )
     if general:
         general_kwargs = {"seed": seed}
         if general_input != "all":
             general_kwargs["input_path"] = GENERAL_INPUTS[general_input]
-        general_result = run_general(endpoint, spec["served_model"], output_dir / "general", **general_kwargs)
+        general_result = run_general(
+            endpoint, spec["served_model"], output_dir / "general", **general_kwargs, **deadline_kwargs(deadline)
+        )
     else:
         general_result = {"enabled": False, "categories": {}}
     training_selection = training_file_selection(spec, processed_dir)
@@ -1838,7 +1912,9 @@ def billing_record(kind: str, run_name: str, payload: dict[str, Any], label: str
     Path("/mnt/halo/billing", name).write_text(json.dumps(payload, ensure_ascii=False, sort_keys=True) + "\n")
 
 
-def prepare_grid_data(expanded: list[dict[str, Any]], grid_root: Path, commit: str) -> dict[str, Path]:
+def prepare_grid_data(
+    expanded: list[dict[str, Any]], grid_root: Path, commit: str, deadline: float | None = None
+) -> dict[str, Path]:
     versions = sorted({str(entry.get("data_version", "v1")) for entry in expanded})
     processed_dirs = {}
     for version in versions:
@@ -1846,8 +1922,11 @@ def prepare_grid_data(expanded: list[dict[str, Any]], grid_root: Path, commit: s
         entries = [entry for entry in expanded if str(entry.get("data_version", "v1")) == version]
         panels = sorted({panel for entry in entries for panel in entry["panels"]})
         setup_dir = grid_root / "setup" / version
-        processed_dir = prepare_processed_data(commit, setup_dir, spanish="spanish" in panels, data_version=version)
-        prepare_evaluation_panels(panels, processed_dir, setup_dir, data_version=version)
+        reject_evaluation_deadline_passed(deadline, f"data preparation for {version}")
+        processed_dir = prepare_processed_data(
+            commit, setup_dir, spanish="spanish" in panels, data_version=version, **deadline_kwargs(deadline)
+        )
+        prepare_evaluation_panels(panels, processed_dir, setup_dir, data_version=version, **deadline_kwargs(deadline))
         processed_dirs[version] = processed_dir
     return processed_dirs
 
@@ -1860,10 +1939,12 @@ def run_grid_entries(
     run_name: str,
     commit: str,
     digest: str,
+    deadline: float | None = None,
 ) -> list[dict[str, Any]]:
     entry_times: list[dict[str, Any]] = []
     for entry in expanded:
         position = int(entry["position"])
+        reject_evaluation_deadline_passed(deadline, f"grid entry {position}")
         entry_start = time.monotonic()
         spec = resolve_model(entry["model"])
         options = EvaluationOptions(**entry["options"])
@@ -1887,7 +1968,10 @@ def run_grid_entries(
                 general=entry["general"],
                 data_version=data_version,
                 general_input=entry.get("general_input", "all"),
+                **deadline_kwargs(deadline),
             )
+        except EvaluationDeadlineExceeded:
+            raise
         except Exception as error:  # noqa: BLE001 - one failed entry must not discard the rest of a paid grid
             elapsed = print_timing(f"entry-{position}-{entry['output_tag']}", entry_start)
             print(f"grid_entry_failed={position} tag={entry['output_tag']} error={error!r}", flush=True)
@@ -1960,6 +2044,7 @@ def run_beam_evaluation_entry(
     seed: int,
     processed_dir: Path,
     data_version: str = "v1",
+    deadline: float | None = None,
 ) -> dict[str, Any]:
     panel_results: dict[str, Any] = {}
     training_selection = training_file_selection(spec, processed_dir)
@@ -1980,8 +2065,13 @@ def run_beam_evaluation_entry(
             training_selection["recipe"],
             data_version,
             data_info["manifest_sha256"],
+            **deadline_kwargs(deadline),
         )
-        panel_results[panel_name] = summarize_panel(panel, panel_dir / "summary.json")
+        panel_result = summarize_panel(panel, panel_dir / "summary.json")
+        panel_results[panel_name] = panel_result
+        failed_rows = int((panel_result.get("failed_rows") or {}).get("count", 0) or 0)
+        if panel_name in TEACHER_BEAM_PANELS and failed_rows:
+            raise RuntimeError(f"teacher beam panel {panel_name} has {failed_rows} failed rows; stopping before teacher use")
     return {
         "panels": panel_results,
         "general": {"enabled": False, "categories": {}},
@@ -2044,6 +2134,8 @@ def validate_beam_smoke_entry(expanded: list[dict[str, Any]]) -> dict[str, Any]:
 def beam_smoke_search_upper_bound(expanded: list[dict[str, Any]], processed_dirs: dict[str, Path]) -> dict[str, Any]:
     entries = []
     total = 0
+    base_prior_rows = 0
+    base_prior_candidates = 0
     for entry in expanded:
         options = EvaluationOptions(**entry["options"])
         if options.decode != "beam":
@@ -2065,6 +2157,8 @@ def beam_smoke_search_upper_bound(expanded: list[dict[str, Any]], processed_dirs
             searches += rows * 2 * int(options.repair_max_steps)
         if options.slip == "on":
             searches += rows
+        prior_rows = rows if float(options.base_prior) > 0.0 else 0
+        prior_candidates = prior_rows * int(options.beam_width)
         entries.append(
             {
                 "position": entry["position"],
@@ -2072,10 +2166,52 @@ def beam_smoke_search_upper_bound(expanded: list[dict[str, Any]], processed_dirs
                 "rows": rows,
                 "panel_rows": panel_rows,
                 "search_upper_bound": searches,
+                "base_prior_rows": prior_rows,
+                "base_prior_candidate_upper_bound": prior_candidates,
             }
         )
         total += searches
-    return {"searches": total, "entries": entries}
+        base_prior_rows += prior_rows
+        base_prior_candidates += prior_candidates
+    return {
+        "searches": total,
+        "base_prior_rows": base_prior_rows,
+        "base_prior_candidate_upper_bound": base_prior_candidates,
+        "entries": entries,
+    }
+
+
+def measure_beam_smoke_base_prior(
+    session: BeamSession, rows: list[dict[str, Any]], items: list[dict[str, Any]]
+) -> dict[str, Any]:
+    measurements = []
+    for row, item in zip(rows, items, strict=True):
+        candidates = [
+            BeamCandidate(str(candidate["text"]), (), 0.0)
+            for candidate in item.get("candidates", [])
+            if isinstance(candidate, dict) and candidate.get("text")
+        ]
+        if not candidates:
+            raise ValueError(f"beam smoke row {row['id']} has no candidates for base-prior measurement")
+        _scores, info = base_scores(session.model, session.tokenizer, str(row["prompt"]), candidates, session.device)
+        measurements.append(
+            {
+                "row_id": str(row["id"]),
+                "candidates": int(info.get("candidates", len(candidates))),
+                "wall_seconds": float(info.get("wall_seconds", 0.0)),
+            }
+        )
+    candidate_count = sum(row["candidates"] for row in measurements)
+    wall_seconds = sum(row["wall_seconds"] for row in measurements)
+    if not measurements or candidate_count < 1 or wall_seconds <= 0.0:
+        raise ValueError("beam smoke base-prior measurement did not produce positive candidate work")
+    return {
+        "rows": len(measurements),
+        "candidates": candidate_count,
+        "wall_seconds": wall_seconds,
+        "per_candidate_seconds": wall_seconds / candidate_count,
+        "row_measurements": measurements,
+    }
 
 
 def beam_smoke_cost_estimate(
@@ -2085,17 +2221,35 @@ def beam_smoke_cost_estimate(
     load_seconds: float,
     model_loads: int,
     entry_count: int,
+    base_prior_rows: int = 0,
+    base_prior_candidate_upper_bound: int = 0,
+    base_prior_per_candidate_seconds: float | None = None,
 ) -> dict[str, Any]:
     if len(row_times) != 5 or any(value <= 0 for value in row_times):
         raise ValueError("beam smoke needs five positive row wall times")
     if searches < 0 or model_loads < 1 or entry_count < 1:
         raise ValueError("beam smoke cost inputs are invalid")
+    if base_prior_rows < 0 or base_prior_candidate_upper_bound < 0:
+        raise ValueError("beam smoke base-prior work cannot be negative")
     mean_row = sum(row_times) / len(row_times)
+    base_prior_seconds = 0.0
+    base_prior_kind = "none"
+    if base_prior_rows:
+        if base_prior_per_candidate_seconds is not None:
+            if base_prior_per_candidate_seconds <= 0.0 or not math.isfinite(base_prior_per_candidate_seconds):
+                raise ValueError("beam smoke base-prior measurement must be positive and finite")
+            base_prior_seconds = base_prior_per_candidate_seconds * base_prior_candidate_upper_bound
+            base_prior_kind = "measured-per-candidate-upper-bound"
+        else:
+            scale = base_prior_rows / BEAM_SMOKE_BASE_PRIOR_REFERENCE_ROWS
+            base_prior_seconds = BEAM_SMOKE_BASE_PRIOR_UPPER_SECONDS * scale
+            base_prior_kind = "static-upper-bound"
     estimated_seconds = (
         data_seconds
         + load_seconds * model_loads
         + mean_row * searches
         + BEAM_SMOKE_ENTRY_OVERHEAD_SECONDS * entry_count
+        + base_prior_seconds
     )
     estimated_gpu_minutes = estimated_seconds / 60.0
     estimated_cost = estimated_gpu_minutes * H100_HOURLY_COST_USD / 60.0
@@ -2108,6 +2262,11 @@ def beam_smoke_cost_estimate(
         "load_seconds_per_model": load_seconds,
         "model_loads": model_loads,
         "entry_overhead_seconds": BEAM_SMOKE_ENTRY_OVERHEAD_SECONDS * entry_count,
+        "base_prior_rows": base_prior_rows,
+        "base_prior_candidate_upper_bound": base_prior_candidate_upper_bound,
+        "base_prior_per_candidate_seconds": base_prior_per_candidate_seconds,
+        "base_prior_seconds": base_prior_seconds,
+        "base_prior_estimate_kind": base_prior_kind,
         "estimated_seconds": estimated_seconds,
         "estimated_gpu_minutes": estimated_gpu_minutes,
         "estimated_cost_usd": estimated_cost,
@@ -2123,12 +2282,14 @@ def run_beam_grid_entries(
     run_name: str,
     commit: str,
     digest: str,
+    deadline: float | None = None,
 ) -> list[dict[str, Any]]:
     entry_times: list[dict[str, Any]] = []
     by_model: dict[str, list[dict[str, Any]]] = {}
     for entry in expanded:
         by_model.setdefault(entry["model"], []).append(entry)
     for model, entries in sorted(by_model.items()):
+        reject_evaluation_deadline_passed(deadline, f"beam model load {model}")
         spec = resolve_model(model)
         load_start = time.monotonic()
         try:
@@ -2147,6 +2308,7 @@ def run_beam_grid_entries(
         print_timing(f"beam-model-load-{spec['tag']}", load_start)
         try:
             for entry in entries:
+                reject_evaluation_deadline_passed(deadline, f"beam grid entry {entry['position']}")
                 entry_start = time.monotonic()
                 options = EvaluationOptions(**entry["options"])
                 data_version = validate_data_version(str(entry.get("data_version", "v1")))
@@ -2169,7 +2331,10 @@ def run_beam_grid_entries(
                         entry["seed"],
                         processed_dirs[data_version],
                         data_version=data_version,
+                        **deadline_kwargs(deadline),
                     )
+                except EvaluationDeadlineExceeded:
+                    raise
                 except Exception as error:  # noqa: BLE001 - match grid failure isolation for paid entries
                     elapsed = print_timing(f"entry-{entry['position']}-{entry['output_tag']}", entry_start)
                     print(
@@ -2216,6 +2381,7 @@ def run_beam_smoke(
     processed_dirs = prepare_grid_data([*cost_expanded, smoke_entry], grid_root, commit)
     data_seconds = time.monotonic() - data_start
     print_timing("beam-smoke-data", data_start)
+    search_estimate = beam_smoke_search_upper_bound(cost_expanded, processed_dirs)
 
     spec = resolve_model(smoke_entry["model"])
     load_start = time.monotonic()
@@ -2226,6 +2392,7 @@ def run_beam_smoke(
     data_version = validate_data_version(str(smoke_entry.get("data_version", "v1")))
     output_dir = grid_root / smoke_entry["output_tag"]
     output_dir.mkdir(parents=True, exist_ok=True)
+    item_path = output_dir / "dev" / "per-item.jsonl"
     try:
         run_beam_evaluation_entry(
             spec,
@@ -2237,19 +2404,23 @@ def run_beam_smoke(
             processed_dirs[data_version],
             data_version=data_version,
         )
+        items = read_jsonl(item_path)
+        panel = panel_input("dev", processed_dir=processed_dirs[data_version], data_version=data_version)
+        smoke_rows = load_rows(Path(panel["path"]))[: len(items)]
+        if int(search_estimate["base_prior_rows"]):
+            base_prior_measurement = measure_beam_smoke_base_prior(session, smoke_rows, items)
+        else:
+            base_prior_measurement = {"rows": 0, "candidates": 0, "wall_seconds": 0.0, "per_candidate_seconds": None}
     finally:
         session.close()
         del session
 
-    item_path = output_dir / "dev" / "per-item.jsonl"
-    items = read_jsonl(item_path)
     failed = [item for item in items if item.get("failed")]
     if failed:
         raise RuntimeError(f"beam smoke had {len(failed)} failed rows: {', '.join(item['id'] for item in failed)}")
     row_times = [float((item.get("beam") or {}).get("wall_seconds", 0.0)) for item in items]
     for position, row_time in enumerate(row_times, 1):
         print(f"beam_smoke_row={position}/5 wall_seconds={row_time:.3f}", flush=True)
-    search_estimate = beam_smoke_search_upper_bound(cost_expanded, processed_dirs)
     cost = beam_smoke_cost_estimate(
         row_times=row_times,
         searches=int(search_estimate["searches"]),
@@ -2257,6 +2428,11 @@ def run_beam_smoke(
         load_seconds=load_seconds,
         model_loads=len({str(entry["model"]) for entry in cost_expanded}),
         entry_count=len(cost_expanded),
+        base_prior_rows=int(search_estimate["base_prior_rows"]),
+        base_prior_candidate_upper_bound=int(search_estimate["base_prior_candidate_upper_bound"]),
+        base_prior_per_candidate_seconds=float(base_prior_measurement["per_candidate_seconds"])
+        if base_prior_measurement["per_candidate_seconds"] is not None
+        else None,
     )
     billed = math.ceil(time.time() - start)
     document = {
@@ -2273,6 +2449,7 @@ def run_beam_smoke(
             "beam_width": options.beam_width,
         },
         "search_estimate": search_estimate,
+        "base_prior_measurement": base_prior_measurement,
         "cost": cost,
         "billed_seconds": billed,
         "artifacts": {"summary_path": str(grid_root / "smoke-summary.json")},
@@ -2293,12 +2470,76 @@ def run_beam_smoke(
     print(
         "beam_smoke_extrapolation "
         f"searches={search_estimate['searches']} mean_row_seconds={cost['mean_row_seconds']:.3f} "
+        f"base_prior_seconds={cost['base_prior_seconds']:.2f} "
         f"estimated_gpu_minutes={cost['estimated_gpu_minutes']:.2f} "
         f"estimated_cost_usd={cost['estimated_cost_usd']:.2f} budget_usd={cost['budget_usd']:.2f}",
         flush=True,
     )
     if cost["over_budget"]:
         raise RuntimeError("beam smoke extrapolated grid cost is over the $4 budget; stopping before the full grid")
+    return document
+
+
+def validate_hard_cap_minutes(value: float | None) -> float | None:
+    if value is None:
+        return None
+    if not isinstance(value, int | float) or isinstance(value, bool):
+        raise ValueError("hard cap minutes must be a positive finite number or zero to disable")
+    minutes = float(value)
+    if minutes == 0.0:
+        return None
+    if not math.isfinite(minutes) or minutes < 0.0:
+        raise ValueError("hard cap minutes must be a positive finite number or zero to disable")
+    return minutes * 60.0
+
+
+def write_grid_run_outputs(
+    grid_root: Path,
+    run_name: str,
+    commit: str,
+    digest: str,
+    entry_times: list[dict[str, Any]],
+    stage_times: dict[str, float],
+    start: float,
+    hard_cap_minutes: float = 0.0,
+    stopped: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    entry_times.sort(key=lambda entry: int(entry["position"]))
+    billed = math.ceil(time.time() - start)
+    failed = [entry["tag"] for entry in entry_times if "error" in entry]
+    document: dict[str, Any] = {
+        "schema": 1,
+        "kind": "evaluation-grid",
+        "run_name": run_name,
+        "commit": commit,
+        "image_digest": digest,
+        "entries": entry_times,
+        "failed_entries": failed,
+        "stage_times": stage_times,
+        "billed_seconds": billed,
+    }
+    if hard_cap_minutes:
+        document["hard_cap_minutes"] = hard_cap_minutes
+    if stopped is not None:
+        document["stopped"] = stopped
+        write_json(grid_root / "grid-stopped.json", stopped)
+    write_json(grid_root / "grid-summary.json", document)
+    billing_record(
+        "grid",
+        run_name,
+        {
+            "run_name": run_name,
+            "commit": commit,
+            "image_digest": digest,
+            "billed_seconds": billed,
+            "entries": entry_times,
+            "stage_times": stage_times,
+            "failed_entries": failed,
+            "hard_cap_minutes": hard_cap_minutes,
+            "stopped": stopped,
+            "returncode": 2 if stopped is not None else 1 if failed else 0,
+        },
+    )
     return document
 
 
@@ -2463,9 +2704,14 @@ def beam_smoke(
         volume.commit()
 
 
-@app.function(image=image, gpu="H100", volumes={"/mnt/halo": volume}, timeout=4 * 60 * 60)
-def evaluate_grid(entries: list[dict[str, Any]], run_name: str, commit: str, digest: str) -> dict[str, Any]:
+@app.function(image=image, gpu="H100", volumes={"/mnt/halo": volume}, timeout=GRID_FALLBACK_TIMEOUT_SECONDS)
+def evaluate_grid(
+    entries: list[dict[str, Any]], run_name: str, commit: str, digest: str, hard_cap_minutes: float = 0.0
+) -> dict[str, Any]:
     start = time.time()
+    monotonic_start = time.monotonic()
+    hard_cap_seconds = validate_hard_cap_minutes(hard_cap_minutes)
+    deadline = monotonic_start + hard_cap_seconds if hard_cap_seconds is not None else None
     for subdir in ("hf", "tmp", "billing"):
         (VOLUME_ROOT / subdir).mkdir(parents=True, exist_ok=True)
     os.chdir("/workspace")
@@ -2481,60 +2727,69 @@ def evaluate_grid(entries: list[dict[str, Any]], run_name: str, commit: str, dig
     print(f"serve_image_digest={digest}", flush=True)
     print(
         f"grid_entries={len(expanded)} adapters={len(adapters)} max_lora_rank={max_rank} "
-        f"data_versions={','.join(data_versions)}",
+        f"data_versions={','.join(data_versions)} hard_cap_minutes={hard_cap_minutes}",
         flush=True,
     )
     stage_times: dict[str, float] = {}
     entry_times: list[dict[str, Any]] = []
+    stopped = None
     try:
-        data_start = time.monotonic()
-        processed_dirs = prepare_grid_data(expanded, grid_root, commit)
-        stage_times["data"] = time.monotonic() - data_start
-        if beam_entries:
-            beam_start = time.monotonic()
-            entry_times.extend(
-                run_beam_grid_entries(beam_entries, grid_root, processed_dirs, run_name, commit, digest)
-            )
-            stage_times["beam_entries"] = time.monotonic() - beam_start
-        if server_entries:
-            server_start = time.monotonic()
-            with vllm_server(adapters, grid_root / "vllm.server.log", max_lora_rank=max_rank) as endpoint:
-                stage_times["vllm_ready"] = print_timing("vllm-ready", server_start)
+        try:
+            data_start = time.monotonic()
+            processed_dirs = prepare_grid_data(expanded, grid_root, commit, deadline)
+            stage_times["data"] = time.monotonic() - data_start
+            reject_evaluation_deadline_passed(deadline, "grid evaluation after data preparation")
+            if beam_entries:
+                beam_start = time.monotonic()
                 entry_times.extend(
-                    run_grid_entries(server_entries, endpoint, grid_root, processed_dirs, run_name, commit, digest)
+                    run_beam_grid_entries(beam_entries, grid_root, processed_dirs, run_name, commit, digest, deadline)
                 )
-        else:
-            print("vllm_skipped=all grid entries use in-process beam decoding", flush=True)
-        entry_times.sort(key=lambda entry: int(entry["position"]))
-        billed = math.ceil(time.time() - start)
-        failed = [entry["tag"] for entry in entry_times if "error" in entry]
-        document: dict[str, Any] = {
-            "schema": 1,
-            "kind": "evaluation-grid",
-            "run_name": run_name,
-            "commit": commit,
-            "image_digest": digest,
-            "entries": entry_times,
-            "failed_entries": failed,
-            "stage_times": stage_times,
-            "billed_seconds": billed,
-        }
-        write_json(grid_root / "grid-summary.json", document)
-        billing_record(
-            "grid",
-            run_name,
-            {
+                stage_times["beam_entries"] = time.monotonic() - beam_start
+            if server_entries:
+                server_start = time.monotonic()
+                with vllm_server(
+                    adapters, grid_root / "vllm.server.log", max_lora_rank=max_rank, deadline=deadline
+                ) as endpoint:
+                    stage_times["vllm_ready"] = print_timing("vllm-ready", server_start)
+                    entry_times.extend(
+                        run_grid_entries(
+                            server_entries, endpoint, grid_root, processed_dirs, run_name, commit, digest, deadline
+                        )
+                    )
+            else:
+                print("vllm_skipped=all grid entries use in-process beam decoding", flush=True)
+            reject_evaluation_deadline_passed(deadline, "grid completion")
+        except EvaluationDeadlineExceeded as error:
+            stopped = {
+                "reason": "hard_time_cap",
+                "message": str(error),
                 "run_name": run_name,
                 "commit": commit,
                 "image_digest": digest,
-                "billed_seconds": billed,
-                "entries": entry_times,
-                "stage_times": stage_times,
-                "failed_entries": failed,
-                "returncode": 1 if failed else 0,
-            },
+                "hard_cap_minutes": float(hard_cap_minutes),
+                "elapsed_seconds": time.monotonic() - monotonic_start,
+                "completed_entries": len(entry_times),
+                "completed_entry_tags": [str(entry["tag"]) for entry in entry_times],
+                "marker": "grid-stopped.json",
+            }
+        document = write_grid_run_outputs(
+            grid_root,
+            run_name,
+            commit,
+            digest,
+            entry_times,
+            stage_times,
+            start,
+            hard_cap_minutes=hard_cap_minutes,
+            stopped=stopped,
         )
-        print(f"modal_billed_seconds={billed}", flush=True)
+        print(f"modal_billed_seconds={document['billed_seconds']}", flush=True)
+        failed = list(document["failed_entries"])
+        if stopped is not None:
+            raise RuntimeError(
+                f"grid hard time cap fired after {stopped['elapsed_seconds']:.1f} seconds; "
+                "completed entries and grid-stopped.json were written"
+            )
         if failed:
             raise RuntimeError(f"{len(failed)} grid entries failed; the others finished: {', '.join(failed)}")
         return document
@@ -2789,6 +3044,7 @@ def main(
     repair_words: int = 0,
     grid: str = "",
     cost_grid: str = "",
+    hard_cap_minutes: float = 0.0,
 ) -> None:
     commit = repo_commit()
     digest = image_digest()
@@ -2818,7 +3074,7 @@ def main(
         if not grid:
             raise ValueError("--grid is required in grid mode")
         entries = load_grid(Path(grid))
-        document = evaluate_grid.remote(entries, run_name, commit, digest)
+        document = evaluate_grid.remote(entries, run_name, commit, digest, hard_cap_minutes=hard_cap_minutes)
         print_grid_summary(document)
         return
     if mode == "beam-smoke":

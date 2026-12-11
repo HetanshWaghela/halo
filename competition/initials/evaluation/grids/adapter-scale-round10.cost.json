@@ -7,16 +7,31 @@
     "scaling_entry_overhead_seconds": 88.0,
     "student_pool_entry_overhead_seconds": 44.0,
     "student_pool_generation_seconds": 164.51857209519366,
-    "typing_seconds_per_scale": 30.46640223985068
+    "typing_seconds_per_scale": 30.46640223985068,
+    "measured_fixed_data_seconds": 721.830713009,
+    "measured_fixed_vllm_ready_seconds": 393.254607835,
+    "scaled_variable_seconds": 513.195
   },
   "estimate": {
+    "warm_cache": {
+      "total_wall_seconds": 997.1907770386115,
+      "total_wall_minutes": 16.61984628397686,
+      "total_cost_usd": 1.1883190093043454,
+      "meaning": "data and vLLM caches warm; keeps the committed per-entry overhead accounting, so it is not the first-run expectation"
+    },
+    "cold_cache": {
+      "total_wall_seconds": 1628.28,
+      "total_wall_minutes": 27.137999999999998,
+      "total_cost_usd": 1.940367,
+      "meaning": "first Friday run pays the measured 721.831-second data build and 393.255-second cold vLLM start once"
+    },
     "scaling_wall_seconds": 788.6722049434178,
     "student_pool_wall_seconds": 208.51857209519366,
-    "total_cost_usd": 1.1883190093043454,
-    "total_wall_minutes": 16.61984628397686,
-    "total_wall_seconds": 997.1907770386115
+    "total_cost_usd": 1.940367,
+    "total_wall_minutes": 27.137999999999998,
+    "total_wall_seconds": 1628.28
   },
-  "estimate_kind": "pre-run wall-clock estimate; no GPU job was run for this integration phase",
+  "estimate_kind": "pre-run wall-clock estimate with separate cold-cache first-run and warm-cache cases; no GPU job was run for this integration phase",
   "grid": "adapter-scale-round10.grid.json",
   "h100_hour_usd": 4.29,
   "measured_inputs": {
@@ -32,7 +47,9 @@
     "The instruction screen is the committed 298-row instruction-only subset of general_prompts.jsonl at one seed (42).",
     "Scaling screens deliberately use 32 draws; 128 draws appear only in the gate/student-pool entry.",
     "The student-pool entry writes grid-format scored-items artifacts for gate600u and the 75 seen-gate AAC rows.",
-    "Adapter artifacts are inputs to the grid and must be materialized in the shared volume with modal_scale_adapters.py before launch."
+    "Adapter artifacts are inputs to the grid and must be materialized in the shared volume with modal_scale_adapters.py before launch.",
+    "The cold-cache case is the launch planning number: about 27.138 GPU-minutes and $1.940 at $4.29 per H100-hour, inside the $3.50 stop line.",
+    "The warm-cache case keeps the prior 997.191-second/$1.188 accounting as a comparison when data and vLLM fixed costs are not paid; the variable work alone is 513.195 seconds."
   ],
   "schema": 1,
   "work": {

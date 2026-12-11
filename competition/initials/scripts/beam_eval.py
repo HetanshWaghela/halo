@@ -290,7 +290,7 @@ def evaluate_width(
                 "target_index": target_position,
                 "pool": {
                     "samples": 0,
-                    "letter_valid_samples": len(candidates),
+                    "letter_valid_samples": 0,
                     "letter_mismatch_samples": 0,
                     "unique_candidates": len(candidates),
                     "target_in_pool": target_position >= 0,
