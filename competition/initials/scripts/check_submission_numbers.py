@@ -3,6 +3,7 @@
 import argparse
 import re
 import sys
+from contextlib import suppress
 from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
@@ -102,9 +103,7 @@ def manifest_scalars(document: Any) -> list[str]:
             scalars.extend(manifest_scalars(value))
     elif isinstance(document, bool) or document is None:
         return []
-    elif isinstance(document, int | float):
-        scalars.append(str(document))
-    elif isinstance(document, str):
+    elif isinstance(document, int | float | str):
         scalars.append(document)
     return scalars
 
@@ -117,10 +116,8 @@ def manifest_numbers(path: Path) -> set[Decimal]:
             for use in extract_numbers(scalar):
                 values.add(use.value)
         else:
-            try:
-                values.add(Decimal(scalar))
-            except InvalidOperation:
-                pass
+            with suppress(InvalidOperation):
+                values.add(Decimal(str(scalar)))
     return values
 
 

@@ -2,7 +2,12 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from competition.initials.scripts.check_submission_numbers import covered, extract_numbers, manifest_numbers, violations
+from competition.initials.scripts.check_submission_numbers import (
+    covered,
+    extract_numbers,
+    manifest_numbers,
+    violations,
+)
 
 
 def decimal_map(text):
