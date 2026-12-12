@@ -12,7 +12,7 @@ The first training stage fitted a rank-16 LoRA adapter on 200,000 first-letter r
 
 That first stage improved typing but damaged instruction following. A typing system still has to obey commands such as replacing one word, so this regression made the first-stage adapter unsuitable for release. The shipped repair stage continued that adapter for 1,024 optimizer steps on 16,384 rows: 14,336 first-letter rows and 2,048 replay rows. The replay portion mixed verified rule-following answers, plain instruction answers and general replay. The repair stage used learning rate `3.5e-5`, the same completion-only loss and the same adapter shape. Checkpoint 1,024 is shipped because it passed the pre-registered retention gate and won the registered tie-break on length-cap hits and long typing rows.
 
-The training data was filtered against the evaluation targets. Exact overlaps of four or more normalized words, and contextless overlaps of two or more words, were removed. Short generic overlaps remain possible in the first-stage data, so the frozen score is evidence about the shipped artifact under the committed panels, while a sealed fresh-item test would be separate evidence.
+The training data was filtered against the evaluation targets. Exact overlaps of four or more normalized words, and contextless overlaps of two or more words, were removed. Short generic exact overlaps remain in the first-stage data, so the frozen score is evidence about the shipped artifact under the committed panels, while a sealed fresh-item test would be separate evidence.
 
 ### Diagnostic preference training
 
@@ -38,7 +38,7 @@ The uncertainty result and the miss anatomy point to the same conclusion. The mo
 
 The controlled experiment compares the preference-trained adapter with a matched plain-training control. Both arms start from the same shipped checkpoint, see the same correct answers, row multiplicities, replay rows, length mix and update count, and save checkpoints at the same steps. The attribution rule is strict: the preference method is credited only if it beats the matched control with a positive paired interval. A gain over the current checkpoint alone is only evidence that more training helped.
 
-The pre-registered accuracy gate is at least +2.0 exact@3 points over the shipped adapter under identical 128-draw constrained decoding, with a dialogue-clustered lower bound above zero and no validation panel worse by more than 2.5 points. The risk-triggered exact-search path must not regress. The general-behavior gate keeps the mean instruction drop to at most 3.0 points, the worst seed to at most 4.0, the length-cap excess to at most +3, and other categories within 2.5 points. If the accuracy gate fails, the negative result is reported instead of being tuned away.
+The pre-registered accuracy gate is at least +2.0 exact@3 points over the shipped adapter under identical 128-draw constrained decoding, with a dialogue-clustered lower bound above zero and no validation panel worse by more than 2.5 points. The two-stage decoder, which takes 32 samples first and exact-searches low-confidence rows, must not regress. The general-behavior gate keeps the mean instruction drop to at most 3.0 points, the worst seed to at most 4.0, the length-cap excess to at most +3, and other categories within 2.5 points. If the accuracy gate fails, the negative result is reported instead of being tuned away.
 
 [RESULT PENDING: filled after the matched experiment; if it fails the ship gate this section reports the negative]
 
@@ -85,9 +85,9 @@ The pre-registered three-seed gate passes. The margin is thin: seed 42 is 2.0134
 
 ### Decoder check
 
-The default public evaluation uses 128 constrained samples. A separate product decoder uses 32 samples first and sends low-confidence rows to exact search. In a paired check on 900 calibration rows at seed 42, that two-stage decoder tied 128-sample filtering:
+The default public evaluation uses 128 constrained samples. A two-stage decoder uses 32 samples first and sends low-confidence rows to exact search. In a paired check on 900 calibration rows at seed 42, that two-stage decoder tied 128-sample filtering:
 
-| Panel | Rows | 128-sample filtering | Risk-triggered exact search | Paired gain |
+| Panel | Rows | 128-sample filtering | Two-stage exact search | Paired gain |
 |---|---:|---:|---:|---:|
 | long | 150 | 45.33% | 45.33% | 0.00 |
 | everyday | 350 | 66.86% | 66.00% | -0.86 |
@@ -102,7 +102,7 @@ The model is meant to sit behind a communication interface, so accuracy alone is
 
 ### Motor actions
 
-The motor-action simulation charges initials, suggestion requests, selections, correction actions, retries and fallback typing. Strict acceptance requires exact capitalization and punctuation; normalized acceptance uses the evaluation's word normalization. The hybrid system starts with sentence suggestions and corrections, then falls back to a predictive word keyboard after a final miss.
+The motor-action simulation charges initials, suggestion requests, selections, correction actions, retries and fallback typing. The sentence-side replay uses the stored two-stage decoder outputs. Strict acceptance requires exact capitalization and punctuation; normalized acceptance uses the evaluation's word normalization. The hybrid system starts with sentence suggestions and corrections, then falls back to a predictive word keyboard after a final miss.
 
 | System | Strict saving | Normalized saving | List reads per sentence |
 |---|---:|---:|---:|
@@ -137,11 +137,11 @@ The zero counts are not a proof for every future input. They are measured eviden
 - The two-stage exact-search decoder did not beat 128-sample filtering on the paired validation check. It remains useful only as a latency and interaction design, not as an accuracy claim.
 - The predictive keyboard still wins strict long-turn motor actions. A sentence system is not uniformly better than a good word keyboard.
 - A larger teacher model was tested for distillation and dropped because it could not reliably obey the first-letter constraint; on long rows only 0.7% of its guesses were letter-valid.
-- Training with letter-breaking tokens masked out of the probability distribution was cut during design review, not after a failed training run. The concern was that masking removes the normalization pressure that keeps raw samples letter-valid. The implemented experiment instead trains against actual letter-breaking draws.
-- A standalone one-word editor path was dropped before training. The final experiment instead uses the miss anatomy directly as preference data, so no editor result is claimed.
+- Training with letter-breaking tokens masked out of the probability distribution was cut during design review, not after a failed training run. The concern was that masking removes the normalization pressure that keeps raw samples letter-valid. The planned experiment instead trains against actual letter-breaking draws.
+- A standalone one-word editor path was dropped before training. The planned experiment instead uses the miss anatomy directly as preference data, so no editor result is claimed.
 - Pinning earlier same-speaker phrases produced zero exact repeats in 3,024 validation rows and only three partial-match rows. The phrase shelf remains an interface feature, not an accuracy claim.
 - The offline laptop path is not yet a measured claim. Export work exists, but there is no final batch-one latency measurement on the shipped adapter.
-- The sealed fresh-item evaluation has not been run. Because short generic overlaps can remain in first-stage training data, the frozen comparison should not be read as the only generalization evidence.
+- The sealed fresh-item evaluation has not been run. Because short generic exact overlaps remain in first-stage training data, the frozen comparison should not be read as the only generalization evidence.
 - No people who use augmentative communication participated in these measurements. The motor-action results are simulations and need interface and user validation.
 
 ## 7. Reproducibility
