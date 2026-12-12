@@ -2024,3 +2024,93 @@ class DetachedWaitTest(unittest.TestCase):
         self.assertIn("grid_root = create_fresh_result_root(run_name)", source)
         self.assertIn("output_root = create_fresh_result_root(run_name)", source)
         self.assertNotIn("evaluate_frozen_public.spawn(", source)
+
+
+class FreshCustomPanelTest(unittest.TestCase):
+    def test_fresh_panel_input_carries_hidden_answer_hash(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            input_path = root / "submission/fresh/eval/main/model-input.jsonl"
+            answers_path = root / "submission/fresh/eval/main/hidden-answers.jsonl"
+            input_path.parent.mkdir(parents=True)
+            write_jsonl(input_path, [{"id": "row", "messages": []}])
+            write_jsonl(answers_path, [{"id": "row", "answer": "hello"}])
+            with mock.patch.object(modal_serve, "workspace_root", return_value=root):
+                panel = modal_serve.panel_input("fresh-main")
+            self.assertEqual(input_path, panel["path"])
+            self.assertEqual(sha256_file(input_path), panel["sha256"])
+            self.assertEqual(answers_path, panel["answers_path"])
+            self.assertEqual(sha256_file(answers_path), panel["answers_sha256"])
+            command = modal_serve.evaluation_command(panel, "adapter", "http://127.0.0.1:8123", Path("/out/fresh"))
+            self.assertEqual(str(answers_path), command[command.index("--answers") + 1])
+            self.assertEqual(sha256_file(answers_path), command[command.index("--answers-sha256") + 1])
+
+    def test_missing_fresh_input_explains_preparation(self):
+        with (
+            tempfile.TemporaryDirectory() as temporary,
+            mock.patch.object(modal_serve, "workspace_root", return_value=Path(temporary)),
+            self.assertRaisesRegex(FileNotFoundError, "prepare_prospective_inputs"),
+        ):
+            modal_serve.panel_input("fresh-main")
+
+
+class FreshAuxiliaryTest(unittest.TestCase):
+    def test_auxiliary_outputs_run_once_for_trained_and_four_shot_base(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            fresh = root / "submission" / "fresh" / "eval"
+            (fresh / "authorship").mkdir(parents=True)
+            scoring_input = fresh / "authorship" / "scoring-input.jsonl"
+            memory_testset = fresh / "memory-privacy-testset.json"
+            scoring_input.write_text('{"id":"row"}\n', encoding="utf-8")
+            memory_testset.write_text('{"scenarios":[{"id":"s"}]}\n', encoding="utf-8")
+            entries = [
+                {
+                    "panels": ["fresh-main", "fresh-authorship"],
+                    "model": "/mnt/halo/adapters/winner/checkpoint-1",
+                    "options": {"decode": "filter", "prompt_variant": "plain"},
+                },
+                {
+                    "panels": ["fresh-main", "fresh-authorship"],
+                    "model": "/mnt/halo/adapters/winner/checkpoint-1",
+                    "options": {"decode": "filter", "prompt_variant": "plain"},
+                },
+                {
+                    "panels": ["fresh-main", "fresh-authorship"],
+                    "model": "base",
+                    "options": {"decode": "filter", "prompt_variant": "instructed"},
+                },
+                {
+                    "panels": ["fresh-main", "fresh-authorship"],
+                    "model": "base",
+                    "options": {"decode": "regex", "prompt_variant": "instructed"},
+                },
+            ]
+            scoring_calls = []
+            memory_calls = []
+
+            def fake_score(*args):
+                scoring_calls.append(args)
+                return {"rows": 1}
+
+            def fake_memory(*args):
+                memory_calls.append(args)
+                return {"rows": 1}
+
+            with (
+                mock.patch.object(modal_serve, "workspace_root", return_value=root),
+                mock.patch.object(modal_serve, "score_file", side_effect=fake_score),
+                mock.patch.object(modal_serve, "run_memory_privacy", side_effect=fake_memory),
+            ):
+                output = modal_serve.run_fresh_auxiliary_outputs(entries, "http://127.0.0.1:8123", root / "grid")
+            self.assertEqual(2, len(scoring_calls))
+            self.assertEqual(2, len(memory_calls))
+            self.assertEqual({"trained", "four-shot-base"}, {row["system"] for row in output["teacher_forced"]})
+            self.assertEqual({"trained", "four-shot-base"}, {row["system"] for row in output["memory_privacy"]})
+            self.assertTrue((root / "grid" / "auxiliary" / "fresh-auxiliary-status.json").is_file())
+
+    def test_auxiliary_outputs_disabled_without_authorship_panel(self):
+        output = modal_serve.run_fresh_auxiliary_outputs(
+            [{"panels": ["fresh-main"], "model": "base", "options": {}}], "http://127.0.0.1:8123", Path("/unused")
+        )
+        self.assertFalse(output["enabled"])

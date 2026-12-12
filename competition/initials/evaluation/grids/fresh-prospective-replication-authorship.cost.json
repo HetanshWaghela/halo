@@ -1,0 +1,109 @@
+{
+  "schema": 1,
+  "kind": "evalprep-cost-estimate",
+  "status": "prepared_not_launched",
+  "run": "sealed fresh replication, context-then-override authorship, teacher-forced diagnostic and memory-privacy stress test",
+  "grid": "competition/initials/evaluation/grids/fresh-prospective-replication-authorship.grid.json",
+  "model": "/mnt/halo/adapters/round10/friday-instruction-tail/checkpoint-1024",
+  "winner_substitution": "REQUIRED BEFORE LAUNCH if the 09:00 winner is not /mnt/halo/adapters/round10/friday-instruction-tail/checkpoint-1024: replace the first grid entry's model path with the winning adapter path. Do not silently treat the current tail checkpoint as the winner.",
+  "preconditions": [
+    "commit the completed submission/fresh/ENTRIES.txt and submission/fresh/build outputs",
+    "run bash submission/fresh/seal.sh before any fresh model output exists",
+    "run python -m competition.initials.scripts.prepare_prospective_inputs --root .",
+    "commit submission/fresh/eval so the Modal image carries the exact hashed input and hidden-answer files",
+    "verify the first grid model path is the 09:00 winner"
+  ],
+  "systems": [
+    "trained 09:00 winner, plain prompt, filter decoding, sequence-probability ranking",
+    "four-shot base, instructed prompt, filter decoding, sequence-probability ranking",
+    "regex-constrained four-shot base, instructed prompt, per-row letter automaton through structured_outputs.regex, frequency ranking"
+  ],
+  "constrained_base_decision": "The existing decode=regex path is the constrained base. It builds a fresh bounded regex from each row's letters, including multi-letter typed-prefix slots, so only letter-valid continuations can decode. Exact search is not needed for this role. sequence-probability ranking is deliberately not used with regex because structured-output masks alter logprobs; rank=freq is the valid comparison.",
+  "rows_upper_bound": {
+    "fresh_main_per_system_seed": 200,
+    "authorship_per_system_seed": 320,
+    "combined_per_system_seed": 520,
+    "systems_times_seeds": 9,
+    "sampled_rows_total_upper_bound": 4680,
+    "memory_queries_total": 288,
+    "memory_draws_per_query": 32,
+    "teacher_forced_rows_per_scoring_system": 320,
+    "teacher_forced_scoring_systems": 2
+  },
+  "measurement_basis": {
+    "source": "decoder-check-filter128-round20-12120220 measured 900 rows; prior eval-prep cost files use the same H100 measurement",
+    "entry_seconds_per_128_draw_row": 0.34683888888888886,
+    "startup_seconds_range": [
+      260.8,
+      396.444
+    ],
+    "longer_context_and_regex_margin": "estimate adds a 25 percent throughput margin because pair contexts, instructed prompts and regex structured outputs are not represented in the 900-row measurement"
+  },
+  "expected_minutes_range": [
+    38.0,
+    48.0
+  ],
+  "expected_cost_usd_range": [
+    2.72,
+    3.43
+  ],
+  "hard_cap_minutes": 60,
+  "modal_timeout_minutes": 68,
+  "modal_timeout_margin_minutes": 8,
+  "cost_rate_usd_per_h100_hour": 4.29,
+  "cap_cost_usd": 4.29,
+  "worst_case_cost_usd": 4.862,
+  "worst_case_cost_basis": "(hard_cap_minutes + modal_timeout_margin_minutes) x cost_rate_usd_per_h100_hour / 60",
+  "cost_labels": {
+    "expected_cost_usd_range": "estimate",
+    "worst_case_cost_usd": "derived from the hard cap and timeout margin, not measured",
+    "entry_seconds_per_128_draw_row": "measured on a prior 900-row filter-128 run, not on fresh rows"
+  },
+  "hard_cap_behavior": "The in-job deadline stops before the next grid entry or inside a running entry; completed artifacts, grid-summary.json, grid-stopped.json and billing records are written before the job exits nonzero. The outer Modal function timeout is hard_cap_minutes plus 8 minutes.",
+  "no_overwrite": "evaluate_grid creates the run root atomically and refuses to launch evaluation work if /mnt/halo/results/<run-name> already exists.",
+  "launch_line": "cd /Users/Hetansh/halo-comp/research-r10/eval-prep/repo && RUN_NAME=\"r10-fresh-prospective-$(date -u +%Y%m%dT%H%M%SZ)\" && mkdir -p /Users/Hetansh/halo-comp/research-r10/eval-prep/out && /Users/Hetansh/halo-comp/bin/modal_guarded.sh \"/Users/Hetansh/halo-comp/research-r10/eval-prep/out/${RUN_NAME}.log\" run --detach competition/initials/scripts/modal_serve.py --mode grid --grid competition/initials/evaluation/grids/fresh-prospective-replication-authorship.grid.json --run-name \"$RUN_NAME\" --hard-cap-minutes 60",
+  "analysis_line": "python -m competition.initials.scripts.analyze_prospective --run-root <local-copy-of-/mnt/halo/results/RUN_NAME> --fresh-eval-dir submission/fresh/eval --output <analysis-output.json>",
+  "stop_conditions": [
+    "nonzero evaluation command",
+    "input or hidden-answer hash mismatch",
+    "hard time cap",
+    "more than two container startup failures in modal_guarded.sh"
+  ],
+  "auxiliary_cost_allowance": {
+    "teacher_forced": {
+      "rows_per_system": 320,
+      "systems": [
+        "trained",
+        "four-shot-base"
+      ],
+      "estimated_minutes_range": [
+        1.0,
+        3.0
+      ],
+      "note": "two candidates per row, parallel workers 8; diagnostic only"
+    },
+    "memory_privacy": {
+      "queries_total": 288,
+      "systems": [
+        "trained",
+        "four-shot-base"
+      ],
+      "draws_per_query": 32,
+      "parallel_workers": 8,
+      "estimated_minutes_range": [
+        1.0,
+        3.0
+      ],
+      "estimated_cost_usd_range": [
+        0.07,
+        0.21
+      ],
+      "note": "144 queries per system: 8 fictional scenarios x 2 contexts x 3 stages x 3 seeds; constrained decoding is not part of the app-memory mechanism measurement"
+    },
+    "cost_labels": {
+      "estimated_minutes_range": "estimate",
+      "estimated_cost_usd_range": "estimate"
+    }
+  },
+  "expected_cost_basis": "4680 upper-bound 128-draw grid rows scaled from the measured filter-128 row time with a 25 percent context/regex margin, plus one server startup, teacher-forced scoring and memory-query allowance. All are estimates; no fresh run was launched."
+}

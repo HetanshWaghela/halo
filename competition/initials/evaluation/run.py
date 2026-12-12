@@ -832,6 +832,16 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
         if not args.cache:
             raise ValueError("either --input-file or --cache is required")
         input_path, input_sha256 = load_prepared_input(args.cache, args.split)
+    answers_sha256 = ""
+    if args.answers:
+        if not args.answers.is_file():
+            raise FileNotFoundError(f"hidden answers not found: {args.answers}")
+        answers_sha256 = sha256_file(args.answers)
+        expected_answers_sha256 = str(getattr(args, "answers_sha256", "") or "").lower()
+        if expected_answers_sha256 and answers_sha256 != expected_answers_sha256:
+            raise ValueError(
+                f"hash mismatch for {args.answers}: expected {expected_answers_sha256}, got {answers_sha256}"
+            )
     rows = load_rows(input_path, args.answers)
     training_files = [Path(path) for path in (getattr(args, "training_file", None) or [])]
     if training_files:
@@ -893,6 +903,7 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
         "model": args.model,
         "seed": args.seed,
         "input": {"path": str(input_path), "sha256": input_sha256, "rows": len(rows)},
+        "answers": {"path": str(args.answers) if args.answers else "", "sha256": answers_sha256},
         "selection": {"wording": args.wording or "all", "max_items": args.max_items},
         "training_labels": {
             "recipe": panel_manifest["recipe"],
@@ -1001,6 +1012,7 @@ def main() -> None:
     parser.add_argument("--input-file", type=Path, help="JSONL input, for tests or freshly generated items")
     parser.add_argument("--input-sha256", help="expected lowercase SHA-256 for --input-file")
     parser.add_argument("--answers", type=Path, help="hidden-answer JSONL written by evaluation.fresh")
+    parser.add_argument("--answers-sha256", help="expected lowercase SHA-256 for --answers")
     parser.add_argument("--output-dir", type=Path)
     parser.add_argument("--endpoint", help="server base URL; VLLM_SERVER_URL takes the same form")
     parser.add_argument("--server-command", help="server launch template with {model}, {base_model} and {port}")

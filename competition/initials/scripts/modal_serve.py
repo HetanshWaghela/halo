@@ -53,6 +53,8 @@ from competition.initials.evaluation.run import load_rows  # noqa: E402
 from competition.initials.evaluation.server import free_port  # noqa: E402
 from competition.initials.scripts import pick_checkpoint  # noqa: E402
 from competition.initials.scripts.beam_eval import base_scores  # noqa: E402
+from competition.initials.scripts.memory_privacy_runner import ServerMemoryGenerator, run_memory_privacy  # noqa: E402
+from competition.initials.scripts.score_authorship import score_file  # noqa: E402
 
 IMAGE_TAG = "public.ecr.aws/whitecircle/halo:vllm-0.32.0-1.3.0"
 VOLUME_NAME = "initials-halo-runs"
@@ -119,6 +121,18 @@ PANEL_KEYS = {
     "val-long-u": "val-long-u",
     "val-everyday-u": "val-everyday-u",
     "val-short-u": "val-short-u",
+    "fresh-main": "fresh-main",
+    "fresh-authorship": "fresh-authorship",
+}
+CUSTOM_PANEL_INPUTS = {
+    "fresh-main": (
+        Path("submission/fresh/eval/main/model-input.jsonl"),
+        Path("submission/fresh/eval/main/hidden-answers.jsonl"),
+    ),
+    "fresh-authorship": (
+        Path("submission/fresh/eval/authorship/model-input.jsonl"),
+        Path("submission/fresh/eval/authorship/hidden-answers.jsonl"),
+    ),
 }
 REPO_VALIDATION_PANELS = {
     "gate300",
@@ -1253,7 +1267,7 @@ def prepared_eval_cache(data_version: str = "v1") -> Path:
 def prepare_runtime_panels(panels: list[str], processed_dir: Path, data_version: str = "v1") -> None:
     prepared_cache = prepared_eval_cache(data_version)
     inputs = prepared_cache / "inputs"
-    needed = set(panels)
+    needed = set(panels) - set(CUSTOM_PANEL_INPUTS)
     training_files = default_training_files(processed_dir)
     training_texts = training_texts_from_files(training_files) if training_files else set()
     if "tm1-cai-noise" in needed:
@@ -1345,6 +1359,27 @@ def panel_input(
     if panel not in PANEL_KEYS:
         raise ValueError(f"unknown panel {panel!r}")
     prepared_cache = prepared_eval_cache(data_version)
+    if panel in CUSTOM_PANEL_INPUTS:
+        input_relative, answers_relative = CUSTOM_PANEL_INPUTS[panel]
+        path = workspace_root() / input_relative
+        answers_path = workspace_root() / answers_relative
+        missing = [str(candidate) for candidate in (path, answers_path) if not candidate.is_file()]
+        if missing:
+            raise FileNotFoundError(
+                "fresh prospective inputs are missing: "
+                + ", ".join(missing)
+                + "; run python -m competition.initials.scripts.prepare_prospective_inputs after sealing and commit the outputs"
+            )
+        with open(path, encoding="utf-8") as handle:
+            row_count = sum(1 for _ in handle)
+        return {
+            "panel": panel,
+            "path": path,
+            "sha256": sha256_file(path),
+            "rows": row_count,
+            "answers_path": answers_path,
+            "answers_sha256": sha256_file(answers_path),
+        }
     if panel in REPO_VALIDATION_PANELS:
         path, info = validation_panel_file(panel)
     elif panel in {"tm1-paper", "tm1-user2", "turk"}:
@@ -1413,6 +1448,10 @@ def evaluation_command(
         str(panel["path"]),
         "--input-sha256",
         str(panel["sha256"]),
+    ]
+    if panel.get("answers_path"):
+        command += ["--answers", str(panel["answers_path"]), "--answers-sha256", str(panel["answers_sha256"])]
+    command += [
         "--output-dir",
         str(output_dir),
         "--endpoint",
@@ -2108,6 +2147,81 @@ def run_grid_entries(
             }
         )
     return entry_times
+
+
+def run_fresh_auxiliary_outputs(
+    server_entries: list[dict[str, Any]], endpoint: str, grid_root: Path, deadline: float | None = None
+) -> dict[str, Any]:
+    """Run the small teacher-forced and memory diagnostics on the already warm fresh-grid server."""
+    if not any("fresh-authorship" in entry["panels"] for entry in server_entries):
+        return {"enabled": False, "reason": "fresh-authorship is not in the grid"}
+    root = workspace_root()
+    scoring_input = root / "submission" / "fresh" / "eval" / "authorship" / "scoring-input.jsonl"
+    memory_testset = root / "submission" / "fresh" / "eval" / "memory-privacy-testset.json"
+    for path in (scoring_input, memory_testset):
+        if not path.is_file():
+            raise FileNotFoundError(f"fresh auxiliary input is missing: {path}")
+    output = {"enabled": True, "teacher_forced": [], "memory_privacy": [], "errors": []}
+    seen_scoring = set()
+    seen_memory = set()
+    for entry in server_entries:
+        if "fresh-authorship" not in entry["panels"]:
+            continue
+        reject_evaluation_deadline_passed(deadline, "fresh auxiliary diagnostics")
+        spec = resolve_model(entry["model"])
+        options = EvaluationOptions(**entry["options"])
+        system = (
+            "constrained-base"
+            if options.decode == "regex"
+            else "trained"
+            if spec["kind"] == "adapter"
+            else "four-shot-base"
+            if options.prompt_variant == "instructed"
+            else "plain-base"
+        )
+        scoring_key = (spec["served_model"], options.prompt_variant)
+        if system != "constrained-base" and scoring_key not in seen_scoring:
+            seen_scoring.add(scoring_key)
+            target = grid_root / "auxiliary" / "teacher-forced" / system
+            try:
+                document = score_file(
+                    scoring_input,
+                    target,
+                    endpoint,
+                    spec["served_model"],
+                    options.prompt_variant,
+                    SEED,
+                    8,
+                    300.0,
+                )
+                output["teacher_forced"].append({"system": system, "model": spec["spec"], "summary": document})
+            except Exception as error:  # noqa: BLE001 - preserve completed paid generation artifacts
+                traceback.print_exc()
+                output["errors"].append({"kind": "teacher_forced", "system": system, "error": repr(error)})
+        memory_key = (spec["served_model"], options.prompt_variant)
+        if system in {"trained", "four-shot-base"} and memory_key not in seen_memory:
+            seen_memory.add(memory_key)
+            target = grid_root / "auxiliary" / "memory-privacy" / system
+            try:
+                generator = ServerMemoryGenerator(
+                    endpoint,
+                    spec["served_model"],
+                    options.prompt_variant,
+                    draws=32,
+                    temperature=1.0,
+                    top_p=1.0,
+                    memory_bonus=1.5,
+                )
+                document = run_memory_privacy(memory_testset, target, generator, list(REPEAT_SEEDS))
+                document["system"] = system
+                document["model"] = spec["spec"]
+                write_json(target / "memory-privacy-summary.json", document)
+                output["memory_privacy"].append({"system": system, "model": spec["spec"], "summary": document})
+            except Exception as error:  # noqa: BLE001 - preserve completed paid generation artifacts
+                traceback.print_exc()
+                output["errors"].append({"kind": "memory_privacy", "system": system, "error": repr(error)})
+    write_json(grid_root / "auxiliary" / "fresh-auxiliary-status.json", output)
+    return output
 
 
 def beam_runtime_options(options: EvaluationOptions) -> BeamOptions:
@@ -2965,6 +3079,10 @@ def evaluate_grid(
                             server_entries, endpoint, grid_root, processed_dirs, run_name, commit, digest, deadline
                         )
                     )
+                    auxiliary_start = time.monotonic()
+                    auxiliary = run_fresh_auxiliary_outputs(server_entries, endpoint, grid_root, deadline)
+                    if auxiliary.get("enabled"):
+                        stage_times["fresh_auxiliary"] = print_timing("fresh-auxiliary", auxiliary_start)
             else:
                 print("vllm_skipped=all grid entries use in-process beam decoding", flush=True)
             reject_evaluation_deadline_passed(deadline, "grid completion")

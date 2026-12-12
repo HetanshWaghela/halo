@@ -74,6 +74,31 @@ class EvalPrepGridsTest(unittest.TestCase):
         self.assertLess(seed42["expected_cost_usd_range"][1], seed42["cap_cost_usd"])
         self.assertLess(both["expected_cost_usd_range"][1], both["cap_cost_usd"])
 
+    def test_fresh_prospective_grid_shape_and_cost_guards(self):
+        entries = expand_grid_entries(load_grid(GRID_DIR / "fresh-prospective-replication-authorship.grid.json"))
+        self.assertEqual(9, len(entries))
+        self.assertEqual(["fresh-main", "fresh-authorship"], entries[0]["panels"])
+        self.assertEqual([42, 17, 73], [entry["seed"] for entry in entries[:3]])
+        by_decode = {}
+        for entry in entries:
+            by_decode.setdefault(entry["options"]["decode"], []).append(entry)
+        self.assertEqual({"filter", "regex"}, set(by_decode))
+        self.assertEqual(6, len(by_decode["filter"]))
+        self.assertEqual(3, len(by_decode["regex"]))
+        self.assertTrue(all(entry["options"]["rank"] == "seqlogprob" for entry in by_decode["filter"]))
+        self.assertTrue(all(entry["options"]["rank"] == "freq" for entry in by_decode["regex"]))
+        self.assertTrue(all(entry["options"]["draws"] == 128 for entry in entries))
+        document = json.loads(
+            (GRID_DIR / "fresh-prospective-replication-authorship.cost.json").read_text(encoding="utf-8")
+        )
+        self.assertEqual("prepared_not_launched", document["status"])
+        self.assertEqual(60, document["hard_cap_minutes"])
+        self.assertEqual(68, document["modal_timeout_minutes"])
+        self.assertEqual(4.862, document["worst_case_cost_usd"])
+        self.assertIn("--mode grid", document["launch_line"])
+        self.assertIn("--hard-cap-minutes 60", document["launch_line"])
+        self.assertIn("prepare_prospective_inputs", " ".join(document["preconditions"]))
+
     def test_base_cost_file_has_exact_public_commands_and_capped_launch_line(self):
         document = json.loads((GRID_DIR / "evalprep-base-frozen-public.cost.json").read_text(encoding="utf-8"))
         self.assertEqual("prepared_not_launched", document["status"])
