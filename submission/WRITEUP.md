@@ -2,13 +2,22 @@
 
 Team lead: @HetanshWaghela
 
+A laptop-sized 2B model recovers the intended sentence in three suggestions 59.15% of the time, where even perfect selection from the valid 128-guess pool of the four-shot base model could recover only 8.27%. The same frozen comparison shows that post-training raises raw letter-valid generation from 9.62% to 74.68% before ranking.
+
+| Measurement | Plain base | Four-shot base | Shipped adapter |
+|---|---:|---:|---:|
+| Raw samples satisfying the initials | 2.37% | 9.62% | 74.68% |
+| Intended sentence anywhere in the valid 128-sample pool | 0.78% | 8.27% | 68.14% |
+| Exact@3 | 0.78% | 7.71% | 59.15% |
+| Exact@3 on unseen, non-near-duplicate wording | 0.16% | 2.51% | 44.23% |
+
 This entry post-trains `nvidia/NVIDIA-Nemotron-3.5-Bolt-E2B-BF16`, revision `a72c56a64fbff24246ca8ffb44e7e445c1d08631`, for first-letter sentence expansion in augmentative and alternative communication. The input is the conversation plus the first letter of each intended word. With constrained decoding, the output is a small ranked set of complete sentences that obey those letters. The shipped artifact is a LoRA adapter, not a decoding-only system.
 
 ## 1. Method
 
 ### Post-training
 
-The first training stage fitted a rank-16 LoRA adapter on 200,000 first-letter rows and 12,030 general replay rows. Training used completion-only loss, maximum length 1,024, no packing, learning rate `1e-4`, cosine decay and seed 42. Replay answers came from the same base model, so the adapter was not distilled from another model's style.
+The first training stage fitted a rank-16 LoRA adapter on 200,000 first-letter rows and 12,030 general replay rows. Training used completion-only loss, maximum length 1,024, no packing, learning rate `1e-4`, cosine decay and seed 42. Replay answers came from the same base model, so the adapter was not distilled from another model's style. In the first-letter training file, 45,410 of 200,000 rows, or 22.705%, use partially spelled word slots; the rest are clean letters, keyboard-typo rows, doubled-letter rows or skipped-letter rows.
 
 That first stage improved typing but damaged instruction following. A typing system still has to obey commands such as replacing one word, so this regression made the first-stage adapter unsuitable for release. The shipped repair stage continued that adapter for 1,024 optimizer steps on 16,384 rows: 14,336 first-letter rows and 2,048 replay rows. The replay portion mixed verified rule-following answers, plain instruction answers and general replay. The repair stage used learning rate `3.5e-5`, the same completion-only loss and the same adapter shape. Checkpoint 1,024 is shipped because it passed the pre-registered retention gate and won the registered tie-break on length-cap hits and long typing rows.
 
@@ -32,9 +41,9 @@ The failure analysis used 3,024 saved validation rows and compared the shipped a
 
 Most failure happens before ranking. In final exact@3 misses, the intended sentence is absent from every saved candidate pool in 83.7% of cases [81.6, 85.8]. Ranking cannot recover those rows because the right sentence was never generated. The strict oracle headroom from exact-search candidates already sitting at ranks 4 to 10 is only 3.02 equal-weighted panel points, or 4.30 points when every deeper candidate is counted. Pool-absent misses exactly one word away from a displayed sentence account for 15.55 points. That anatomy motivated training generation rather than adding another reranker.
 
-The model also carries usable information about where it is uncertain. The agreement share of the most common sampled candidate predicts final exact@3 with an equal-weighted AUROC of 0.855. On 482 one-word-away misses where the wrong position is unambiguous, the most uncertain word position is the wrong one 58.1% of the time [53.9, 62.4], against 16.9% for a random position. For proper names the rate is 81.0% [72.2, 89.5]. The signal is not a calibrated probability, and it is much weaker on long turns, so it is evidence that the model localizes some of its own errors, not a stand-alone confidence score.
+The uncertainty result is a system capability of the trained adapter plus the constrained sampling stack, not a trained-against-base comparison. The system carries usable information about where it is uncertain. The agreement share of the most common sampled candidate predicts final exact@3 with an equal-weighted AUROC of 0.855. On 482 one-word-away misses where the wrong position is unambiguous, the most uncertain word position is the wrong one 58.1% of the time [53.9, 62.4], against 16.9% for a random position. For proper names the rate is 81.0% [72.2, 89.5]. The signal is not a calibrated probability, and it is much weaker on long turns, so it is evidence that the model localizes some of its own errors, not a stand-alone confidence score.
 
-The uncertainty result and the miss anatomy point to the same conclusion. The model often knows which word it cannot resolve, and in the pool-absent rows the needed word is not in any candidate list. Filtering, paging and reranking cannot create that word. The training stage in the Method section is the direct response.
+This capability result and the miss anatomy point to the same conclusion. The model often knows which word it cannot resolve, and in the pool-absent rows the needed word is not in any candidate list. Filtering, paging and reranking cannot create that word. The training stage in the Method section is the direct response.
 
 ## 3. Controlled experiment
 
@@ -70,7 +79,7 @@ Per-seed equal-weight means:
 | 73 | 0.82% | 7.74% | 59.14% | +51.40 points |
 | Mean | 0.78% | 7.71% | 59.15% | +51.44 points |
 
-The gain over the plain base is +58.37 points. The base rows were recomputed and validated row by row against the frozen hashes. The shipped adapter rows were validated from their summaries; their local row files are incomplete, but the summaries show zero fallback rows and match the committed panel shape. The comparison controls decoding and panels and does not measure fresh-item generalization.
+The gain over the plain base is +58.37 points. All three systems were recomputed independently from 54 row files, covering three systems, three seeds and six panels. The recomputation checked the frozen input hashes, counted valid draws from the raw samples, rebuilt the displayed ranking from each saved candidate pool and ranking contract, and compared exact@3 plus strict exact@3 with the saved summaries. All 54 summary checks matched. The comparison controls decoding and panels and does not measure fresh-item generalization.
 
 ### General behavior
 
@@ -99,19 +108,23 @@ The equal-weight paired gain was -0.20 points [-1.76, +1.31]. The switch rule re
 
 ## 5. Usefulness
 
-The model is meant to sit behind a communication interface, so accuracy alone is not enough. The system was also measured for motor-action savings, correction safety, private memory and authorship guarantees.
+The model is meant to sit behind a communication interface, so accuracy alone is not enough. The system was also measured for motor-action savings, correction safety, private memory and authorship guarantees. Memory, corrections, escalation and uncertainty are reported as system capabilities because the trained-against-base comparison for those interface features has not been run.
 
 ### Motor actions
 
-The motor-action simulation charges initials, suggestion requests, selections, correction actions, retries and fallback typing. The sentence-side replay uses the stored two-stage decoder outputs. Strict acceptance requires exact capitalization and punctuation; normalized acceptance uses the evaluation's word normalization. The hybrid system starts with sentence suggestions and corrections, then falls back to a predictive word keyboard after a final miss.
+The motor-action simulation charges initials, suggestion requests, selections, correction actions, retries and fallback typing. The sentence-side replay uses the stored two-stage decoder outputs. Strict acceptance requires exact capitalization and punctuation; normalized acceptance uses the evaluation's word normalization. The hybrid system starts with sentence suggestions and corrections, then falls back to a predictive word keyboard after a final miss. These are system capabilities of the adapter plus decoder and interface policy, not isolated evidence that training beat the base model on this interface task.
 
-| System | Strict saving | Normalized saving | List reads per sentence |
-|---|---:|---:|---:|
-| Sentence suggestions plus corrections | 28.65% | 45.19% | 1.43 strict, 1.34 normalized |
-| Hybrid with keyboard fallback | 45.38% [44.18, 46.57] | 54.76% [53.70, 55.79] | 8.08 strict, 5.71 normalized |
-| N-gram word keyboard | not comparable | 44.34% [43.99, 44.69] | 14.26 |
+| System | Strict action saving | Normalized action saving | Strict list reads | Normalized list reads |
+|---|---:|---:|---:|---:|
+| Sentence suggestions plus corrections | 28.65% [26.67, 30.67] | 45.19% [43.40, 46.94] | 1.43 | 1.34 |
+| Hybrid with keyboard fallback | 45.38% [44.18, 46.57] | 54.76% [53.70, 55.79] | 8.08 | 5.71 |
+| N-gram word keyboard | not comparable | 44.34% [43.99, 44.69] | not comparable | 14.26 |
 
-On the normalized surface, the hybrid saves 54.8% of the motor actions required by direct spelling and reads 5.71 suggestion lists per sentence, against 44.34% and 14.26 for the keyboard. On the strict surface it saves 45.38%. The keyboard still wins strict long turns: 51.47% against the hybrid's 43.47%. The keyboard comparison is normalized-surface accounting, and the simulation uses an oracle-driven user and keyboard after fallback, so these are controlled motor-action estimates, not user-study timings.
+Actions, display cost and latency need separate readings. On actions, the hybrid saves 45.38% strict and 54.76% normalized. On display cost, it reads 8.08 slates per sentence strict and 5.71 normalized, against 14.26 for the keyboard. The simulation records slate reads, not the number of displayed words, so a word-level reading cost remains unmeasured. On latency, the earlier paired decoder analysis expected 0.67 to 0.77 seconds per sentence for sample-first escalation and 1.66 to 1.76 seconds for exact search on every row; those are server-side decoder measurements, not batch-one laptop latency.
+
+Reading cost changes the ordering. When one slate read costs `r` motor actions, the hybrid's overall strict crossover against the keyboard is `r = 0.207` [0.094, 0.333]. On long turns it is `r = 1.056` [0.694, 1.530]. At zero reading cost the keyboard is cheaper in mean strict cost overall, 26.1 against 27.4 action units, even though the hybrid has the better row-normalized saving.
+
+The keyboard still wins strict long-turn motor actions: it saves 51.47% [50.91, 52.02] and reads 21.76 slates, against the hybrid's 43.47% [41.14, 45.84] and 14.94 reads. The keyboard comparison is normalized-surface accounting, and the simulation uses an oracle-driven user and keyboard after fallback, so these are controlled motor-action estimates, not user-study timings.
 
 ### Memory and corrections
 
@@ -145,7 +158,51 @@ The zero counts are not a proof for every future input. They are measured eviden
 - The sealed fresh-item evaluation has not been run. Because short generic exact overlaps remain in first-stage training data, the frozen comparison is not sufficient evidence of fresh-item generalization.
 - No people who use augmentative communication participated in these measurements. The motor-action results are simulations and need interface and user validation.
 
-## 7. Reproducibility
+## 7. Modal showcase
+
+Modal ran every GPU stage of the shipped chain on H100 capacity. The run log records the following principal runs.
+
+| Run | GPU seconds | Cost | Cap, recovery or stop decision |
+|---|---:|---:|---|
+| First-stage training and cooldown branch | 10,603 | $12.64 | Both stages completed; the cooldown branch later failed its pre-registered instruction-recovery gate |
+| 26-run candidate evaluation grid | 6,315 | about $7.50 | The registered decision selected the first-stage model, ruled out the cooldown and exposed the instruction-following regression |
+| Replay answer generation | 509 | about $0.61 | Produced the pinned self-generated replay answers used by repair training |
+| Exact-search smoke | 112 | about $0.13 | Its projected full-grid cost was $17.45, so the $4 smoke guard stopped that design |
+| Scale-pool evaluation | 1,757 | about $2.09 | Ran under a $3.93 cap |
+| Scale confirmation | 2,016 | about $2.40 | Confirmed the candidate ranking and pool behavior used by later checks |
+| Lean exact-search evaluation | 1,816 | about $2.16 | Early stopping made most rows faster than the smoke projection |
+| Instruction-repair training | 952 | part of about $1.13 at the H100 rate | Two failed launch attempts cost about $1.27; one client drop stopped step 968, after which the launcher was changed to a detached spawn plus safe wait and the same pinned recipe was rerun |
+| Repair checkpoint screens | 1,149 | about $1.37 | Checkpoints 512 and 1,024 both advanced because the local decision artifact could not be downloaded through a degraded link |
+| Three-seed repair confirmation | 1,346 | about $1.60 | An earlier partial run was killed by the workspace spend limit; the rerun confirmed both checkpoints, and the registered tie-break shipped checkpoint 1,024 |
+| Frozen six-panel test | 4,023 | about $4.80 | A 67-minute hard cap fired during the non-shipped reference model's final Taskmaster-1 entry; the shipped model's three seeds and panels were complete, with the Taskmaster-1 rows recorded by the separate 1,000-row entries |
+| Base-model frozen comparison | 4,375 | about $5.21 | Ran the plain and four-shot base rows at three seeds through the public evaluation command |
+| Exact-search capability check | about 1,380 | about $1.65 at the H100 rate | The run ended at a serving failure after the capability entries; the four completed entry measurements sum to 1,134 task seconds |
+| Sampling capability check | 616 | about $0.75 | Confirmed prompt memory under the fast decoder |
+| Full-panel escalation check | 1,494 | about $1.80 | Measured sample-first escalation on the shipped adapter |
+| Paired decoder check | 593 | about $0.71 | The pre-registered +1.0-point switch rule failed, so exact-search escalation did not replace 128-sample filtering |
+
+The shipped training chain itself billed 11,555 Modal seconds: 10,603 for the first stage and 952 for the repair stage. The frozen adapter evaluation grid billed 4,023 seconds and the base comparison 4,375 seconds.
+
+The experiment graph is small enough to audit:
+
+```text
+base model
+  -> first-stage training
+  -> candidate evaluation grid
+       -> cooldown branch rejected by the registered gate
+       -> first-stage parent selected
+  -> replay answer generation
+  -> instruction-repair training
+       -> checkpoint 512 and checkpoint 1,024
+       -> screens and three-seed confirmation
+       -> checkpoint 1,024 shipped
+  -> frozen six-panel evaluation
+  -> capability and decoder checks
+```
+
+The matched preference-training experiment had not launched when this section was written, so it has no measured GPU seconds or cost yet. Its runbook fixes the stop points before launch: pilot mining at a 20-minute cap, full mining at 90 minutes, smoke training at 13 minutes, each training arm at 26 minutes, the first filter evaluation at 90 minutes, control-arm evaluation at 36 minutes, escalation evaluation at 30 minutes, general evaluation at 28 minutes and a post-decision probe at 20 minutes. It stops after a negative filter result, before control-arm evaluation, escalation, general evaluation and the probe. The midpoint plan is about $12.66 for that negative stop and about $18.14 if every stage continues; the worst-case cap total is $32.82. Those figures are budget plans, not measurements.
+
+## 8. Reproducibility
 
 The training reproduction command is:
 
