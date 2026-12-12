@@ -56,12 +56,12 @@ The metric is exact words@3: at least one of the first three displayed sentences
 
 | Frozen panel | Plain base | Four-shot base | Shipped adapter |
 |---|---:|---:|---:|
-| Taskmaster-1 paper panel (`tm1-cai`), 634 rows | 0.16% | 8.31% | 64.20% |
-| Vertanen AAC panel (`turk`), 253 rows | 0.00% | 9.62% | 69.96% |
-| corrected Vertanen AAC panel (`turk-corrected`), 253 rows | 0.00% | 10.67% | 72.33% |
-| development panel (`dev`), 500 rows | 0.20% | 0.80% | 51.33% |
-| Taskmaster-3 (`tm3`), 503 rows | 3.25% | 10.40% | 46.59% |
-| Taskmaster-1 first 1,000 rows (`tm1`) | 1.10% | 6.47% | 50.50% |
+| Taskmaster-1 paper panel, 634 rows | 0.16% | 8.31% | 64.20% |
+| Vertanen AAC panel, 253 rows | 0.00% | 9.62% | 69.96% |
+| corrected Vertanen AAC panel, 253 rows | 0.00% | 10.67% | 72.33% |
+| development panel, 500 rows | 0.20% | 0.80% | 51.33% |
+| Taskmaster-3, 503 rows | 3.25% | 10.40% | 46.59% |
+| Taskmaster-1 first 1,000 rows | 1.10% | 6.47% | 50.50% |
 | Equal-weight mean | 0.78% | 7.71% | 59.15% |
 | Micro mean | 0.93% | 7.16% | 56.09% |
 

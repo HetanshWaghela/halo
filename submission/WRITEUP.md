@@ -14,7 +14,7 @@ That first stage improved typing but damaged instruction following. A typing sys
 
 The training data was filtered against the evaluation targets. Exact overlaps of four or more normalized words, and contextless overlaps of two or more words, were removed. Short generic exact overlaps remain in the first-stage data, so the frozen score is evidence about the shipped artifact under the committed panels, while a sealed fresh-item test would be separate evidence.
 
-The pinned first-letter training sources are Taskmaster-2 `d92cb6af`, Persona-Chat `a29567f7`, MultiWOZ 2.2 `fe0c8e65`, ABCD v1.1 `6b8700ce`, STAR `30589750`, the Vertanen AAC Zenodo record `23565608`, BlendedSkillTalk archive hash `5fbed006` and SODA `fdc848ab`. Replay prompts come from OpenAssistant oasst2 `179dd21f` and GSM8K `740312ad`. Their licenses include CC BY 4.0, MIT and Apache 2.0. The dataset card gives the exact source mapping, row counts, filtering and hashes.
+The pinned first-letter training sources are Taskmaster-2 `d92cb6af`, Persona-Chat `a29567f7`, MultiWOZ 2.2 `fe0c8e65`, ABCD v1.1 `6b8700ce`, STAR `30589750`, the Vertanen AAC Zenodo record `23565608`, BlendedSkillTalk archive hash `5fbed006` and SODA `fdc848ab`. Taskmaster-1 and Taskmaster-3 use the same upstream Taskmaster revision and are evaluation-only; the development panel is drawn from Taskmaster-2 dev. Replay prompts come from OpenAssistant oasst2 `179dd21f` and GSM8K `740312ad`. Their licenses include CC BY 4.0, MIT and Apache 2.0. The dataset card gives the exact source mapping, row counts, filtering and hashes.
 
 ### Diagnostic preference training
 
@@ -40,7 +40,7 @@ The uncertainty result and the miss anatomy point to the same conclusion. The mo
 
 The controlled experiment compares the preference-trained adapter with a matched plain-training control. Both arms start from the same shipped checkpoint, see the same correct answers, row multiplicities, replay rows, length mix and update count, and save checkpoints at the same steps. The attribution rule is strict: the preference method is credited only if it beats the matched control with a positive paired interval. A gain over the current checkpoint alone is only evidence that more training helped.
 
-The pre-registered accuracy gate is at least +2.0 exact@3 points over the shipped adapter under identical 128-draw constrained decoding, with a dialogue-clustered lower bound above zero and no validation panel worse by more than 2.5 points. The two-stage decoder, which takes 32 samples first and exact-searches low-confidence rows, must not regress. The general-behavior gate keeps the mean instruction drop to at most 3.0 points, the worst seed to at most 4.0, the length-cap excess to at most +3, and other categories within 2.5 points. Held-out rule families must be no more than 0.5 points worse than the first-stage adapter. If the accuracy gate fails, the negative result is reported instead of being tuned away.
+The pre-registered accuracy gate is at least +2.0 exact@3 points over the shipped adapter under identical 128-draw constrained decoding, with a dialogue-clustered lower bound above zero and no validation panel worse by more than 2.5 points. Exact@3 under the two-stage decoder, which takes 32 samples first and exact-searches low-confidence rows, must not regress. The general-behavior gate keeps the mean instruction drop to at most 3.0 points, the worst seed to at most 4.0, the length-cap excess to at most +3, and other categories within 2.5 points. Held-out rule families must be no more than 0.5 points worse than the first-stage adapter. If the accuracy gate fails, the negative result is reported instead of being tuned away.
 
 [RESULT PENDING: filled after the matched experiment; if it fails the ship gate this section reports the negative]
 
@@ -52,12 +52,12 @@ The primary metric is exact words@3, equal-weighted across six frozen panels. Ev
 
 | Frozen panel | Plain base | Four-shot base | Shipped adapter |
 |---|---:|---:|---:|
-| Taskmaster-1 paper panel (`tm1-cai`), 634 rows | 0.16% | 8.31% | 64.20% |
-| Vertanen AAC panel (`turk`), 253 rows | 0.00% | 9.62% | 69.96% |
-| corrected Vertanen AAC panel (`turk-corrected`), 253 rows | 0.00% | 10.67% | 72.33% |
-| development panel (`dev`), 500 rows | 0.20% | 0.80% | 51.33% |
-| Taskmaster-3 (`tm3`), 503 rows | 3.25% | 10.40% | 46.59% |
-| Taskmaster-1 first 1,000 rows (`tm1`) | 1.10% | 6.47% | 50.50% |
+| Taskmaster-1 paper panel, 634 rows | 0.16% | 8.31% | 64.20% |
+| Vertanen AAC panel, 253 rows | 0.00% | 9.62% | 69.96% |
+| corrected Vertanen AAC panel, 253 rows | 0.00% | 10.67% | 72.33% |
+| development panel, 500 rows | 0.20% | 0.80% | 51.33% |
+| Taskmaster-3, 503 rows | 3.25% | 10.40% | 46.59% |
+| Taskmaster-1 first 1,000 rows | 1.10% | 6.47% | 50.50% |
 | Equal-weight mean | 0.78% | 7.71% | 59.15% |
 | Micro mean | 0.93% | 7.16% | 56.09% |
 
@@ -74,7 +74,7 @@ The gain over the plain base is +58.37 points. The base rows were recomputed and
 
 ### General behavior
 
-The full 1,428-item general check ran at seeds 42, 17 and 73. Positive drop means regression relative to the base model.
+The full 1,428-item general check ran at seeds 42, 17 and 73. Its arithmetic items come from GSM8K test `740312ad`, knowledge items from QASC validation `a34ba204`, instruction items from IFEval `966cd895`, and tool-use items from project-written prompts. Positive drop means regression relative to the base model.
 
 | Seed | Instruction drop | Length-cap excess | Worst other-category drop |
 |---:|---:|---:|---:|
@@ -111,7 +111,7 @@ The motor-action simulation charges initials, suggestion requests, selections, c
 | Hybrid with keyboard fallback | 45.38% [44.18, 46.57] | 54.76% [53.70, 55.79] | 8.08 strict, 5.71 normalized |
 | N-gram word keyboard | not comparable | 44.34% [43.99, 44.69] | 14.26 |
 
-On the normalized surface, the hybrid saves 54.8% of actions against spelling and reads 5.71 suggestion lists per sentence, against 44.34% and 14.26 for the keyboard. On the strict surface it saves 45.38%. The keyboard still wins strict long turns: 51.47% against the hybrid's 43.47%. The keyboard comparison is normalized-surface accounting, and the simulation uses an oracle-driven user and keyboard after fallback, so these are controlled motor-action estimates, not user-study timings.
+On the normalized surface, the hybrid saves 54.8% of the motor actions required by direct spelling and reads 5.71 suggestion lists per sentence, against 44.34% and 14.26 for the keyboard. On the strict surface it saves 45.38%. The keyboard still wins strict long turns: 51.47% against the hybrid's 43.47%. The keyboard comparison is normalized-surface accounting, and the simulation uses an oracle-driven user and keyboard after fallback, so these are controlled motor-action estimates, not user-study timings.
 
 ### Memory and corrections
 
@@ -142,7 +142,7 @@ The zero counts are not a proof for every future input. They are measured eviden
 - A standalone one-word editor path was dropped before training. The planned experiment instead uses the miss anatomy directly as preference data, so no editor result is claimed.
 - Pinning earlier same-speaker phrases produced zero exact repeats in 3,024 validation rows and only three partial-match rows. The phrase shelf remains an interface feature, not an accuracy claim.
 - The offline laptop path is not yet a measured claim. Export work exists, but there is no final batch-one latency measurement on the shipped adapter.
-- The sealed fresh-item evaluation has not been run. Because short generic exact overlaps remain in first-stage training data, the frozen comparison should not be read as the only generalization evidence.
+- The sealed fresh-item evaluation has not been run. Because short generic exact overlaps remain in first-stage training data, the frozen comparison is not sufficient evidence of fresh-item generalization.
 - No people who use augmentative communication participated in these measurements. The motor-action results are simulations and need interface and user validation.
 
 ## 7. Reproducibility
