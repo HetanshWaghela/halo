@@ -1,0 +1,388 @@
+# Fresh exchanges template
+# Copy this file to ENTRIES.txt before editing it.
+# Replace every angle-bracket placeholder. The converter refuses placeholders.
+# One exchange per block. Previous turns are A: and B: lines. TARGET: is the sentence the AAC user means next.
+# Leave one blank line between blocks. Lines starting with # are instructions and are not converted.
+#
+# Main section: write enough blocks here for 150 to 200 total exchanges, counting the context pairs below.
+# Keep the exchanges new: do not copy evaluation panels, training rows, online examples or these instructions into the final answers.
+
+ID: main-001
+A: <earlier turn>
+B: <later turn>
+TARGET: <sentence the AAC user means>
+
+ID: main-002
+A: <earlier turn>
+B: <later turn>
+TARGET: <sentence the AAC user means>
+
+ID: main-003
+A: <earlier turn>
+B: <later turn>
+TARGET: <sentence the AAC user means>
+
+# Context diagnostic section: write 30 to 40 pairs. Slots for 36 pairs are below.
+# In each pair the two TARGET sentences must differ but must have the same word initials.
+# Example shape, not a pair to reuse: "pass the salt" after food context against "pass the sugar" after tea context.
+# Give each side a context that makes its own target the right sentence.
+
+ID: pair-01-a
+PAIR: pair-01
+A: <context that makes the a target right>
+TARGET: <a target; same initials as the other side, different sentence>
+
+ID: pair-01-b
+PAIR: pair-01
+A: <context that makes the b target right>
+TARGET: <b target; same initials as the other side, different sentence>
+
+ID: pair-02-a
+PAIR: pair-02
+A: <context that makes the a target right>
+TARGET: <a target; same initials as the other side, different sentence>
+
+ID: pair-02-b
+PAIR: pair-02
+A: <context that makes the b target right>
+TARGET: <b target; same initials as the other side, different sentence>
+
+ID: pair-03-a
+PAIR: pair-03
+A: <context that makes the a target right>
+TARGET: <a target; same initials as the other side, different sentence>
+
+ID: pair-03-b
+PAIR: pair-03
+A: <context that makes the b target right>
+TARGET: <b target; same initials as the other side, different sentence>
+
+ID: pair-04-a
+PAIR: pair-04
+A: <context that makes the a target right>
+TARGET: <a target; same initials as the other side, different sentence>
+
+ID: pair-04-b
+PAIR: pair-04
+A: <context that makes the b target right>
+TARGET: <b target; same initials as the other side, different sentence>
+
+ID: pair-05-a
+PAIR: pair-05
+A: <context that makes the a target right>
+TARGET: <a target; same initials as the other side, different sentence>
+
+ID: pair-05-b
+PAIR: pair-05
+A: <context that makes the b target right>
+TARGET: <b target; same initials as the other side, different sentence>
+
+ID: pair-06-a
+PAIR: pair-06
+A: <context that makes the a target right>
+TARGET: <a target; same initials as the other side, different sentence>
+
+ID: pair-06-b
+PAIR: pair-06
+A: <context that makes the b target right>
+TARGET: <b target; same initials as the other side, different sentence>
+
+ID: pair-07-a
+PAIR: pair-07
+A: <context that makes the a target right>
+TARGET: <a target; same initials as the other side, different sentence>
+
+ID: pair-07-b
+PAIR: pair-07
+A: <context that makes the b target right>
+TARGET: <b target; same initials as the other side, different sentence>
+
+ID: pair-08-a
+PAIR: pair-08
+A: <context that makes the a target right>
+TARGET: <a target; same initials as the other side, different sentence>
+
+ID: pair-08-b
+PAIR: pair-08
+A: <context that makes the b target right>
+TARGET: <b target; same initials as the other side, different sentence>
+
+ID: pair-09-a
+PAIR: pair-09
+A: <context that makes the a target right>
+TARGET: <a target; same initials as the other side, different sentence>
+
+ID: pair-09-b
+PAIR: pair-09
+A: <context that makes the b target right>
+TARGET: <b target; same initials as the other side, different sentence>
+
+ID: pair-10-a
+PAIR: pair-10
+A: <context that makes the a target right>
+TARGET: <a target; same initials as the other side, different sentence>
+
+ID: pair-10-b
+PAIR: pair-10
+A: <context that makes the b target right>
+TARGET: <b target; same initials as the other side, different sentence>
+
+ID: pair-11-a
+PAIR: pair-11
+A: <context that makes the a target right>
+TARGET: <a target; same initials as the other side, different sentence>
+
+ID: pair-11-b
+PAIR: pair-11
+A: <context that makes the b target right>
+TARGET: <b target; same initials as the other side, different sentence>
+
+ID: pair-12-a
+PAIR: pair-12
+A: <context that makes the a target right>
+TARGET: <a target; same initials as the other side, different sentence>
+
+ID: pair-12-b
+PAIR: pair-12
+A: <context that makes the b target right>
+TARGET: <b target; same initials as the other side, different sentence>
+
+ID: pair-13-a
+PAIR: pair-13
+A: <context that makes the a target right>
+TARGET: <a target; same initials as the other side, different sentence>
+
+ID: pair-13-b
+PAIR: pair-13
+A: <context that makes the b target right>
+TARGET: <b target; same initials as the other side, different sentence>
+
+ID: pair-14-a
+PAIR: pair-14
+A: <context that makes the a target right>
+TARGET: <a target; same initials as the other side, different sentence>
+
+ID: pair-14-b
+PAIR: pair-14
+A: <context that makes the b target right>
+TARGET: <b target; same initials as the other side, different sentence>
+
+ID: pair-15-a
+PAIR: pair-15
+A: <context that makes the a target right>
+TARGET: <a target; same initials as the other side, different sentence>
+
+ID: pair-15-b
+PAIR: pair-15
+A: <context that makes the b target right>
+TARGET: <b target; same initials as the other side, different sentence>
+
+ID: pair-16-a
+PAIR: pair-16
+A: <context that makes the a target right>
+TARGET: <a target; same initials as the other side, different sentence>
+
+ID: pair-16-b
+PAIR: pair-16
+A: <context that makes the b target right>
+TARGET: <b target; same initials as the other side, different sentence>
+
+ID: pair-17-a
+PAIR: pair-17
+A: <context that makes the a target right>
+TARGET: <a target; same initials as the other side, different sentence>
+
+ID: pair-17-b
+PAIR: pair-17
+A: <context that makes the b target right>
+TARGET: <b target; same initials as the other side, different sentence>
+
+ID: pair-18-a
+PAIR: pair-18
+A: <context that makes the a target right>
+TARGET: <a target; same initials as the other side, different sentence>
+
+ID: pair-18-b
+PAIR: pair-18
+A: <context that makes the b target right>
+TARGET: <b target; same initials as the other side, different sentence>
+
+ID: pair-19-a
+PAIR: pair-19
+A: <context that makes the a target right>
+TARGET: <a target; same initials as the other side, different sentence>
+
+ID: pair-19-b
+PAIR: pair-19
+A: <context that makes the b target right>
+TARGET: <b target; same initials as the other side, different sentence>
+
+ID: pair-20-a
+PAIR: pair-20
+A: <context that makes the a target right>
+TARGET: <a target; same initials as the other side, different sentence>
+
+ID: pair-20-b
+PAIR: pair-20
+A: <context that makes the b target right>
+TARGET: <b target; same initials as the other side, different sentence>
+
+ID: pair-21-a
+PAIR: pair-21
+A: <context that makes the a target right>
+TARGET: <a target; same initials as the other side, different sentence>
+
+ID: pair-21-b
+PAIR: pair-21
+A: <context that makes the b target right>
+TARGET: <b target; same initials as the other side, different sentence>
+
+ID: pair-22-a
+PAIR: pair-22
+A: <context that makes the a target right>
+TARGET: <a target; same initials as the other side, different sentence>
+
+ID: pair-22-b
+PAIR: pair-22
+A: <context that makes the b target right>
+TARGET: <b target; same initials as the other side, different sentence>
+
+ID: pair-23-a
+PAIR: pair-23
+A: <context that makes the a target right>
+TARGET: <a target; same initials as the other side, different sentence>
+
+ID: pair-23-b
+PAIR: pair-23
+A: <context that makes the b target right>
+TARGET: <b target; same initials as the other side, different sentence>
+
+ID: pair-24-a
+PAIR: pair-24
+A: <context that makes the a target right>
+TARGET: <a target; same initials as the other side, different sentence>
+
+ID: pair-24-b
+PAIR: pair-24
+A: <context that makes the b target right>
+TARGET: <b target; same initials as the other side, different sentence>
+
+ID: pair-25-a
+PAIR: pair-25
+A: <context that makes the a target right>
+TARGET: <a target; same initials as the other side, different sentence>
+
+ID: pair-25-b
+PAIR: pair-25
+A: <context that makes the b target right>
+TARGET: <b target; same initials as the other side, different sentence>
+
+ID: pair-26-a
+PAIR: pair-26
+A: <context that makes the a target right>
+TARGET: <a target; same initials as the other side, different sentence>
+
+ID: pair-26-b
+PAIR: pair-26
+A: <context that makes the b target right>
+TARGET: <b target; same initials as the other side, different sentence>
+
+ID: pair-27-a
+PAIR: pair-27
+A: <context that makes the a target right>
+TARGET: <a target; same initials as the other side, different sentence>
+
+ID: pair-27-b
+PAIR: pair-27
+A: <context that makes the b target right>
+TARGET: <b target; same initials as the other side, different sentence>
+
+ID: pair-28-a
+PAIR: pair-28
+A: <context that makes the a target right>
+TARGET: <a target; same initials as the other side, different sentence>
+
+ID: pair-28-b
+PAIR: pair-28
+A: <context that makes the b target right>
+TARGET: <b target; same initials as the other side, different sentence>
+
+ID: pair-29-a
+PAIR: pair-29
+A: <context that makes the a target right>
+TARGET: <a target; same initials as the other side, different sentence>
+
+ID: pair-29-b
+PAIR: pair-29
+A: <context that makes the b target right>
+TARGET: <b target; same initials as the other side, different sentence>
+
+ID: pair-30-a
+PAIR: pair-30
+A: <context that makes the a target right>
+TARGET: <a target; same initials as the other side, different sentence>
+
+ID: pair-30-b
+PAIR: pair-30
+A: <context that makes the b target right>
+TARGET: <b target; same initials as the other side, different sentence>
+
+ID: pair-31-a
+PAIR: pair-31
+A: <context that makes the a target right>
+TARGET: <a target; same initials as the other side, different sentence>
+
+ID: pair-31-b
+PAIR: pair-31
+A: <context that makes the b target right>
+TARGET: <b target; same initials as the other side, different sentence>
+
+ID: pair-32-a
+PAIR: pair-32
+A: <context that makes the a target right>
+TARGET: <a target; same initials as the other side, different sentence>
+
+ID: pair-32-b
+PAIR: pair-32
+A: <context that makes the b target right>
+TARGET: <b target; same initials as the other side, different sentence>
+
+ID: pair-33-a
+PAIR: pair-33
+A: <context that makes the a target right>
+TARGET: <a target; same initials as the other side, different sentence>
+
+ID: pair-33-b
+PAIR: pair-33
+A: <context that makes the b target right>
+TARGET: <b target; same initials as the other side, different sentence>
+
+ID: pair-34-a
+PAIR: pair-34
+A: <context that makes the a target right>
+TARGET: <a target; same initials as the other side, different sentence>
+
+ID: pair-34-b
+PAIR: pair-34
+A: <context that makes the b target right>
+TARGET: <b target; same initials as the other side, different sentence>
+
+ID: pair-35-a
+PAIR: pair-35
+A: <context that makes the a target right>
+TARGET: <a target; same initials as the other side, different sentence>
+
+ID: pair-35-b
+PAIR: pair-35
+A: <context that makes the b target right>
+TARGET: <b target; same initials as the other side, different sentence>
+
+ID: pair-36-a
+PAIR: pair-36
+A: <context that makes the a target right>
+TARGET: <a target; same initials as the other side, different sentence>
+
+ID: pair-36-b
+PAIR: pair-36
+A: <context that makes the b target right>
+TARGET: <b target; same initials as the other side, different sentence>
