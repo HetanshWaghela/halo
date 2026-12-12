@@ -136,9 +136,10 @@ def build_points(receipt: dict[str, Any]) -> list[dict[str, Any]]:
             )
         )
         for panel in panels:
+            panel_mean = "frozen panel tm1 mean over the first 1,000 rows" if panel == "tm1" else f"frozen panel {panel} mean"
             points.append(
                 point(
-                    f"frozen panel {panel} mean; {reference} reference; seeds {seed_text}",
+                    f"{panel_mean}; {reference} reference; seeds {seed_text}",
                     float(100 * baseline["by_panel"][panel]),
                     float(100 * value["by_panel"][panel]),
                 )

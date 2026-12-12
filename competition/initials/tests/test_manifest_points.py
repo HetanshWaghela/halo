@@ -19,11 +19,18 @@ class ManifestPointsTest(unittest.TestCase):
         self.assertEqual(22, len(points))
         self.assertTrue(all(list(row) == ["label", "baseline", "value"] for row in points))
         self.assertEqual(2, sum(row["label"].startswith("equal-weight mean over six frozen panels") for row in points))
-        self.assertEqual(12, sum("frozen panel" in row["label"] and "mean;" in row["label"] for row in points))
+        self.assertEqual(12, sum(row["label"].startswith("frozen panel") for row in points))
         self.assertEqual(2, sum("micro mean" in row["label"] for row in points))
         self.assertEqual(6, sum(row["label"].startswith("seed ") for row in points))
         self.assertEqual(11, sum("plain base reference" in row["label"] for row in points))
         self.assertEqual(11, sum("four-shot base reference" in row["label"] for row in points))
+        self.assertEqual(
+            2,
+            sum(
+                row["label"].startswith("frozen panel tm1 mean over the first 1,000 rows;")
+                for row in points
+            ),
+        )
 
     def test_known_measured_values(self):
         points = build_points(receipt())

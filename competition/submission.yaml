@@ -74,7 +74,7 @@ result:
   value: 59.15142514199475       # the same WITH it
   repeats: 3     # how many times you measured each side. At least 3.
   seed: 42
-  conditions: "frozen panels; seeds 42, 17 and 73; 128 draws; temperature 1.0; top-p 1.0; filter decoding; sequence-log-probability ranking; plain prompt; thinking disabled"    # anything else that fixes the measurement: batch size, context length, sampling settings
+  conditions: "frozen panels; seeds 42, 17 and 73; 128 draws; temperature 1.0; top-p 1.0; filter decoding; sequence-log-probability ranking; plain prompt; tm1 first 1,000 rows; thinking disabled"    # anything else that fixes the measurement: batch size, context length, sampling settings
   # Every point you measured, slowdowns included, and every point your category requires. A submission that
   # leaves one out isn't judged. For SFT step time the required points are sequence lengths 1k, 2k, 4k, 8k,
   # 16k and 32k, each at batch size 1 and at the largest batch that fits. Long-context work also needs 64k
@@ -86,7 +86,7 @@ result:
     - {label: "frozen panel turk-corrected mean; plain base reference; seeds 42,17,73", baseline: 0.0, value: 72.33201581027667}
     - {label: "frozen panel dev mean; plain base reference; seeds 42,17,73", baseline: 0.2, value: 51.33333333333333}
     - {label: "frozen panel tm3 mean; plain base reference; seeds 42,17,73", baseline: 3.2471835652750163, value: 46.5871438038436}
-    - {label: "frozen panel tm1 mean; plain base reference; seeds 42,17,73", baseline: 1.1, value: 50.5}
+    - {label: "frozen panel tm1 mean over the first 1,000 rows; plain base reference; seeds 42,17,73", baseline: 1.1, value: 50.5}
     - {label: "micro mean over 3143 rows per seed; plain base reference; seeds 42,17,73", baseline: 0.933290911019196, value: 56.09290486796055}
     - {label: "seed 42 equal-weight mean over six frozen panels; plain base reference", baseline: 0.7895750627674543, value: 58.94404269428792}
     - {label: "seed 17 equal-weight mean over six frozen panels; plain base reference", baseline: 0.7399726770815694, value: 59.36856157891038}
@@ -97,7 +97,7 @@ result:
     - {label: "frozen panel turk-corrected mean; four-shot base reference; seeds 42,17,73", baseline: 10.67193675889328, value: 72.33201581027667}
     - {label: "frozen panel dev mean; four-shot base reference; seeds 42,17,73", baseline: 0.8, value: 51.33333333333333}
     - {label: "frozen panel tm3 mean; four-shot base reference; seeds 42,17,73", baseline: 10.404241219350563, value: 46.5871438038436}
-    - {label: "frozen panel tm1 mean; four-shot base reference; seeds 42,17,73", baseline: 6.466666666666667, value: 50.5}
+    - {label: "frozen panel tm1 mean over the first 1,000 rows; four-shot base reference; seeds 42,17,73", baseline: 6.466666666666667, value: 50.5}
     - {label: "micro mean over 3143 rows per seed; four-shot base reference; seeds 42,17,73", baseline: 7.158765510658606, value: 56.09290486796055}
     - {label: "seed 42 equal-weight mean over six frozen panels; four-shot base reference", baseline: 7.692616064150089, value: 58.94404269428792}
     - {label: "seed 17 equal-weight mean over six frozen panels; four-shot base reference", baseline: 7.696294530337126, value: 59.36856157891038}
