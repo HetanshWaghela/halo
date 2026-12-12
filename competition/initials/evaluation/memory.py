@@ -71,7 +71,10 @@ class MemoryStore:
     def _read(self) -> dict[str, Any]:
         if not self.path.exists():
             return {"schema": 1, "profiles": {}}
-        document = json.loads(self.path.read_text(encoding="utf-8"))
+        text = self.path.read_text(encoding="utf-8")
+        if not text.strip():
+            return {"schema": 1, "profiles": {}}
+        document = json.loads(text)
         if (
             not isinstance(document, dict)
             or document.get("schema") != 1

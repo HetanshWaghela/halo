@@ -1,0 +1,101 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Offline first-letter AAC</title>
+  <link rel="stylesheet" href="/aac.css">
+</head>
+<body>
+<main>
+  <header>
+    <div>
+      <h1>First-letter speech</h1>
+      <p>Offline composition with explicit user control. Nothing is spoken unless Speak is pressed.</p>
+      <p id="runtime-note" class="runtime-note">Inference mode loading.</p>
+    </div>
+    <output id="status" role="status" aria-live="polite">Loading.</output>
+  </header>
+
+  <details class="panel guided">
+    <summary>Guided judge tasks</summary>
+    <ol>
+      <li>Type <kbd>i w s w</kbd>, press <strong>Suggest</strong>, and reject any sentence that is not what you meant. The slate updates without moving keyboard focus.</li>
+      <li>Select a sentence, press Tab until a word is focused, press Enter to lock it, then use <strong>Repair around locks</strong>. The locked word stays fixed.</li>
+      <li>Type <kbd>p l e a s e h e l p m e n o w</kbd>, press <strong>Deep search</strong>, then press <strong>Interrupt</strong>. No late sentence may replace the draft or speak.</li>
+    </ol>
+  </details>
+
+  <section class="panel" aria-labelledby="conversation-title">
+    <h2 id="conversation-title">Conversation</h2>
+    <label for="partner">What the other person said</label>
+    <div class="row">
+      <input id="partner" autocomplete="off" placeholder="Optional partner turn">
+      <button id="add-partner" type="button">Add turn</button>
+    </div>
+    <ol id="history" class="history" aria-label="Recent conversation"></ol>
+  </section>
+
+  <section class="panel" aria-labelledby="compose-title">
+    <h2 id="compose-title">Compose</h2>
+    <label for="letters">First letters</label>
+    <div class="row">
+      <input id="letters" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="Example: i w s w">
+      <button id="expand" type="submit" accesskey="e">Suggest <kbd>E</kbd></button>
+      <button id="deep" type="button" accesskey="d">Deep search <kbd>D</kbd></button>
+      <button id="interrupt" type="button" accesskey="i" disabled>Interrupt <kbd>I</kbd></button>
+    </div>
+
+    <h3>Choices</h3>
+    <div id="choices" class="choices" role="group" aria-label="Three stable sentence choices">
+      <div class="choice-row" data-slot="0">
+        <button class="select-choice" type="button" accesskey="1"><span class="choice-text"></span> <kbd>1</kbd></button>
+        <button class="reject-choice" type="button">Reject</button>
+      </div>
+      <div class="choice-row" data-slot="1">
+        <button class="select-choice" type="button" accesskey="2"><span class="choice-text"></span> <kbd>2</kbd></button>
+        <button class="reject-choice" type="button">Reject</button>
+      </div>
+      <div class="choice-row" data-slot="2">
+        <button class="select-choice" type="button" accesskey="3"><span class="choice-text"></span> <kbd>3</kbd></button>
+        <button class="reject-choice" type="button">Reject</button>
+      </div>
+    </div>
+  </section>
+
+  <section class="panel" aria-labelledby="draft-title">
+    <h2 id="draft-title">Draft and repair</h2>
+    <label for="draft">Sentence to speak. Literal spelling is always available here.</label>
+    <textarea id="draft" rows="3" autocomplete="off" autocapitalize="off" spellcheck="false"></textarea>
+    <div>
+      <h3>Words</h3>
+      <p class="hint">Use Tab to reach a word, then press Enter to lock or unlock it. Locked words cannot be changed by repair or editing.</p>
+      <div id="words" class="words" role="group" aria-label="Draft word locks"></div>
+    </div>
+    <div class="row">
+      <button id="repair" type="button" accesskey="r">Repair around locks <kbd>R</kbd></button>
+      <button id="repair-deep" type="button">Deep repair</button>
+      <button id="speak" class="speak" type="button" accesskey="s">Speak <kbd>S</kbd></button>
+    </div>
+  </section>
+
+  <section class="panel" aria-labelledby="memory-title">
+    <h2 id="memory-title">Private memory on this device</h2>
+    <label for="memory-text">Name or pinned phrase</label>
+    <input id="memory-text" autocomplete="off" placeholder="Example: Give me a moment">
+    <div class="row">
+      <label for="memory-kind">Kind
+        <select id="memory-kind">
+          <option value="phrase">phrase</option>
+          <option value="name">name</option>
+        </select>
+      </label>
+      <label class="inline"><input id="memory-turn" type="checkbox"> this turn only</label>
+      <button id="memory-save" type="button">Save memory</button>
+    </div>
+    <ul id="memory-list" class="memory" aria-label="Saved memory entries"></ul>
+  </section>
+</main>
+<script src="/aac.js"></script>
+</body>
+</html>
