@@ -20,7 +20,7 @@ The measured artifact is checkpoint 1,024 from the instruction-repair stage. A r
 
 ## Result
 
-The headline metric is exact words@3 equal-weighted across the six frozen panels. The three-seed means are 0.78 percent for the plain base model, 7.71 percent for the four-shot base model and 59.15 percent for the measured adapter. The adapter gain is +58.37 points over the plain base and +51.44 points over the four-shot base.
+The headline metric is exact words@3 equal-weighted across the six frozen panels. The three-seed means are 0.78 percent for the plain base model, 7.71 percent for the four-shot base model and 59.15 percent for the measured adapter. The four-shot comparison is the stronger reference because it uses examples in the prompt; both baseline rows and every panel and seed point are in the manifest.
 
 The measurement conditions are seeds 42, 17 and 73; 128 draws; temperature 1.0; top-p 1.0; filter decoding; sequence-probability ranking; plain prompts for the plain base and adapter; a four-example prompt for the four-shot base; thinking disabled.
 
