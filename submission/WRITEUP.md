@@ -2,7 +2,7 @@
 
 Team lead: @HetanshWaghela
 
-This entry post-trains `nvidia/NVIDIA-Nemotron-3.5-Bolt-E2B-BF16`, revision `a72c56a64fbff24246ca8ffb44e7e445c1d08631`, for first-letter sentence expansion in augmentative and alternative communication. The input is the conversation plus the first letter of each intended word. The output is a small ranked set of complete sentences that obey those letters. The shipped artifact is a LoRA adapter, not a decoding-only system.
+This entry post-trains `nvidia/NVIDIA-Nemotron-3.5-Bolt-E2B-BF16`, revision `a72c56a64fbff24246ca8ffb44e7e445c1d08631`, for first-letter sentence expansion in augmentative and alternative communication. The input is the conversation plus the first letter of each intended word. With constrained decoding, the output is a small ranked set of complete sentences that obey those letters. The shipped artifact is a LoRA adapter, not a decoding-only system.
 
 ## 1. Method
 
@@ -28,17 +28,17 @@ The training objective is reference-free smooth-margin preference optimization: 
 
 The failure analysis used 3,024 saved validation rows and compared the shipped adapter's sampled guesses with its deeper exact-search candidates. Exact@3 means that at least one of the first three displayed sentences exactly matches the intended words after the evaluation normalization.
 
-Most failure happens before ranking. In final exact@3 misses, the intended sentence is absent from every saved candidate pool in 83.7% of cases [81.6, 85.8]. Ranking cannot recover those rows because the right sentence was never generated. The strict oracle headroom from exact-search candidates already sitting at ranks 4 to 10 is only 3.02 equal-weighted panel points, or 4.30 points when every deeper candidate is counted. Misses where the right sentence is absent from every pool but differs by exactly one word from a displayed sentence account for 15.55 points. That anatomy motivated training generation rather than adding another reranker.
+Most failure happens before ranking. In final exact@3 misses, the intended sentence is absent from every saved candidate pool in 83.7% of cases [81.6, 85.8]. Ranking cannot recover those rows because the right sentence was never generated. The strict oracle headroom from exact-search candidates already sitting at ranks 4 to 10 is only 3.02 equal-weighted panel points, or 4.30 points when every deeper candidate is counted. Pool-absent misses exactly one word away from a displayed sentence account for 15.55 points. That anatomy motivated training generation rather than adding another reranker.
 
-The model also carries usable information about where it is uncertain. The agreement share of the most common sampled candidate predicts final exact@3 with an equal-weighted AUROC of 0.855. On 482 one-word-away misses where the wrong position is unambiguous, the most uncertain word position is the wrong one 58.1% of the time [53.9, 62.4], against 16.9% for a random position. For proper names the rate is 81.0% [72.2, 89.5]. The signal is not a calibrated probability, and it is much weaker on long turns, so it is evidence for targeted training rather than a stand-alone confidence score.
+The model also carries usable information about where it is uncertain. The agreement share of the most common sampled candidate predicts final exact@3 with an equal-weighted AUROC of 0.855. On 482 one-word-away misses where the wrong position is unambiguous, the most uncertain word position is the wrong one 58.1% of the time [53.9, 62.4], against 16.9% for a random position. For proper names the rate is 81.0% [72.2, 89.5]. The signal is not a calibrated probability, and it is much weaker on long turns, so it is evidence that the model localizes some of its own errors, not a stand-alone confidence score.
 
-The uncertainty result and the miss anatomy point to the same conclusion. The model often knows which word it cannot resolve, but the needed word is not in any candidate list. Filtering, paging and reranking cannot create that word. The training stage in the Method section is the direct response.
+The uncertainty result and the miss anatomy point to the same conclusion. The model often knows which word it cannot resolve, and in the pool-absent rows the needed word is not in any candidate list. Filtering, paging and reranking cannot create that word. The training stage in the Method section is the direct response.
 
 ## 3. Controlled experiment
 
 The controlled experiment compares the preference-trained adapter with a matched plain-training control. Both arms start from the same shipped checkpoint, see the same correct answers, row multiplicities, replay rows, length mix and update count, and save checkpoints at the same steps. The attribution rule is strict: the preference method is credited only if it beats the matched control with a positive paired interval. A gain over the current checkpoint alone is only evidence that more training helped.
 
-The pre-registered accuracy gate is at least +2.0 exact@3 points over the shipped adapter under identical 128-draw constrained decoding, with a dialogue-clustered lower bound above zero and no validation panel worse by more than 2.5 points. The two-stage decoder, which takes 32 samples first and exact-searches low-confidence rows, must not regress. The general-behavior gate keeps the mean instruction drop to at most 3.0 points, the worst seed to at most 4.0, the length-cap excess to at most +3, and other categories within 2.5 points. If the accuracy gate fails, the negative result is reported instead of being tuned away.
+The pre-registered accuracy gate is at least +2.0 exact@3 points over the shipped adapter under identical 128-draw constrained decoding, with a dialogue-clustered lower bound above zero and no validation panel worse by more than 2.5 points. The two-stage decoder, which takes 32 samples first and exact-searches low-confidence rows, must not regress. The general-behavior gate keeps the mean instruction drop to at most 3.0 points, the worst seed to at most 4.0, the length-cap excess to at most +3, and other categories within 2.5 points. Held-out rule families must be no more than 0.5 points worse than the first-stage adapter. If the accuracy gate fails, the negative result is reported instead of being tuned away.
 
 [RESULT PENDING: filled after the matched experiment; if it fails the ship gate this section reports the negative]
 
@@ -50,12 +50,12 @@ The primary metric is exact words@3, equal-weighted across six frozen panels. Ev
 
 | Frozen panel | Plain base | Four-shot base | Shipped adapter |
 |---|---:|---:|---:|
-| tm1-cai, 634 rows | 0.16% | 8.31% | 64.20% |
-| turk, 253 rows | 0.00% | 9.62% | 69.96% |
-| corrected turk, 253 rows | 0.00% | 10.67% | 72.33% |
-| dev, 500 rows | 0.20% | 0.80% | 51.33% |
-| tm3, 503 rows | 3.25% | 10.40% | 46.59% |
-| tm1 first 1,000 rows | 1.10% | 6.47% | 50.50% |
+| Taskmaster-1 paper panel (`tm1-cai`), 634 rows | 0.16% | 8.31% | 64.20% |
+| Vertanen AAC panel (`turk`), 253 rows | 0.00% | 9.62% | 69.96% |
+| corrected Vertanen AAC panel (`turk-corrected`), 253 rows | 0.00% | 10.67% | 72.33% |
+| development panel (`dev`), 500 rows | 0.20% | 0.80% | 51.33% |
+| Taskmaster-3 (`tm3`), 503 rows | 3.25% | 10.40% | 46.59% |
+| Taskmaster-1 first 1,000 rows (`tm1`) | 1.10% | 6.47% | 50.50% |
 | Equal-weight mean | 0.78% | 7.71% | 59.15% |
 | Micro mean | 0.93% | 7.16% | 56.09% |
 
@@ -81,7 +81,7 @@ The full 1,428-item general check ran at seeds 42, 17 and 73. Positive drop mean
 | 73 | 1.34 | +1 | 1.00 |
 | Mean | 1.57 | +2.00 | 0.75 |
 
-The pre-registered three-seed gate passes. The margin is thin: seed 42 is 2.0134 points, barely above the evaluation runner's separate 2.0-point warning level, even though it passes the registered three-seed rule.
+The pre-registered three-seed gate passes. The margin is thin: seeds 17 and 73 are under the evaluation runner's separate 2.0-point warning level, while seed 42 is not, with a measured drop of 2.0134 points.
 
 ### Decoder check
 
@@ -92,9 +92,8 @@ The default public evaluation uses 128 constrained samples. A two-stage decoder 
 | long | 150 | 45.33% | 45.33% | 0.00 |
 | everyday | 350 | 66.86% | 66.00% | -0.86 |
 | short | 400 | 60.75% | 61.00% | +0.25 |
-| Equal weight | 900 |  |  | -0.20 [-1.76, +1.31] |
 
-The switch rule required at least +1.0 point with a positive lower bound, so the public command keeps 128-sample filtering. The product reading is narrower: the two-stage path reaches the same accuracy with a quarter of the sampling guesses, at the cost of exact-search latency on the rows it selects. It is not an accuracy improvement.
+The equal-weight paired gain was -0.20 points [-1.76, +1.31]. The switch rule required at least +1.0 point with a positive lower bound, so the public command keeps 128-sample filtering. The interface implication is narrower: the two-stage path reaches the same accuracy with a quarter of the sampling guesses, at the cost of exact-search latency on the rows it selects. It is not an accuracy improvement.
 
 ## 5. Usefulness
 
@@ -108,15 +107,15 @@ The motor-action simulation charges initials, suggestion requests, selections, c
 |---|---:|---:|---:|
 | Sentence suggestions plus corrections | 28.65% | 45.19% | 1.43 strict, 1.34 normalized |
 | Hybrid with keyboard fallback | 45.38% [44.18, 46.57] | 54.76% [53.70, 55.79] | 8.08 strict, 5.71 normalized |
-| N-gram word keyboard |  | 44.34% [43.99, 44.69] | 14.26 |
+| N-gram word keyboard | not comparable | 44.34% [43.99, 44.69] | 14.26 |
 
-On the normalized surface, the hybrid saves 54.8% of actions against spelling and reads 5.71 suggestion lists per sentence, against 44.34% and 14.26 for the keyboard. On the strict surface it saves 45.38%. The keyboard still wins strict long turns: 51.47% against the hybrid's 43.47%. The simulation uses an oracle-driven user and keyboard after fallback, so these are controlled motor-action estimates, not user-study timings.
+On the normalized surface, the hybrid saves 54.8% of actions against spelling and reads 5.71 suggestion lists per sentence, against 44.34% and 14.26 for the keyboard. On the strict surface it saves 45.38%. The keyboard still wins strict long turns: 51.47% against the hybrid's 43.47%. The keyboard comparison is normalized-surface accounting, and the simulation uses an oracle-driven user and keyboard after fallback, so these are controlled motor-action estimates, not user-study timings.
 
 ### Memory and corrections
 
-Private memory is prompt evidence supplied by the user; it does not change model weights. On 100 synthetic name rows, exact@3 rose from 7% without memory to 54% with memory under the 32-draw constrained sampled decoder. On 50 intrusion controls, adding memory did not lose any control from the top three. These rows are narrow and synthetic, but they show that useful personalization does not require deep search.
+Private memory is prompt evidence supplied by the user; it does not change model weights. On 100 synthetic name rows, exact@3 rose from 7% without memory to 54% with memory under the 32-draw constrained sampled decoder. On 50 intrusion controls, no control fell out of the top three when memory was added. These rows are narrow and synthetic, but they show that useful personalization does not require deep search.
 
-The correction loop treats accepted words as locked and changes only the disputed part. In exact-search correction tests, final success was 44 of 50 Turk rows after a 36-of-50 first screen and 40 of 50 dev rows after a 22-of-50 first screen, using at most two correction searches. The measured runs had zero regressions, zero locked-word violations and zero typed-letter violations. The user model is simulated and the panels are small.
+The correction loop treats accepted words as locked and changes only the disputed part. In exact-search correction tests, final success was 44 of 50 AAC dialogue rows after a 36-of-50 first screen and 40 of 50 development rows after a 22-of-50 first screen, using at most two correction searches. The measured runs had zero regressions, zero locked-word violations and zero typed-letter violations. The user model is simulated and the panels are small.
 
 ### Authorship guarantees
 

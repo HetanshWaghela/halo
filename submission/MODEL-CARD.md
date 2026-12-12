@@ -13,7 +13,7 @@ tags:
 
 This model is for the White Circle Halo Competition and was trained with Halo.
 
-Release status: this card documents the shipped instruction-repair checkpoint 1,024. The frozen typing comparison now has plain-base, four-shot-base and adapter rows at three seeds. Fresh-item evaluation, offline laptop latency and the matched preference-training experiment remain unmeasured and are not claimed.
+Release status: this card documents the shipped instruction-repair checkpoint 1,024. The frozen typing comparison has plain-base, four-shot-base and adapter rows at three seeds. Fresh-item evaluation, offline laptop latency and the matched preference-training experiment remain unmeasured and are not claimed.
 
 ## What the model does
 
@@ -56,12 +56,12 @@ The metric is exact words@3: at least one of the first three displayed sentences
 
 | Frozen panel | Plain base | Four-shot base | Shipped adapter |
 |---|---:|---:|---:|
-| tm1-cai, 634 rows | 0.16% | 8.31% | 64.20% |
-| turk, 253 rows | 0.00% | 9.62% | 69.96% |
-| corrected turk, 253 rows | 0.00% | 10.67% | 72.33% |
-| dev, 500 rows | 0.20% | 0.80% | 51.33% |
-| tm3, 503 rows | 3.25% | 10.40% | 46.59% |
-| tm1 first 1,000 rows | 1.10% | 6.47% | 50.50% |
+| Taskmaster-1 paper panel (`tm1-cai`), 634 rows | 0.16% | 8.31% | 64.20% |
+| Vertanen AAC panel (`turk`), 253 rows | 0.00% | 9.62% | 69.96% |
+| corrected Vertanen AAC panel (`turk-corrected`), 253 rows | 0.00% | 10.67% | 72.33% |
+| development panel (`dev`), 500 rows | 0.20% | 0.80% | 51.33% |
+| Taskmaster-3 (`tm3`), 503 rows | 3.25% | 10.40% | 46.59% |
+| Taskmaster-1 first 1,000 rows (`tm1`) | 1.10% | 6.47% | 50.50% |
 | Equal-weight mean | 0.78% | 7.71% | 59.15% |
 | Micro mean | 0.93% | 7.16% | 56.09% |
 
@@ -87,18 +87,18 @@ The full 1,428-item general check ran at seeds 42, 17 and 73. Positive drop mean
 | 73 | 0.33 | 1.34 | 1.00 | -0.77 | 10 to 11 |
 | Mean | 0.17 | 1.57 | 0.75 | -0.77 | mean increase +2.00 |
 
-The pre-registered shipping gate passes: mean instruction drop 1.57, worst instruction drop 2.01, length-cap excesses +1, +4 and +1, and worst other-category drop 1.00. The evaluation runner's separate 2.0-point warning level passes seeds 17 and 73 but not seed 42, whose measured drop is 2.0134 points.
+The pre-registered shipping gate passes: mean instruction drop 1.57, worst instruction drop 2.01, length-cap excesses +1, +4 and +1, and worst other-category drop 1.00. Seeds 17 and 73 are under the evaluation runner's separate 2.0-point warning level; seed 42 is not, with a measured drop of 2.0134 points.
 
-On 154 checks in 135 held-out rule-family items at seed 42, the paired repair-minus-first-stage difference in regression was -3.90 points [-8.44, 0.00]. Negative means the repair stage is better. Its held-out-family drop against the base model was 0.0 points in that paired analysis. The held-out analysis used one seed.
+On 154 checks in 135 held-out rule-family items at seed 42, the repair stage's regression minus the first-stage adapter's regression was -3.90 points [-8.44, 0.00]. Negative means the repair stage is better. Its held-out-family drop against the base model was 0.0 points in that paired analysis. The held-out analysis used one seed.
 
 ## Interaction evidence
 
 These measurements evaluate the adapter inside constrained decoding and interface simulations. They are not measurements of the adapter in free generation.
 
-1. Private memory as prompt evidence. On 100 synthetic name rows, exact@3 rose from 7% without memory to 54% with user-provided memory text under the 32-draw constrained sampled decoder. On 50 intrusion controls, memory did not lose any control from the top three. The rows are synthetic and narrow.
-2. Non-regressing corrections. With at most two correction searches, final success was 44 of 50 Turk rows after a 36-of-50 first screen and 40 of 50 dev rows after a 22-of-50 first screen. The measured runs had zero regressions, zero locked-word violations and zero typed-letter violations. The correction user is simulated.
+1. Private memory as prompt evidence. On 100 synthetic name rows, exact@3 rose from 7% without memory to 54% with user-provided memory text under the 32-draw constrained sampled decoder. On 50 intrusion controls, no control fell out of the top three when memory was added. The rows are synthetic and narrow.
+2. Non-regressing corrections. With at most two correction searches, final success was 44 of 50 AAC dialogue rows after a 36-of-50 first screen and 40 of 50 development rows after a 22-of-50 first screen. The measured runs had zero regressions, zero locked-word violations and zero typed-letter violations. The correction user is simulated.
 3. Authorship and privacy counts. Stored two-stage decoder outputs had 0 letter violations in 8,629 displayed guesses and 0 in 48,745 ranked guesses. Correction traces had 0 locked-word violations in 100 rows and 0 regression events in 179 correct actions. Memory property tests had 0 leaks in 600 random operations.
-4. Motor-action simulation. The sentence-side replay uses the stored two-stage decoder outputs. With keyboard fallback after a final sentence-system miss, the hybrid interface saved 54.76% of actions under normalized acceptance [53.70, 55.79] and 45.38% under strict acceptance [44.18, 46.57]. It read 5.71 suggestion lists per sentence in the normalized episode, against 14.26 for a predictive n-gram keyboard. The keyboard still wins strict long turns, 51.47% against 43.47%. The simulation uses an oracle-driven user and keyboard after fallback.
+4. Motor-action simulation. The sentence-side replay uses the stored two-stage decoder outputs. With keyboard fallback after a final sentence-system miss, the hybrid interface saved 54.76% of actions under normalized acceptance [53.70, 55.79] and 45.38% under strict acceptance [44.18, 46.57]. It read 5.71 suggestion lists per sentence in the normalized episode, against 14.26 for a predictive n-gram keyboard. The keyboard still wins strict long turns, 51.47% against 43.47%. The keyboard comparison is normalized-surface accounting, and the simulation uses an oracle-driven user and keyboard after fallback.
 5. Decoder check. On 900 paired calibration rows at seed 42, two-stage exact search tied 128-sample filtering, with paired exact@3 gain -0.20 points [-1.76, +1.31]. The public evaluation command therefore keeps 128-sample filtering. The two-stage path can use a quarter of the sampling guesses, but exact search adds latency on selected rows.
 
 ## Reproduction
@@ -115,12 +115,12 @@ Evaluation reproduction:
 bash submission/eval_public.sh MODEL_OR_ADAPTER SEED
 ```
 
-Use seeds 42, 17 and 73 for the frozen comparison. Passing the base model identifier evaluates the plain base row; appending `instructed` evaluates the four-shot base row. The reproduction document records the exact input hashes, training order, adapter hashes and evaluation panel hashes.
+Use seeds 42, 17 and 73 for the frozen comparison. Passing the base model identifier evaluates the plain base row; appending `instructed` evaluates the four-shot base row. The dataset card records the training sources, licenses, versions and decontamination counts. The reproduction document records the exact input hashes, training order, adapter hashes and evaluation panel hashes.
 
 ## Limitations
 
 - The frozen comparison is measured on the six committed panels. The sealed fresh-item evaluation has not been run.
-- The first-stage training mixture was decontaminated by exact normalized-target rules, but short formulaic overlaps remain. Near duplication is not fully measured, so the frozen score is not the only generalization evidence needed.
+- The first-stage training mixture was decontaminated by exact normalized-target rules, but short formulaic exact overlaps remain. Near duplication is not fully measured, so the frozen score is not the only generalization evidence needed.
 - One general-check seed, seed 42, is marginally above the evaluation runner's separate 2.0-point instruction warning level even though the pre-registered three-seed gate passes.
 - Memory evidence uses 100 synthetic name rows and 50 intrusion controls. It does not prove safe personalization in a deployed product.
 - Correction evidence uses small panels and a simulated user. It does not measure real motor impairment, scanning interfaces or user error recovery.
