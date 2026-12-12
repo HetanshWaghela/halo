@@ -14,6 +14,8 @@ That first stage improved typing but damaged instruction following. A typing sys
 
 The training data was filtered against the evaluation targets. Exact overlaps of four or more normalized words, and contextless overlaps of two or more words, were removed. Short generic exact overlaps remain in the first-stage data, so the frozen score is evidence about the shipped artifact under the committed panels, while a sealed fresh-item test would be separate evidence.
 
+The pinned first-letter training sources are Taskmaster-2 `d92cb6af`, Persona-Chat `a29567f7`, MultiWOZ 2.2 `fe0c8e65`, ABCD v1.1 `6b8700ce`, STAR `30589750`, the Vertanen AAC Zenodo record `23565608`, BlendedSkillTalk archive hash `5fbed006` and SODA `fdc848ab`. Replay prompts come from OpenAssistant oasst2 `179dd21f` and GSM8K `740312ad`. Their licenses include CC BY 4.0, MIT and Apache 2.0. The dataset card gives the exact source mapping, row counts, filtering and hashes.
+
 ### Diagnostic preference training
 
 The next training stage is designed around the model's own measured near misses. It mines new training turns that do not overlap the training or evaluation rows, decodes them with the shipped adapter, and turns the failure cases into preference pairs. The correct sentence is the chosen answer. The rejected answer is one of three measured kinds of mistake:
