@@ -30,7 +30,7 @@ The measurement conditions are seeds 42, 17 and 73; 128 draws; temperature 1.0; 
 bash submission/reproduce.sh
 ```
 
-The command trains on one H100. Its complete data download is blocked on [PENDING_PUBLICATION: immutable complete training-dataset commit]. The manifest records 194 minutes by summing the original first-stage and repair-stage component runs. No clean chained re-run has been measured.
+The command trains on one H100. Its complete data download is blocked on [PENDING_PUBLICATION: immutable complete training-dataset commit]. The manifest leaves the run-time field empty because no clean chained re-run has been measured.
 
 The evaluation command is:
 
