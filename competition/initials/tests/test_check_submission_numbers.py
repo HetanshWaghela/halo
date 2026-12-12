@@ -43,15 +43,22 @@ class SubmissionNumbersTest(unittest.TestCase):
         text = (
             "1. On Dec 13, 2026 at 11:59 PM, v1.3.0 and hopper-1.3.0 are versions.\n"
             "Commit d18283633f241412d888c2d9a3c3858698be38bd is pinned. Nemotron 3.5 is the model. "
-            "Use exact@3 and zero means 0 here.\n"
+            "Use exact@3 here.\n"
         )
         self.assertEqual([], extract_numbers(text))
+
+    def test_a_decimal_result_after_an_ordinary_capitalized_word_is_not_a_version(self):
+        self.assertEqual(["0.78"], [use.text for use in extract_numbers("The 0.78 percent result is measured.")])
 
     def test_hyphenated_hyperparameter_is_a_positive_number(self):
         uses = decimal_map("A rank-16 adapter trains checkpoint-1024.")
         self.assertEqual("16", uses["16"].text)
         self.assertEqual(16, uses["16"].value)
         self.assertEqual(1024, uses["1024"].value)
+
+    def test_repository_submission_currently_satisfies_the_rule(self):
+        root = Path(__file__).resolve().parents[3]
+        self.assertEqual([], violations(root / "competition/SUBMISSION.md", root / "competition/submission.yaml"))
 
     def test_comma_separated_seed_lists_and_thousands_separators(self):
         uses = decimal_map("Seeds 42,17,73 evaluate 200,000 rows.")

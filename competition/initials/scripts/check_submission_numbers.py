@@ -21,7 +21,6 @@ MASK_PATTERNS = (
     re.compile(r"\b\d{1,2}:\d{2}(?::\d{2})?\s*(?:AM|PM|UTC|PT|IST)?\b", re.IGNORECASE),
     re.compile(r"\bv?\d+(?:\.\d+){2,}(?:[-+][A-Za-z0-9.]+)*\b"),
     re.compile(r"\b[A-Za-z][A-Za-z0-9]*(?:-[A-Za-z0-9]+)*-\d+(?:\.\d+)+\b"),
-    re.compile(r"\b[A-Z][A-Za-z0-9]*\s+\d+(?:\.\d+)+\b"),
     re.compile(r"(?m)^\s*(?:[-*]\s+)?\d+[.)](?=\s)"),
     re.compile(r"\b(?:exact(?:_words)?@|top-)\d+\b", re.IGNORECASE),
 )
@@ -29,7 +28,7 @@ NUMBER_RE = re.compile(
     r"(?<![\w])(?P<sign>[+-]?)(?P<body>(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?)(?P<percent>%?)"
 )
 YEAR_RE = re.compile(r"^(?:19|20)\d\d$")
-ALLOWLIST = frozenset({"0"})
+ALLOWLIST = frozenset({"3.5"})
 
 
 @dataclass(frozen=True)
