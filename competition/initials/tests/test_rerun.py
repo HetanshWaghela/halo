@@ -129,11 +129,13 @@ class CleanRerunTest(unittest.TestCase):
         self.assertEqual("ft-nemotron", submission["track"])
         self.assertEqual("exact_words@3 equal-weighted across the six frozen panels", submission["result"]["metric"])
         self.assertEqual(59.15, submission["result"]["value"])
+        self.assertEqual(0.78, submission["result"]["baseline"])
         self.assertEqual("nvidia/NVIDIA-Nemotron-3.5-Bolt-E2B-BF16", submission["extra"]["model"])
         tail_recipe = "competition/initials/recipes/initials-v3-instruction-tail.yaml"
         self.assertEqual(tail_recipe, submission["finetune"]["recipe"])
         self.assertEqual(tail_recipe, submission["run"]["config"])
-        self.assertEqual("competition/initials/recipes/initials-v3.yaml", submission["extra"]["parent_recipe"])
+        self.assertEqual("competition/initials/recipes/initials-v3.yaml", submission["extra"]["first_stage_recipe"])
+        self.assertEqual("checkpoint-1024", submission["extra"]["repair_checkpoint"])
         train_command = "bash submission/reproduce.sh"
         self.assertEqual(train_command, submission["finetune"]["command"])
         self.assertEqual(train_command, submission["run"]["command"])
@@ -172,7 +174,9 @@ class CleanRerunTest(unittest.TestCase):
         self.assertIn("PYTHON_BIN=${PYTHON_BIN:-python3}", reproduce_text)
 
         self.assertIn("decoder_extra_letter_feature", submission["extra"])
-        self.assertIn("[PENDING: Round-19", submission["extra"]["decoder_extra_letter_feature"])
+        self.assertIn("not shipped; saved-pool replay only", submission["extra"]["decoder_extra_letter_feature"])
+        self.assertNotIn("Round-19", submission["extra"]["decoder_extra_letter_feature"])
+        self.assertIn("[PENDING_TRAINING_RESULT: final artifact selection", submission["notes"])
 
 
 if __name__ == "__main__":
