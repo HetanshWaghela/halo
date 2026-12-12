@@ -10,7 +10,6 @@ from competition.initials.evaluation.fresh_template import (
 )
 from competition.initials.evaluation.jsonl import read_jsonl
 
-
 TEMPLATE = """# Comment lines are ignored.
 ID: main-1
 A: Dinner is ready.

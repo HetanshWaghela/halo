@@ -12,7 +12,7 @@ try:
     from competition.initials.evaluation.decoding import letters_match, visible_ranked_candidates
     from competition.initials.evaluation.jsonl import iter_jsonl, sha256_file, write_json
     from competition.initials.evaluation.rerank import rank_candidates
-    from competition.initials.evaluation.run import BASE_MODEL_NAME, load_rows
+    from competition.initials.evaluation.run import load_rows
     from competition.initials.evaluation.scoring import exact_at_k
     from competition.initials.evaluation.text_units import normalize_words
     from competition.initials.scripts.compare_frozen_rows import PANEL_ORDER, REPEAT_SEEDS, frozen_panel_contract
@@ -20,9 +20,10 @@ except ModuleNotFoundError:
     from evaluation.decoding import letters_match, visible_ranked_candidates
     from evaluation.jsonl import iter_jsonl, sha256_file, write_json
     from evaluation.rerank import rank_candidates
-    from evaluation.run import BASE_MODEL_NAME, load_rows
+    from evaluation.run import load_rows
     from evaluation.scoring import exact_at_k
     from evaluation.text_units import normalize_words
+
     from scripts.compare_frozen_rows import PANEL_ORDER, REPEAT_SEEDS, frozen_panel_contract
 
 VOLUME = "initials-halo-runs"
