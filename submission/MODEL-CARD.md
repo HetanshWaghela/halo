@@ -119,7 +119,7 @@ Use seeds 42, 17 and 73 for the frozen comparison. Passing the base model identi
 
 ## Limitations
 
-- The frozen comparison is measured on the six committed panels. The sealed fresh-item evaluation has not been run in this package.
+- The frozen comparison is measured on the six committed panels. The sealed fresh-item evaluation has not been run.
 - The first-stage training mixture was decontaminated by exact normalized-target rules, but short formulaic overlaps remain. Near duplication is not fully measured, so the frozen score is not the only generalization evidence needed.
 - One general-check seed, seed 42, is marginally above the evaluation runner's separate 2.0-point instruction warning level even though the pre-registered three-seed gate passes.
 - Memory evidence uses 100 synthetic name rows and 50 intrusion controls. It does not prove safe personalization in a deployed product.

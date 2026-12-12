@@ -12,15 +12,15 @@ The first training stage fitted a rank-16 LoRA adapter on 200,000 first-letter r
 
 That first stage improved typing but damaged instruction following. A typing system still has to obey commands such as replacing one word, so this regression made the first-stage adapter unsuitable for release. The shipped repair stage continued that adapter for 1,024 optimizer steps on 16,384 rows: 14,336 first-letter rows and 2,048 replay rows. The replay portion mixed verified rule-following answers, plain instruction answers and general replay. The repair stage used learning rate `3.5e-5`, the same completion-only loss and the same adapter shape. Checkpoint 1,024 is shipped because it passed the pre-registered retention gate and won the registered tie-break on length-cap hits and long typing rows.
 
-The training data was filtered against the evaluation targets. Exact overlaps of four or more normalized words, and contextless overlaps of two or more words, were removed. Short generic overlaps remain possible in the first-stage data, so the frozen score is evidence about the shipped artifact under the committed panels, while the sealed fresh-item test remains separate evidence.
+The training data was filtered against the evaluation targets. Exact overlaps of four or more normalized words, and contextless overlaps of two or more words, were removed. Short generic overlaps remain possible in the first-stage data, so the frozen score is evidence about the shipped artifact under the committed panels, while a sealed fresh-item test would be separate evidence.
 
 ### Diagnostic preference training
 
 The next training stage is designed around the model's own measured near misses. It mines new training turns that do not overlap the training or evaluation rows, decodes them with the shipped adapter, and turns the failure cases into preference pairs. The correct sentence is the chosen answer. The rejected answer is one of three measured kinds of mistake:
 
-1. a minimal one-word rival, where the model's sentence differs from the intended sentence at one position and the intended sentence never appeared in any saved guess list;
+1. a minimal one-word rival, where the model's sentence differs from the intended sentence at one position; mining prioritizes cases where the intended sentence never appeared in any saved guess list;
 2. a letter-breaking draw, the most probable model output that violates the typed letters;
-3. a close valid rival, a wrong sentence that the model ranked competitively with the right answer.
+3. a close valid rival, another high-scoring letter-valid wrong sentence.
 
 The training objective is reference-free smooth-margin preference optimization: the model is trained to put the chosen answer above the rejected answer without keeping a frozen reference model in memory. Plain supervised training can teach the correct sentence, but it cannot by itself teach the model that its own near miss was wrong. The control arm therefore trains on the same chosen answers, the same row multiplicities, the same replay rows and the same number of updates. The only intended difference is the preference signal.
 
@@ -36,7 +36,7 @@ The uncertainty result and the miss anatomy point to the same conclusion. The mo
 
 ## 3. Controlled experiment
 
-The controlled experiment compares the preference-trained adapter with a matched plain-training control. Both arms start from the same shipped checkpoint, see the same correct answers, row multiplicities, replay rows, length mix and update count, and publish checkpoints at the same steps. The attribution rule is strict: the preference method is credited only if it beats the matched control with a positive paired interval. A gain over the current checkpoint alone is only evidence that more training helped.
+The controlled experiment compares the preference-trained adapter with a matched plain-training control. Both arms start from the same shipped checkpoint, see the same correct answers, row multiplicities, replay rows, length mix and update count, and save checkpoints at the same steps. The attribution rule is strict: the preference method is credited only if it beats the matched control with a positive paired interval. A gain over the current checkpoint alone is only evidence that more training helped.
 
 The pre-registered accuracy gate is at least +2.0 exact@3 points over the shipped adapter under identical 128-draw constrained decoding, with a dialogue-clustered lower bound above zero and no validation panel worse by more than 2.5 points. The risk-triggered exact-search path must not regress. The general-behavior gate keeps the mean instruction drop to at most 3.0 points, the worst seed to at most 4.0, the length-cap excess to at most +3, and other categories within 2.5 points. If the accuracy gate fails, the negative result is reported instead of being tuned away.
 
@@ -106,7 +106,7 @@ The motor-action simulation charges initials, suggestion requests, selections, c
 
 | System | Strict saving | Normalized saving | List reads per sentence |
 |---|---:|---:|---:|
-| Sentence suggestions plus corrections | 28.65% | 45.19% | 1.34 normalized, 1.43 strict |
+| Sentence suggestions plus corrections | 28.65% | 45.19% | 1.43 strict, 1.34 normalized |
 | Hybrid with keyboard fallback | 45.38% [44.18, 46.57] | 54.76% [53.70, 55.79] | 8.08 strict, 5.71 normalized |
 | N-gram word keyboard |  | 44.34% [43.99, 44.69] | 14.26 |
 
@@ -139,9 +139,9 @@ The zero counts are not a proof for every future input. They are measured eviden
 - A larger teacher model was tested for distillation and dropped because it could not reliably obey the first-letter constraint; on long rows only 0.7% of its guesses were letter-valid.
 - Training with letter-breaking tokens masked out of the probability distribution was cut during design review, not after a failed training run. The concern was that masking removes the normalization pressure that keeps raw samples letter-valid. The implemented experiment instead trains against actual letter-breaking draws.
 - A standalone one-word editor path was dropped before training. The final experiment instead uses the miss anatomy directly as preference data, so no editor result is claimed.
-- Pinning earlier same-speaker phrases produced zero exact repeats in 3,024 validation rows and only three partial reusable phrases. The phrase shelf remains an interface feature, not an accuracy claim.
+- Pinning earlier same-speaker phrases produced zero exact repeats in 3,024 validation rows and only three partial-match rows. The phrase shelf remains an interface feature, not an accuracy claim.
 - The offline laptop path is not yet a measured claim. Export work exists, but there is no final batch-one latency measurement on the shipped adapter.
-- The sealed fresh-item evaluation has not been run in this package. Because short generic overlaps can remain in first-stage training data, the frozen comparison should not be read as the only generalization evidence.
+- The sealed fresh-item evaluation has not been run. Because short generic overlaps can remain in first-stage training data, the frozen comparison should not be read as the only generalization evidence.
 - No people who use augmentative communication participated in these measurements. The motor-action results are simulations and need interface and user validation.
 
 ## 7. Reproducibility
@@ -164,4 +164,4 @@ It evaluates the six committed frozen panels with 128 draws, temperature 1.0, to
 
 ## Platforms used
 
-Modal ran the Halo H100 training and GPU evaluation. The shipped first-stage plus repair-stage training chain billed 11,555 Modal seconds. The final frozen adapter evaluation grid billed 4,023 seconds, and the base comparison billed 4,375 seconds. Hugging Face hosted the base model, dataset artifacts and adapter artifact. vLLM served the base model and adapters for evaluation. No other partner platform was used.
+Modal ran the Halo H100 training and GPU evaluation. The shipped first-stage plus repair-stage training chain billed 11,555 Modal seconds. The final frozen adapter evaluation grid billed 4,023 seconds, and the base comparison billed 4,375 seconds. Hugging Face hosted the base model and the public replay input. The complete dataset and adapter artifacts are still staged for publication. vLLM served the base model and adapters for evaluation. No other partner platform was used.
