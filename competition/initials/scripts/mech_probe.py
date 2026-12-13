@@ -1336,16 +1336,19 @@ def summarize_attention(measurements: list[dict[str, Any]]) -> list[dict[str, An
     return rows
 
 
-def m2_decision_inputs(aggregates: list[dict[str, Any]]) -> dict[str, Any]:
+def m2_decision_inputs(measurements: list[dict[str, Any]]) -> dict[str, Any]:
+    def values(adapter: str, layer: int, field: str) -> list[float]:
+        return [
+            float(row[field])
+            for row in measurements
+            if row["adapter"] == adapter and int(row["layer"]) == layer and row.get(field) is not None
+        ]
+
     def exact(adapter: str, layer: int) -> float | None:
-        values = [row["exact_letter_mass_median"] for row in aggregates if row["adapter"] == adapter and row["layer"] == layer]
-        finite = [float(value) for value in values if value is not None]
-        return float(median(finite)) if finite else None
+        return median_or_none(values(adapter, layer, "exact_letter_mass"))
 
     def adjacent(adapter: str, layer: int) -> float | None:
-        values = [row["adjacent_letter_mass_median"] for row in aggregates if row["adapter"] == adapter and row["layer"] == layer]
-        finite = [float(value) for value in values if value is not None]
-        return float(median(finite)) if finite else None
+        return median_or_none(values(adapter, layer, "adjacent_letter_mass"))
 
     tail_exact = [exact("tail", layer) for layer in (9, 14)]
     ce_exact = [exact("ce", layer) for layer in (9, 14)]
@@ -1367,6 +1370,7 @@ def m2_decision_inputs(aggregates: list[dict[str, Any]]) -> dict[str, Any]:
             "ce_exact_l09_l14": ce_exact,
             "tail_adjacent_l09_l14": tail_adjacent,
             "ce_adjacent_l09_l14": ce_adjacent,
+            "measurement_counts_l09_l14": [len(values("tail", layer, "exact_letter_mass")) for layer in (9, 14)],
             "relative_exact_mass_loss": relative_loss,
             "adjacent_mass_shift": adjacent_shift,
             "fires": bool(relative_loss is not None and relative_loss >= 0.15 and adjacent_shift is not None and adjacent_shift > 0),
@@ -1452,7 +1456,7 @@ def run_m2_attention(
     if callable(set_attention):
         set_attention(previous_attention_implementation)
     aggregates = summarize_attention(measurements)
-    decisions = m2_decision_inputs(aggregates)
+    decisions = m2_decision_inputs(measurements)
     document = {
         "schema": 1,
         "experiment": "M2 letter-pointer attention audit",
