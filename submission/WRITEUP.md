@@ -124,7 +124,7 @@ The keyboard still wins strict long-turn motor actions: it saves 51.47% [50.91, 
 
 ### Memory and corrections
 
-Private memory is prompt evidence supplied by the user; it does not change model weights. On 100 synthetic name rows, exact@3 rose from 7% without memory to 54% with memory under the 32-draw constrained sampled decoder. On 50 intrusion controls, no control fell out of the top three when memory was added. These rows are narrow and synthetic, but they show that useful personalization does not require deep search.
+Private memory is prompt evidence supplied by the user; it does not change model weights. On 100 synthetic name rows, exact@3 rose from 7% without memory to 54% with memory under the 32-draw constrained sampled decoder. On 50 control rows that need no remembered name, top-three success went from 26 to 29 when memory was added: 4 controls gained and 1 lost its correct answer (row tm2d-000008-t05-clean), so memory can displace a correct guess. These rows are narrow and synthetic, but they show that useful personalization does not require deep search.
 
 The correction loop treats accepted words as locked and changes only the disputed part. In exact-search correction tests, final success was 44 of 50 AAC dialogue rows after a 36-of-50 first screen and 40 of 50 development rows after a 22-of-50 first screen, using at most two correction searches. The measured runs had zero regressions, zero locked-word violations and zero typed-letter violations. The user model is simulated and the panels are small.
 
