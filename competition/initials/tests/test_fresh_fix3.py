@@ -228,6 +228,7 @@ class AttemptStateTest(unittest.TestCase):
                 marker = modal_serve.read_fresh_generation_attempt()
                 self.assertTrue(marker["input_accessed"])
                 self.assertFalse(marker["generation_started"])
+                self.assertIn("acquired_utc_time", marker)
                 self.assertIn("input_accessed_utc_time", marker)
                 self.assertNotIn("started_utc_time", marker)
                 modal_serve.update_fresh_generation_attempt("run", "started")

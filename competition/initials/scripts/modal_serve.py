@@ -815,6 +815,7 @@ def acquire_fresh_generation_attempt(run_name: str, commit: str, digest: str, se
         "image_digest": digest,
         "fresh_seal_sha256": seal_sha256,
         "utc_time": now,
+        "acquired_utc_time": now,
         "state": "acquired_before_generation",
         "input_accessed": False,
         "generation_started": False,
