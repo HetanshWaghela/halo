@@ -4,6 +4,7 @@ import json
 import sys
 import time
 from pathlib import Path
+from unittest import mock
 
 import pytest
 import yaml
@@ -218,6 +219,57 @@ def test_checkpoint_completeness_requires_config_and_weights(tmp_path):
     assert not modal_weighted_train.checkpoint_complete(checkpoint)
     (checkpoint / "adapter_model.safetensors").write_bytes(b"x")
     assert modal_weighted_train.checkpoint_complete(checkpoint)
+
+
+def training_launch_kwargs(**overrides):
+    values = {
+        "mode": "train",
+        "run_name": "unit-test-run",
+        "data_path": "/mnt/halo/stage3/proposed.jsonl",
+        "data_sha256": "a" * 64,
+        "expected_content_sha256": "b" * 64,
+        "expected_adapter_config_sha256": "c" * 64,
+        "expected_adapter_weight_sha256": "d" * 64,
+    }
+    values.update(overrides)
+    return values
+
+
+def test_checkout_guard_refuses_dirty_tree_without_the_explicit_override():
+    with (
+        mock.patch.object(modal_weighted_train.modal_app, "repo_is_dirty", return_value=True),
+        pytest.raises(ValueError, match="clean committed checkout"),
+    ):
+        modal_weighted_train.check_launch_checkout(False)
+
+
+def test_entrypoint_refuses_a_dirty_checkout_before_resolving_or_spawning():
+    with (
+        mock.patch.object(modal_weighted_train.modal_app, "repo_commit", return_value="commit"),
+        mock.patch.object(modal_weighted_train.modal_app, "repo_is_dirty", return_value=True),
+        mock.patch.object(modal_weighted_train.modal_app, "image_digest") as digest,
+        mock.patch.object(modal_weighted_train.modal_serve, "spawn_capped_function") as spawn,
+        pytest.raises(ValueError, match="clean committed checkout"),
+    ):
+        modal_weighted_train.main.info.raw_f(**training_launch_kwargs())
+    digest.assert_not_called()
+    spawn.assert_not_called()
+
+
+def test_entrypoint_allow_dirty_is_logged_and_carried_into_the_run_receipt(capsys):
+    receipt = {"data": {"rows": 1}, "checkpoints": {"published": [{}]}, "billed_seconds": 1}
+    with (
+        mock.patch.object(modal_weighted_train.modal_app, "repo_commit", return_value="commit"),
+        mock.patch.object(modal_weighted_train.modal_app, "repo_is_dirty", return_value=True),
+        mock.patch.object(modal_weighted_train.modal_app, "image_digest", return_value="digest"),
+        mock.patch.object(modal_weighted_train.modal_serve, "spawn_capped_function", return_value=object()) as spawn,
+        mock.patch.object(modal_weighted_train.modal_serve, "wait_for_detached_call", return_value=receipt),
+        mock.patch.object(modal_weighted_train.modal_serve, "require_detached_receipt", return_value=receipt),
+    ):
+        modal_weighted_train.main.info.raw_f(**training_launch_kwargs(allow_dirty=True))
+    assert "--allow-dirty" in capsys.readouterr().out
+    assert spawn.call_args.kwargs["allow_dirty"] is True
+    assert spawn.call_args.kwargs["dirty_checkout"] is True
 
 
 def test_entrypoint_uses_initial_adapter_route_detached_caps_and_required_pins():
