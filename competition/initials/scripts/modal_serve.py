@@ -1792,7 +1792,7 @@ def validate_no_nominee_fresh_grid(entries: list[dict[str, Any]]) -> None:
             or (spec.get("adapter") is not None) != required["adapter"]
         ):
             raise ValueError(f"--no-nominee grid entry {index} does not match the pinned {role} system")
-        if role == "tail" and Path(spec["adapter"]) != PINNED_FRESH_ADAPTER:
+        if role == "tail" and Path(spec["adapter"]) != PINNED_FRESH_ADAPTER.resolve():
             raise ValueError("--no-nominee grid tail entry does not use the pinned adapter")
         if entry.get("panels") != ["fresh-main", "fresh-authorship"]:
             raise ValueError("--no-nominee grid entries must run fresh-main and fresh-authorship in that order")
@@ -1917,7 +1917,7 @@ def fresh_grid_has_candidate(entries: list[dict[str, Any]]) -> bool:
         if entry.get("model") == CANDIDATE_GRID_MODEL or "candidate_identity" in entry:
             return True
         spec = resolve_grid_model(entry)
-        if spec.get("adapter") is not None and Path(spec["adapter"]) != PINNED_FRESH_ADAPTER:
+        if spec.get("adapter") is not None and Path(spec["adapter"]) != PINNED_FRESH_ADAPTER.resolve():
             return True
     return False
 
@@ -2911,7 +2911,7 @@ def fresh_adapter_system(spec: dict[str, Any]) -> str:
     adapter = spec.get("adapter")
     if adapter is None:
         return "base"
-    if Path(adapter) == PINNED_FRESH_ADAPTER or spec.get("tag") == "friday-instruction-tail-checkpoint-1024":
+    if Path(adapter).resolve() == PINNED_FRESH_ADAPTER.resolve() or spec.get("tag") == "friday-instruction-tail-checkpoint-1024":
         return "tail"
     return "candidate"
 
