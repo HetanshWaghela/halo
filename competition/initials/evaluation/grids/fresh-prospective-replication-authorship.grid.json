@@ -17,7 +17,7 @@
       "data-version": "v3"
     },
     {
-      "model": "/mnt/halo/stage3-ce/r10-stage3-ce-v1/checkpoint-1024",
+      "model": "candidate",
       "panels": [
         "fresh-main",
         "fresh-authorship"

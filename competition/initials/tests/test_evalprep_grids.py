@@ -7,6 +7,11 @@ from competition.initials.scripts.modal_serve import expand_grid_entries, load_g
 
 GRID_DIR = Path(__file__).resolve().parents[1] / "evaluation" / "grids"
 TAIL_MODEL = "/mnt/halo/adapters/round10/friday-instruction-tail/checkpoint-1024"
+CANDIDATE_INPUT = {
+    "run_name": "r10-winning-arm-v1",
+    "adapter_path": "/mnt/halo/stage3-ce/r10-winning-arm-v1/checkpoint-1024",
+    "adapter_sha256": "a" * 64,
+}
 U_PANELS = ["val-long-u", "val-everyday-u", "val-short-u"]
 
 
@@ -75,7 +80,9 @@ class EvalPrepGridsTest(unittest.TestCase):
         self.assertLess(both["expected_cost_usd_range"][1], both["cap_cost_usd"])
 
     def test_fresh_prospective_grid_shape_and_cost_guards(self):
-        entries = expand_grid_entries(load_grid(GRID_DIR / "fresh-prospective-replication-authorship.grid.json"))
+        entries = expand_grid_entries(
+            load_grid(GRID_DIR / "fresh-prospective-replication-authorship.grid.json", candidate=CANDIDATE_INPUT)
+        )
         self.assertEqual(12, len(entries))
         self.assertEqual(["fresh-main", "fresh-authorship"], entries[0]["panels"])
         self.assertEqual([42, 17, 73], [entry["seed"] for entry in entries[:3]])
@@ -88,6 +95,12 @@ class EvalPrepGridsTest(unittest.TestCase):
         self.assertTrue(all(entry["options"]["rank"] == "seqlogprob" for entry in by_decode["filter"]))
         self.assertTrue(all(entry["options"]["rank"] == "freq" for entry in by_decode["regex"]))
         self.assertTrue(all(entry["options"]["draws"] == 128 for entry in entries))
+        self.assertEqual(CANDIDATE_INPUT["adapter_path"], entries[3]["model"])
+        self.assertEqual(CANDIDATE_INPUT, entries[3]["candidate_identity"])
+        self.assertTrue(entries[3]["output_tag"].startswith("r10-winning-arm-v1-"))
+        grid_text = (GRID_DIR / "fresh-prospective-replication-authorship.grid.json").read_text(encoding="utf-8")
+        self.assertIn('"model": "candidate"', grid_text)
+        self.assertNotIn("r10-stage3-ce-v1", grid_text)
         cost_text = (GRID_DIR / "fresh-prospective-replication-authorship.cost.json").read_text(encoding="utf-8")
         document = json.loads(cost_text)
         self.assertEqual("prepared_not_launched", document["status"])
@@ -96,6 +109,9 @@ class EvalPrepGridsTest(unittest.TestCase):
         self.assertEqual(5.93, document["worst_case_cost_usd"])
         self.assertIn("--mode grid", document["launch_line"])
         self.assertIn("--hard-cap-minutes 75", document["launch_line"])
+        self.assertIn('--candidate-run-name "$CANDIDATE_RUN_NAME"', document["launch_line"])
+        self.assertIn('--candidate-adapter-path "$CANDIDATE_ADAPTER_PATH"', document["launch_line"])
+        self.assertIn('--candidate-adapter-sha256 "$CANDIDATE_ADAPTER_SHA256"', document["launch_line"])
         self.assertIn("prepare_prospective_inputs", " ".join(document["preconditions"]))
         self.assertIn("/Users/Hetansh/halo-comp/research-r10/eval-prep/repo", document["launch_line"])
         self.assertNotIn("/fresh-fix/repo", cost_text)
@@ -105,6 +121,7 @@ class EvalPrepGridsTest(unittest.TestCase):
         self.assertIn("competition/initials or submission/fresh", " ".join(document["preconditions"]))
         smoke = document["smoke_only_rehearsal"]
         self.assertIn("--mode smoke-only", smoke["launch_line"])
+        self.assertIn('--candidate-run-name "$CANDIDATE_RUN_NAME"', smoke["launch_line"])
         self.assertIn("/Users/Hetansh/halo-comp/research-r10/eval-prep/repo", smoke["launch_line"])
         self.assertEqual(15, smoke["hard_cap_minutes"])
         self.assertEqual(23, smoke["modal_timeout_minutes"])
@@ -121,9 +138,15 @@ class EvalPrepGridsTest(unittest.TestCase):
             "7e8c17b0174984f89546de06d92321bf6c29f2ef606317065b1d6a0250cd8560",
             document["adapter_pin"]["adapter_model_sha256"],
         )
+        self.assertEqual("$CANDIDATE_RUN_NAME", document["candidate_adapter"]["run_name"])
+        self.assertEqual("$CANDIDATE_ADAPTER_PATH", document["candidate_adapter"]["path"])
+        self.assertEqual("$CANDIDATE_ADAPTER_SHA256", document["candidate_adapter"]["adapter_model_sha256"])
+        self.assertEqual("CANDIDATE_RUN_NAME", document["candidate_inputs"]["candidate_run_name"]["shell_variable"])
+        self.assertEqual("CANDIDATE_ADAPTER_PATH", document["candidate_inputs"]["candidate_adapter_path"]["shell_variable"])
         self.assertEqual(
-            "/mnt/halo/stage3-ce/r10-stage3-ce-v1/checkpoint-1024", document["candidate_adapter"]["path"]
+            "CANDIDATE_ADAPTER_SHA256", document["candidate_inputs"]["candidate_adapter_sha256"]["shell_variable"]
         )
+        self.assertNotIn("r10-stage3-ce-v1", cost_text)
         self.assertIn("not part of the one-shot fresh job", document["excluded_diagnostics"]["memory_privacy"])
 
     def test_base_cost_file_has_exact_public_commands_and_capped_launch_line(self):

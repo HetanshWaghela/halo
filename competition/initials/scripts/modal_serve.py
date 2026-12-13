@@ -158,6 +158,7 @@ EXACT_METRICS = ("exact_words@1", "exact_words@3", "exact_words@5")
 PROCESSED_CACHE_ROOT = VOLUME_ROOT / "processed-cache"
 VLLM_CACHE_VOLUME = VOLUME_ROOT / "vllm-cache"
 REPEAT_SEEDS = (42, 17, 73)
+CANDIDATE_GRID_MODEL = "candidate"
 PINNED_FRESH_ADAPTER = Path("/mnt/halo/adapters/round10/friday-instruction-tail/checkpoint-1024")
 PINNED_FRESH_ADAPTER_SHA256 = {
     "adapter_config.json": "d2c239523cb0ab5078e6471693dacc006b721c01f434493d7e1fa30c49557410",
@@ -647,7 +648,7 @@ def parse_grid_entry(value: Any, index: int) -> dict[str, Any]:
     }
 
 
-def parse_grid_document(document: Any) -> list[dict[str, Any]]:
+def parse_grid_document(document: Any, candidate: dict[str, str] | None = None) -> list[dict[str, Any]]:
     if not isinstance(document, dict):
         raise ValueError("grid file must contain a JSON object")
     unknown = sorted(set(document) - {"schema", "runs"})
@@ -659,16 +660,17 @@ def parse_grid_document(document: Any) -> list[dict[str, Any]]:
     if not isinstance(runs, list) or not runs:
         raise ValueError("grid file needs a non-empty runs list")
     entries = [parse_grid_entry(value, index + 1) for index, value in enumerate(runs)]
+    entries = bind_candidate_adapter(entries, candidate)
     expand_grid_entries(entries)
     return entries
 
 
-def load_grid(path: Path) -> list[dict[str, Any]]:
+def load_grid(path: Path, candidate: dict[str, str] | None = None) -> list[dict[str, Any]]:
     try:
         document = json.loads(path.read_text(encoding="utf-8"))
     except json.JSONDecodeError as error:
         raise ValueError(f"grid file is not valid JSON: {path}: {error}") from error
-    return parse_grid_document(document)
+    return parse_grid_document(document, candidate=candidate)
 
 
 def expand_grid_entries(entries: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -676,7 +678,7 @@ def expand_grid_entries(entries: list[dict[str, Any]]) -> list[dict[str, Any]]:
     seen_tags = {}
     for entry_index, entry in enumerate(entries, 1):
         options = validate_evaluation_options(EvaluationOptions(**entry["options"]))
-        spec = resolve_model(entry["model"])
+        spec = resolve_grid_model(entry)
         override = entry.get("data_version")
         data_version = data_version_for_spec(
             spec,
@@ -715,7 +717,7 @@ def grid_adapters(expanded: list[dict[str, Any]]) -> tuple[list[tuple[str, Path]
     seen_paths = set()
     max_rank = 64
     for entry in expanded:
-        spec = resolve_model(entry["model"])
+        spec = resolve_grid_model(entry)
         if spec["adapter"] is None or spec["adapter"] in seen_paths:
             continue
         seen_paths.add(spec["adapter"])
@@ -822,6 +824,86 @@ def resolve_model(value: str) -> dict[str, Any]:
         "served_model": model_tag(adapter),
         "adapter": adapter,
         "spec": value,
+    }
+
+
+def resolve_grid_model(entry: dict[str, Any]) -> dict[str, Any]:
+    spec = resolve_model(entry["model"])
+    identity = entry.get("candidate_identity")
+    if identity is None:
+        return spec
+    tag = clean_name(str(identity["run_name"]), "candidate run name")
+    return {**spec, "tag": tag, "served_model": tag}
+
+
+def candidate_adapter_input(run_name: str, adapter_path: str, adapter_sha256: str) -> dict[str, str] | None:
+    supplied = [bool(run_name), bool(adapter_path), bool(adapter_sha256)]
+    if not any(supplied):
+        return None
+    if not all(supplied):
+        raise ValueError(
+            "--candidate-run-name, --candidate-adapter-path and --candidate-adapter-sha256 must be supplied together"
+        )
+    if not re.fullmatch(r"[0-9a-fA-F]{64}", adapter_sha256):
+        raise ValueError("--candidate-adapter-sha256 must be 64 hexadecimal characters")
+    return {
+        "run_name": clean_name(run_name, "candidate run name"),
+        "adapter_path": str(volume_path(adapter_path)),
+        "adapter_sha256": adapter_sha256.lower(),
+    }
+
+
+def bind_candidate_adapter(
+    entries: list[dict[str, Any]], candidate: dict[str, str] | None = None
+) -> list[dict[str, Any]]:
+    uses_candidate = any(entry.get("model") == CANDIDATE_GRID_MODEL for entry in entries)
+    if not uses_candidate:
+        if candidate is not None:
+            raise ValueError("candidate adapter inputs were supplied, but the grid has no candidate model")
+        return entries
+    if candidate is None:
+        raise ValueError(
+            "grid model 'candidate' requires --candidate-run-name, --candidate-adapter-path and "
+            "--candidate-adapter-sha256"
+        )
+    bound = []
+    for entry in entries:
+        copied = dict(entry)
+        if copied.get("model") == CANDIDATE_GRID_MODEL:
+            copied["model"] = candidate["adapter_path"]
+            copied["candidate_identity"] = dict(candidate)
+        bound.append(copied)
+    return bound
+
+
+def candidate_identity(entries: list[dict[str, Any]]) -> dict[str, str] | None:
+    identities = [dict(entry["candidate_identity"]) for entry in entries if "candidate_identity" in entry]
+    if not identities:
+        return None
+    first = identities[0]
+    if any(identity != first for identity in identities[1:]):
+        raise ValueError("grid entries carry inconsistent candidate adapter identities")
+    return first
+
+
+def verify_candidate_adapter_file(entries: list[dict[str, Any]]) -> dict[str, Any] | None:
+    if any(entry.get("model") == CANDIDATE_GRID_MODEL for entry in entries):
+        raise ValueError("candidate adapter inputs were not bound before launch")
+    identity = candidate_identity(entries)
+    if identity is None:
+        return None
+    adapter = volume_path(identity["adapter_path"])
+    weights = adapter / "adapter_model.safetensors"
+    if not weights.is_file():
+        raise FileNotFoundError(f"candidate adapter weight file is missing: {weights}")
+    actual = sha256_file(weights)
+    if actual != identity["adapter_sha256"]:
+        raise ValueError(f"candidate adapter hash mismatch for {weights}")
+    return {
+        "run_name": identity["run_name"],
+        "path": str(adapter),
+        "rank": adapter_rank(adapter),
+        "files": {"adapter_model.safetensors": {"path": str(weights), "sha256": actual}},
     }
 
 
@@ -1461,8 +1543,10 @@ def verify_fresh_launch_preconditions(root: Path) -> dict[str, Any]:
     return manifest
 
 
-def prepare_grid_launch(grid_path: Path, root: Path) -> tuple[list[dict[str, Any]], dict[str, Any] | None]:
-    entries = load_grid(grid_path)
+def prepare_grid_launch(
+    grid_path: Path, root: Path, candidate: dict[str, str] | None = None
+) -> tuple[list[dict[str, Any]], dict[str, Any] | None]:
+    entries = load_grid(grid_path, candidate=candidate)
     validate_fresh_adapter_pin(entries)
     fresh_manifest = verify_fresh_launch_preconditions(root) if grid_has_fresh_panels(entries) else None
     return entries, fresh_manifest
@@ -2293,7 +2377,7 @@ def select_fresh_smoke_entries(expanded: list[dict[str, Any]]) -> dict[str, dict
     selected: dict[str, dict[str, Any]] = {}
     for entry in expanded:
         options = EvaluationOptions(**entry["options"])
-        spec = resolve_model(entry["model"])
+        spec = resolve_grid_model(entry)
         key = ""
         if (
             options.decode == "filter"
@@ -2464,7 +2548,7 @@ def run_fresh_smoke_generation(
     deadline: float | None = None,
 ) -> dict[str, Any]:
     options = validate_evaluation_options(EvaluationOptions(**entry["options"]))
-    spec = resolve_model(entry["model"])
+    spec = resolve_grid_model(entry)
     row_specs = fresh_smoke_row_specs(options.decode)
     panel = write_fresh_smoke_panel(smoke_dir, key, row_specs)
     output_dir = smoke_dir / key / "output"
@@ -2561,7 +2645,7 @@ def run_fresh_smoke_gate(
     for key in tuple(key for key in FRESH_SMOKE_SYSTEMS if key.endswith("filter-seqlogprob")):
         reject_evaluation_deadline_passed(deadline, f"fresh smoke teacher-forced scoring {key}")
         entry = selected[key]
-        spec = resolve_model(entry["model"])
+        spec = resolve_grid_model(entry)
         output_dir = smoke_dir / key / "teacher-forced"
         summary = score_file(
             teacher_input,
@@ -2605,7 +2689,7 @@ def run_grid_entries(
         position = int(entry["position"])
         reject_evaluation_deadline_passed(deadline, f"grid entry {position}")
         entry_start = time.monotonic()
-        spec = resolve_model(entry["model"])
+        spec = resolve_grid_model(entry)
         options = EvaluationOptions(**entry["options"])
         data_version = validate_data_version(str(entry.get("data_version", "v1")))
         output_dir = grid_root / entry["output_tag"]
@@ -2717,7 +2801,7 @@ def run_fresh_auxiliary_outputs(
         if "fresh-authorship" not in entry["panels"]:
             continue
         reject_evaluation_deadline_passed(deadline, "fresh auxiliary diagnostics")
-        spec = resolve_model(entry["model"])
+        spec = resolve_grid_model(entry)
         options = EvaluationOptions(**entry["options"])
         system = fresh_generation_system(spec, options)
         scoring_key = (spec["served_model"], options.prompt_variant)
@@ -2848,7 +2932,7 @@ def validate_beam_smoke_entry(expanded: list[dict[str, Any]]) -> dict[str, Any]:
         raise ValueError("beam smoke grid must expand to exactly one entry")
     entry = expanded[0]
     options = EvaluationOptions(**entry["options"])
-    spec = resolve_model(entry["model"])
+    spec = resolve_grid_model(entry)
     if spec.get("adapter") is None:
         raise ValueError("beam smoke requires a real adapter, not the base model")
     if entry["panels"] != ["dev"] or entry["general"]:
@@ -3645,6 +3729,12 @@ def evaluate_grid(
     if grid_has_fresh_panels(entries):
         adapter_pin = verify_pinned_fresh_adapter_files()
         print(f"fresh_adapter_pin=verified path={adapter_pin['path']}", flush=True)
+    candidate_pin = verify_candidate_adapter_file(entries)
+    if candidate_pin is not None:
+        if adapter_pin is None:
+            adapter_pin = {}
+        adapter_pin["candidate"] = candidate_pin
+        print(f"candidate_adapter_pin=verified run={candidate_pin['run_name']} path={candidate_pin['path']}", flush=True)
     expanded = expand_grid_entries(entries)
     beam_entries = [entry for entry in expanded if str(entry["options"].get("decode")) == "beam"]
     server_entries = [entry for entry in expanded if str(entry["options"].get("decode")) != "beam"]
@@ -3803,6 +3893,9 @@ def evaluate_fresh_smoke_only(
     try:
         validate_fresh_adapter_pin(entries)
         adapter_pin = verify_pinned_fresh_adapter_files()
+        candidate_pin = verify_candidate_adapter_file(entries)
+        if candidate_pin is not None:
+            adapter_pin["candidate"] = candidate_pin
         expanded = expand_grid_entries(entries)
         server_entries = [entry for entry in expanded if str(entry["options"].get("decode")) != "beam"]
         if len(server_entries) != len(expanded) or not server_entries:
@@ -4294,9 +4387,13 @@ def main(
     grid: str = "",
     cost_grid: str = "",
     hard_cap_minutes: float = 0.0,
+    candidate_run_name: str = "",
+    candidate_adapter_path: str = "",
+    candidate_adapter_sha256: str = "",
 ) -> None:
     commit = repo_commit()
     digest = image_digest()
+    candidate = candidate_adapter_input(candidate_run_name, candidate_adapter_path, candidate_adapter_sha256)
     if mode == "preflight":
         raise SystemExit(preflight_serve.remote(recipe, commit, digest))
     if mode == "eval":
@@ -4322,7 +4419,7 @@ def main(
     if mode == "grid":
         if not grid:
             raise ValueError("--grid is required in grid mode")
-        entries, fresh_manifest = prepare_grid_launch(Path(grid), REPO_ROOT)
+        entries, fresh_manifest = prepare_grid_launch(Path(grid), REPO_ROOT, candidate=candidate)
         call = spawn_capped_function(
             evaluate_grid,
             "grid",
@@ -4345,7 +4442,7 @@ def main(
             raise ValueError("--grid is required in smoke-only mode")
         verify_launch_checkout_contains_required_fix(REPO_ROOT)
         verify_fresh_tree_tracked_clean(REPO_ROOT)
-        entries = load_grid(Path(grid))
+        entries = load_grid(Path(grid), candidate=candidate)
         validate_fresh_adapter_pin(entries)
         call = spawn_capped_function(
             evaluate_fresh_smoke_only,
