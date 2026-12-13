@@ -3054,7 +3054,7 @@ class FreshSmokeGateTest(unittest.TestCase):
             self.assertEqual(1, document["exit_code"])
             self.assertEqual("failed", document["status"])
             self.assertEqual("fresh_smoke_failed", document["failure"]["reason"])
-            self.assertFalse(document["failure"]["fresh_input_opened"])
+            self.assertTrue(document["failure"]["fresh_input_opened"])
             self.assertFalse(document["failure"]["fresh_generation_started"])
             self.assertTrue((root / "grid-smoke-failed.json").is_file())
             self.assertTrue((root / "grid-summary.json").is_file())

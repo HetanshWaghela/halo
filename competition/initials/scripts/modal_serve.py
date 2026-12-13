@@ -172,7 +172,7 @@ PINNED_FRESH_ADAPTER_SHA256 = {
     "adapter_model.safetensors": "7e8c17b0174984f89546de06d92321bf6c29f2ef606317065b1d6a0250cd8560",
 }
 ADAPTER_WEIGHT_NAMES = ("adapter_model.safetensors", "adapter_model.bin")
-REQUIRED_FRESH_FIX_COMMIT = "9113e4a1e940f32e6ac7edb14ddae56952cec423"
+REQUIRED_FRESH_FIX_COMMIT = "e4206805d5dea7cfc62fdd308981f117919cc7e4"
 FRESH_LAUNCH_CLEAN_PATHS = ("competition/initials", "submission/fresh")
 PINNED_FRESH_TAIL_FILE = Path("/mnt/halo/instruction-tail/friday-instruction-tail/tail.jsonl")
 PINNED_FRESH_TRAINING_EXPOSURE_SHA256 = {
@@ -789,6 +789,44 @@ class FreshGenerationAttemptRefused(RuntimeError):
     pass
 
 
+FRESH_ATTEMPT_CLAIMS_DICT_NAME = "initials-fresh-attempt-claims"
+
+
+def fresh_generation_attempt_claim_key(seal_sha256: str) -> str:
+    return f"fresh-real-generation:{seal_sha256}"
+
+
+def fresh_generation_attempt_claim_store() -> Any:
+    return modal.Dict.from_name(FRESH_ATTEMPT_CLAIMS_DICT_NAME, create_if_missing=True)
+
+
+def claim_fresh_generation_attempt(
+    run_name: str,
+    commit: str,
+    digest: str,
+    seal_sha256: str,
+    claim_store: Any = None,
+) -> dict[str, Any]:
+    """Conditionally claim the single real fresh-generation attempt server-side."""
+    now = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+    claim = {
+        "schema": 1,
+        "kind": "fresh-real-generation-claim",
+        "run_name": run_name,
+        "commit": commit,
+        "image_digest": digest,
+        "fresh_seal_sha256": seal_sha256,
+        "utc_time": now,
+    }
+    store = fresh_generation_attempt_claim_store() if claim_store is None else claim_store
+    key = fresh_generation_attempt_claim_key(seal_sha256)
+    if not store.put(key, claim, skip_if_exists=True):
+        raise FreshGenerationAttemptRefused(
+            "the server-side fresh real-generation claim already exists for this seal; refusing another real pass"
+        )
+    return claim
+
+
 def fresh_generation_attempt_marker_path() -> Path:
     return RESULTS_ROOT / "fresh-real-generation-attempt.json"
 
@@ -819,6 +857,7 @@ def acquire_fresh_generation_attempt(run_name: str, commit: str, digest: str, se
         "state": "acquired_before_generation",
         "input_accessed": False,
         "generation_started": False,
+        "attempt_spent": True,
     }
     RESULTS_ROOT.mkdir(parents=True, exist_ok=True)
     try:
@@ -843,6 +882,9 @@ def update_fresh_generation_attempt(run_name: str, state: str, **fields: Any) ->
     if document.get("state") in {"completed", "failed"}:
         raise FreshGenerationAttemptRefused("the durable fresh attempt marker is already terminal")
     now = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+    if document.get("input_accessed") is True and fields.get("input_accessed") is False:
+        fields = dict(fields)
+        fields["input_accessed"] = True
     document.update(fields)
     document["state"] = state
     document[f"{state}_utc_time"] = now
@@ -3913,6 +3955,7 @@ def write_grid_run_outputs(
     adapter_pin: dict[str, Any] | None = None,
     failure: dict[str, Any] | None = None,
     fresh_reporting: dict[str, Any] | None = None,
+    attempt_spent: bool = False,
 ) -> dict[str, Any]:
     entry_times.sort(key=lambda entry: int(entry["position"]))
     billed = math.ceil(time.time() - start)
@@ -3932,6 +3975,8 @@ def write_grid_run_outputs(
         "exit_code": exit_code,
         "status": "stopped" if stopped is not None else "failed" if exit_code else "ok",
     }
+    if attempt_spent:
+        document["attempt_spent"] = True
     if auxiliary is not None and auxiliary.get("enabled"):
         document["auxiliary"] = {
             "ok": bool(auxiliary.get("ok")),
@@ -4294,6 +4339,7 @@ def evaluate_grid(
     fresh_manifest: dict[str, Any] | None = None,
     no_nominee: bool = False,
     fresh_seal_pin: bool = False,
+    attempt_claims: Any = None,
 ) -> dict[str, Any]:
     start = time.time()
     monotonic_start = time.monotonic()
@@ -4337,10 +4383,18 @@ def evaluate_grid(
     fresh_training_selection = None
     strict_fresh = no_nominee and grid_has_fresh_panels(entries)
     attempt_acquired = False
+    input_preflight_completed = False
     try:
         try:
             if strict_fresh:
                 try:
+                    claim_fresh_generation_attempt(
+                        run_name,
+                        commit,
+                        digest,
+                        EXPECTED_FRESH_SEAL_SHA256,
+                        claim_store=attempt_claims,
+                    )
                     acquire_fresh_generation_attempt(run_name, commit, digest, EXPECTED_FRESH_SEAL_SHA256)
                     attempt_acquired = True
                     volume.commit()
@@ -4354,6 +4408,7 @@ def evaluate_grid(
                         "elapsed_seconds": time.monotonic() - monotonic_start,
                         "fresh_input_opened": False,
                         "fresh_generation_started": False,
+                        "attempt_spent": True,
                         "completed_entries": len(entry_times),
                         "completed_entry_tags": [str(entry["tag"]) for entry in entry_times],
                         "marker": "grid-attempt-refused.json",
@@ -4371,6 +4426,7 @@ def evaluate_grid(
                         adapter_pin=adapter_pin,
                         failure=failure,
                         fresh_reporting=fresh_reporting,
+                        attempt_spent=True,
                     )
                     print(f"modal_billed_seconds={document['billed_seconds']}", flush=True)
                     return document
@@ -4405,6 +4461,7 @@ def evaluate_grid(
                                 candidate_pin,
                                 strict_sealed_shape=strict_sealed_shape,
                             )
+                            input_preflight_completed = True
                             fresh_training_selection = fresh_grid_training_selection(entries, processed_dirs["v3"], "v3")
                             write_json(grid_root / "fresh-input-preflight.json", preflight)
                             if strict_fresh and attempt_acquired:
@@ -4431,8 +4488,9 @@ def evaluate_grid(
                             "commit": commit,
                             "image_digest": digest,
                             "elapsed_seconds": time.monotonic() - monotonic_start,
-                            "fresh_input_opened": preflight_stage != "fresh_smoke",
+                            "fresh_input_opened": input_preflight_completed,
                             "fresh_generation_started": False,
+                            "attempt_spent": strict_fresh,
                             "completed_entries": len(entry_times),
                             "completed_entry_tags": [str(entry["tag"]) for entry in entry_times],
                             "marker": "grid-smoke-failed.json"
@@ -4444,8 +4502,9 @@ def evaluate_grid(
                                 run_name,
                                 "failed",
                                 failure_reason=str(failure["reason"]),
-                                input_accessed=bool(failure["fresh_input_opened"]),
+                                input_accessed=input_preflight_completed,
                                 generation_started=False,
+                                attempt_spent=True,
                             )
                             volume.commit()
                         document = write_grid_run_outputs(
@@ -4461,6 +4520,7 @@ def evaluate_grid(
                             adapter_pin=adapter_pin,
                             failure=failure,
                             fresh_reporting=fresh_reporting,
+                            attempt_spent=strict_fresh,
                         )
                         print(f"modal_billed_seconds={document['billed_seconds']}", flush=True)
                         return document
@@ -4502,6 +4562,7 @@ def evaluate_grid(
                 "image_digest": digest,
                 "hard_cap_minutes": float(hard_cap_minutes),
                 "elapsed_seconds": time.monotonic() - monotonic_start,
+                "attempt_spent": strict_fresh,
                 "completed_entries": len(entry_times),
                 "completed_entry_tags": [str(entry["tag"]) for entry in entry_times],
                 "marker": "grid-stopped.json",
@@ -4519,6 +4580,7 @@ def evaluate_grid(
             auxiliary=auxiliary,
             adapter_pin=adapter_pin,
             fresh_reporting=fresh_reporting,
+            attempt_spent=strict_fresh,
         )
         if strict_fresh and attempt_acquired:
             terminal_state = "completed" if document.get("status") == "ok" and int(document.get("exit_code", 1)) == 0 else "failed"
@@ -4530,6 +4592,7 @@ def evaluate_grid(
                 completed_entries=len(entry_times),
                 failed_entries=list(document.get("failed_entries", [])),
                 stopped_reason=str((stopped or {}).get("reason") or ""),
+                attempt_spent=True,
             )
             volume.commit()
         print(f"modal_billed_seconds={document['billed_seconds']}", flush=True)
@@ -4544,6 +4607,7 @@ def evaluate_grid(
                         "failed",
                         failure_reason="uncertain_process_exit",
                         uncertain_exit=True,
+                        attempt_spent=True,
                     )
             except Exception as error:  # noqa: BLE001 - never mask the evaluation result while closing the volume
                 print(f"fresh_attempt_state_close_failed={error!r}", flush=True)

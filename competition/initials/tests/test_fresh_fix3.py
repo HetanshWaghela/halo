@@ -308,6 +308,7 @@ class AttemptStateTest(unittest.TestCase):
                 fresh_manifest={"sealed": True},
                 no_nominee=True,
                 fresh_seal_pin=True,
+                attempt_claims=mock.Mock(),
             )
         marker = json.loads((results / "fresh-real-generation-attempt.json").read_text(encoding="utf-8"))
         return document, marker, observed

@@ -175,6 +175,7 @@ class AttemptMarkerTest(unittest.TestCase):
                         fresh_manifest={"sealed": True},
                         no_nominee=True,
                         fresh_seal_pin=True,
+                        attempt_claims=mock.Mock(),
                     )
             run_entries.assert_not_called()
             self.assertEqual("failed", document["status"])
