@@ -7,7 +7,7 @@ usage: bash submission/pin_publication.sh \
   --dataset-repo OWNER/NAME --dataset-revision HEX40 \
   --adapter-repo OWNER/NAME --adapter-revision HEX40 \
   --evidence-repo OWNER/NAME --evidence-revision HEX40 \
-  [--writeup-url URL] [--post-url URL] [--trajectory-url URL]
+  [--writeup-url URL] [--post-url URL] [--trajectory-url URL | --no-trajectories]
   [--ack-handle HANDLE] [--ack-date YYYY-MM-DD] [--agents-inline YAML]
   [--final-review]
 
@@ -30,6 +30,7 @@ EVIDENCE_REVISION=""
 WRITEUP_URL=""
 POST_URL=""
 TRAJECTORY_URL=""
+NO_TRAJECTORIES=0
 ACK_HANDLE=""
 ACK_DATE=""
 AGENTS_INLINE=""
@@ -47,6 +48,7 @@ while [ "$#" -gt 0 ]; do
     --writeup-url) WRITEUP_URL=$2; shift 2 ;;
     --post-url) POST_URL=$2; shift 2 ;;
     --trajectory-url) TRAJECTORY_URL=$2; shift 2 ;;
+    --no-trajectories) NO_TRAJECTORIES=1; shift ;;
     --ack-handle) ACK_HANDLE=$2; shift 2 ;;
     --ack-date) ACK_DATE=$2; shift 2 ;;
     --agents-inline) AGENTS_INLINE=$2; shift 2 ;;
@@ -66,6 +68,7 @@ export PIN_EVIDENCE_REVISION=$EVIDENCE_REVISION
 export PIN_WRITEUP_URL=$WRITEUP_URL
 export PIN_POST_URL=$POST_URL
 export PIN_TRAJECTORY_URL=$TRAJECTORY_URL
+export PIN_NO_TRAJECTORIES=$NO_TRAJECTORIES
 export PIN_ACK_HANDLE=$ACK_HANDLE
 export PIN_ACK_DATE=$ACK_DATE
 export PIN_AGENTS_INLINE=$AGENTS_INLINE
@@ -161,6 +164,14 @@ for label, pairs in replacements.items():
             raise SystemExit(f"{paths[label]} does not contain required substitution text: {old}")
         text = text.replace(old, new)
     texts[label] = text
+
+if os.environ["PIN_NO_TRAJECTORIES"] == "1":
+    if os.environ["PIN_TRAJECTORY_URL"]:
+        raise SystemExit("--no-trajectories cannot be combined with --trajectory-url")
+    marker = 'trajectories: ["__PUBLICATION_TRAJECTORY_URL__"]'
+    if marker not in texts["manifest"]:
+        raise SystemExit("competition/submission.yaml does not contain the trajectory substitution entry")
+    texts["manifest"] = texts["manifest"].replace(marker, "trajectories: []", 1)
 
 ack_handle = os.environ["PIN_ACK_HANDLE"]
 ack_date = os.environ["PIN_ACK_DATE"]
