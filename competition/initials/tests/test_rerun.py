@@ -172,6 +172,13 @@ class CleanRerunTest(unittest.TestCase):
         self.assertIn("not a branch or tag", reproduce_text)
         self.assertIn("^[0-9a-f]{40}$", reproduce_text)
         self.assertIn("PYTHON_BIN=${PYTHON_BIN:-python3}", reproduce_text)
+        self.assertIn("STAGE3_ENABLED=${INITIALS_STAGE3:-0}", reproduce_text)
+        self.assertIn("--stage3-recipe", reproduce_text)
+        self.assertIn("INITIALS_STAGE3_DATA_SHA256", reproduce_text)
+        self.assertIn("stage3-config", reproduce_text)
+        chain_lines = reproduce_text.splitlines()
+        stage3_guard = next(line for line in chain_lines if line.strip() == 'if [ "$STAGE3_ENABLED" = 1 ]; then')
+        self.assertEqual('if [ "$STAGE3_ENABLED" = 1 ]; then', stage3_guard.strip())
 
         self.assertIn("decoder_extra_letter_feature", submission["extra"])
         self.assertIn("not shipped; saved-pool replay only", submission["extra"]["decoder_extra_letter_feature"])

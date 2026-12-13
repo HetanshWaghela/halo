@@ -18,6 +18,7 @@ from competition.initials.scripts.train_chain import (
     sha256_file,
     sha256_json,
     validate_args,
+    validate_stage3_recipe,
     validate_tail_recipe,
     verify_code_checkout,
     verify_ordered_data,
@@ -411,6 +412,80 @@ class TrainChainTest(unittest.TestCase):
                 sha256_file(output / "parent-adapter" / "adapter_model.safetensors"),
                 receipt["adapters"]["parent"]["weights_sha256"],
             )
+
+    def test_tail_chain_optionally_trains_and_verifies_a_third_stage(self):
+        with temporary_directory() as directory:
+            root = Path(directory)
+            tail = make_tail_fixture(root)
+            initial = root / "tonights-parent"
+            write_adapter(initial, step=99)
+            stage3_data = root / "stage3-data" / "proposed.jsonl"
+            write_jsonl(stage3_data)
+            stage3 = root / "stage3.yaml"
+            recipe = tail_recipe([str(stage3_data)], root / "unused-stage3-output")
+            recipe["learning_rate"] = 1.5e-5
+            recipe["loss_mode"] = "ce"
+            write_recipe(stage3, recipe)
+            pin_recipe_data(stage3)
+            output = root / "out"
+            args = parse_args(
+                [
+                    "--mode",
+                    "tail",
+                    "--tail-recipe",
+                    str(tail),
+                    "--stage3-recipe",
+                    str(stage3),
+                    "--initial-adapter",
+                    str(initial),
+                    "--output-dir",
+                    str(output),
+                    "--repo-root",
+                    str(ROOT),
+                ]
+            )
+            runner = FakeRunner()
+            with patched_code():
+                receipt = run_chain(args, runner=runner)
+            self.assertEqual("success", receipt["status"])
+            train_commands = [command for command in runner.commands if "train_stage2.py" in command[1]]
+            self.assertEqual(2, len(train_commands))
+            stage3_command = train_commands[1]
+            self.assertEqual(
+                str(output / "final-adapter"), stage3_command[stage3_command.index("--initial-adapter") + 1]
+            )
+            self.assertIn("stage3", receipt["adapters"])
+            self.assertIn("stage3", receipt["recipes"])
+            self.assertTrue(receipt["verification"]["data"]["stage3"]["ordered_manifest_verified"])
+            self.assertIn("stage3_data_rechecked_before_training", receipt["verification"]["checks"])
+            self.assertIn("stage3_adapter_config_and_layout_equal_tail", receipt["verification"]["checks"])
+            self.assertEqual(7, receipt["stages"]["stage3_training"]["step_count"])
+            self.assertTrue((output / "stage3-adapter" / "adapter_config.json").is_file())
+
+    def test_stage3_contract_is_optional_and_rejects_nonordinary_or_parent_only_use(self):
+        with temporary_directory() as directory:
+            root = Path(directory)
+            stage3 = root / "stage3.yaml"
+            recipe = tail_recipe([str(root / "missing.jsonl")], root / "unused-stage3-output")
+            validate_stage3_recipe(recipe, stage3)
+            recipe["loss_mode"] = "token_weights"
+            with self.assertRaisesRegex(ChainError, "ordinary ce"):
+                validate_stage3_recipe(recipe, stage3)
+            with self.assertRaisesRegex(ChainError, "requires a mode that trains the tail"):
+                validate_args(
+                    parse_args(
+                        [
+                            "--mode",
+                            "parent",
+                            "--parent-recipe",
+                            "parent.yaml",
+                            "--stage3-recipe",
+                            str(stage3),
+                            "--output-dir",
+                            "out",
+                        ]
+                    )
+                )
 
     def test_round10_instruction_tail_recipe_passes_the_chain_contract(self):
         recipe_path = ROOT / "competition" / "initials" / "recipes" / "initials-v3-instruction-tail.yaml"

@@ -340,6 +340,28 @@ def validate_tail_recipe(recipe: dict[str, Any], path: Path) -> None:
         raise ChainError("tail recipe must use exactly one assembled tail.jsonl dataset")
 
 
+def validate_stage3_recipe(recipe: dict[str, Any], path: Path) -> None:
+    required_true = ("use_peft", "train_on_completions_only", "train_on_last_assistant_only")
+    problems = [f"{key} must be true" for key in required_true if recipe.get(key) is not True]
+    for key in ("packing", "padding_free"):
+        if recipe.get(key) is not False:
+            problems.append(f"{key} must be false")
+    if recipe.get("loss_mode", "ce") != "ce":
+        problems.append(f"loss_mode {recipe.get('loss_mode')!r} is not ordinary ce")
+    if recipe.get("train_sampling_strategy") != "sequential":
+        problems.append("train_sampling_strategy must be sequential")
+    if recipe.get("resume_from_checkpoint"):
+        problems.append("resume_from_checkpoint must be unset: stage 3 starts a fresh optimizer")
+    datasets = recipe.get("dataset")
+    if not isinstance(datasets, list) or len(datasets) != 1 or not all(isinstance(item, str) for item in datasets):
+        problems.append("stage-3 recipe must use exactly one dataset file")
+    for key in ("per_device_train_batch_size", "gradient_accumulation_steps", "max_steps", "save_steps"):
+        if not isinstance(recipe.get(key), int) or isinstance(recipe.get(key), bool) or int(recipe[key]) < 1:
+            problems.append(f"{key} must be a positive integer")
+    if problems:
+        raise ChainError(f"stage-3 recipe is not an ordinary completion continuation at {path}: " + "; ".join(problems))
+
+
 def validate_tail_data(recipe: dict[str, Any]) -> dict[str, Any]:
     datasets = recipe.get("dataset")
     if not isinstance(datasets, list) or len(datasets) != 1:
@@ -612,6 +634,8 @@ def validate_args(args: argparse.Namespace) -> None:
         raise ChainError("--mode tail starts from an existing parent and does not train a cooldown")
     if args.smoke_steps is not None and args.smoke_steps < 1:
         raise ChainError("--smoke-steps must be positive")
+    if args.stage3_recipe is not None and args.mode == "parent":
+        raise ChainError("--stage3-recipe requires a mode that trains the tail")
     if args.expected_parent_weight_sha256 is not None and not is_sha256(args.expected_parent_weight_sha256):
         raise ChainError("--expected-parent-weight-sha256 must be 64 lowercase hex characters")
 
@@ -661,6 +685,7 @@ def run_chain(args: argparse.Namespace, runner=default_runner) -> dict[str, obje
         parent_recipe = load_recipe(args.parent_recipe) if args.parent_recipe else None
         cooldown_recipe = load_recipe(args.parent_cooldown_recipe) if args.parent_cooldown_recipe else None
         tail_recipe = load_recipe(args.tail_recipe) if args.tail_recipe else None
+        stage3_recipe = load_recipe(args.stage3_recipe) if args.stage3_recipe else None
         if parent_recipe is not None:
             require_model_pin(parent_recipe, "parent")
         if cooldown_recipe is not None:
@@ -668,6 +693,9 @@ def run_chain(args: argparse.Namespace, runner=default_runner) -> dict[str, obje
         if tail_recipe is not None:
             require_model_pin(tail_recipe, "tail")
             validate_tail_recipe(tail_recipe, args.tail_recipe)
+        if stage3_recipe is not None:
+            require_model_pin(stage3_recipe, "stage 3")
+            validate_stage3_recipe(stage3_recipe, args.stage3_recipe)
         if parent_recipe is not None and tail_recipe is not None:
             validate_parent_tail_recipes(parent_recipe, tail_recipe)
         receipt["base_model"] = {"name": MODEL_NAME, "revision": MODEL_REVISION, "revision_verified": True}
@@ -689,6 +717,11 @@ def run_chain(args: argparse.Namespace, runner=default_runner) -> dict[str, obje
             materialized["tail"] = materialize_recipe(
                 args.tail_recipe, runtime_dir, training_dir / "tail", args.smoke_steps
             )
+        if args.stage3_recipe:
+            original_recipes["stage3"] = (args.stage3_recipe, stage3_recipe or {})
+            materialized["stage3"] = materialize_recipe(
+                args.stage3_recipe, runtime_dir, training_dir / "stage3", args.smoke_steps
+            )
         for label, (source, data) in original_recipes.items():
             runtime_data = load_recipe(materialized[label])
             receipt["recipes"][label] = {
@@ -708,6 +741,13 @@ def run_chain(args: argparse.Namespace, runner=default_runner) -> dict[str, obje
             tail_data_initial["round10_shape"] = validate_tail_data(tail_recipe)
             receipt["verification"]["data"]["tail"] = tail_data_initial
             receipt["verification"]["checks"].append("tail_data_rows_and_sequential_layout")
+        stage3_data_initial = None
+        if stage3_recipe is not None:
+            stage3_data_initial = verify_ordered_data(
+                stage3_recipe, args.stage3_recipe, label="stage 3", require_pin=True
+            )
+            receipt["verification"]["data"]["stage3"] = stage3_data_initial
+            receipt["verification"]["checks"].append("stage3_data_ordered_manifest")
 
         parent_source: Path
         if args.mode in {"chain", "parent"}:
@@ -864,6 +904,45 @@ def run_chain(args: argparse.Namespace, runner=default_runner) -> dict[str, obje
                 raise ChainError("final adapter layout differs from the parent: " + "; ".join(layout_problems))
             receipt["verification"]["checks"].append("final_adapter_keys_shapes_scaling_equal_parent")
 
+            if stage3_recipe is not None:
+                assert args.stage3_recipe is not None
+                stage3_data_before_train = verify_ordered_data(
+                    stage3_recipe, args.stage3_recipe, label="stage 3", require_pin=True
+                )
+                assert stage3_data_initial is not None
+                if stage3_data_before_train["ordered_manifest_sha256"] != stage3_data_initial["ordered_manifest_sha256"]:
+                    raise ChainError("stage-3 data changed between the initial verification and the stage-3 stage")
+                receipt["verification"]["data"]["stage3"] = stage3_data_before_train
+                receipt["verification"]["checks"].append("stage3_data_rechecked_before_training")
+                validate_recipe_adapter_compatibility(stage3_recipe, final_metadata)
+                receipt["verification"]["checks"].append("stage3_recipe_lora_rank_scaling_targets")
+                stage3_command = [
+                    "python",
+                    "competition/initials/scripts/train_stage2.py",
+                    str(materialized["stage3"]),
+                    "--initial-adapter",
+                    str(final_copy),
+                ]
+                elapsed = run_checked(stage3_command, root, env, runner, "stage-3 training")
+                stage3_checkpoint = newest_complete_adapter(training_dir / "stage3")
+                receipt["stages"]["stage3_training"] = {
+                    "command": stage3_command,
+                    "seconds": elapsed,
+                    "checkpoint": str(stage3_checkpoint),
+                    "step_count": read_step_count(stage3_checkpoint),
+                    "output_dir": str(training_dir / "stage3"),
+                }
+                stage3_copy = output / "stage3-adapter"
+                stage3_files = copy_adapter(stage3_checkpoint, stage3_copy)
+                stage3_metadata = read_adapter_metadata(stage3_copy)
+                record_adapter(receipt, "stage3", stage3_checkpoint, stage3_files, stage3_metadata)
+                stage3_layout_problems = compare_adapter_metadata(final_metadata, stage3_metadata)
+                if stage3_layout_problems:
+                    raise ChainError("stage-3 adapter layout differs from the tail: " + "; ".join(stage3_layout_problems))
+                if stage3_metadata.config != final_metadata.config:
+                    raise ChainError("stage-3 adapter config differs from the reproduced tail adapter config")
+                receipt["verification"]["checks"].append("stage3_adapter_config_and_layout_equal_tail")
+
         receipt["status"] = "success"
         receipt["completed_at"] = utc_now()
         receipt["elapsed_seconds"] = time.monotonic() - started
@@ -886,6 +965,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--parent-cooldown-recipe", type=Path)
     parser.add_argument("--parent-had-cooldown", action="store_true")
     parser.add_argument("--tail-recipe", type=Path)
+    parser.add_argument("--stage3-recipe", type=Path)
     parser.add_argument("--initial-adapter", type=Path)
     parser.add_argument("--output-dir", type=Path, required=True)
     parser.add_argument("--expected-commit")

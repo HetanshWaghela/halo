@@ -18,6 +18,9 @@ can point at a local tail directory and INITIALS_PARENT_DATA_DIR at a local
 processed v3 directory during that check. INITIALS_PREPARE_ONLY=1 stops after
 validating and assembling the data. INITIALS_REBUILD_PARENT_DATA=1 rebuilds the
 parent data from source instead of using the pinned processed files.
+INITIALS_STAGE3=1 adds the optional ordinary-completion third stage;
+INITIALS_STAGE3_RECIPE, INITIALS_STAGE3_DATA and INITIALS_STAGE3_DATA_SHA256
+parameterize that stage without changing the first two stages.
 USAGE
 }
 
@@ -40,6 +43,9 @@ REPLAY_URL="$DATA_BASE_URL/replay/general-sd.jsonl"
 BASE_URL="https://huggingface.co/nvidia/NVIDIA-Nemotron-3.5-Bolt-E2B-BF16/resolve/a72c56a64fbff24246ca8ffb44e7e445c1d08631"
 ORIGINAL_WEIGHT_SHA256=7e8c17b0174984f89546de06d92321bf6c29f2ef606317065b1d6a0250cd8560
 CONFIG_SHA256=d2c239523cb0ab5078e6471693dacc006b721c01f434493d7e1fa30c49557410
+STAGE3_ENABLED=${INITIALS_STAGE3:-0}
+STAGE3_RECIPE=${INITIALS_STAGE3_RECIPE:-competition/initials/recipes/initials-v4-stage3-ce.yaml}
+STAGE3_DATA_SHA256=${INITIALS_STAGE3_DATA_SHA256:-75f94646094bb1f2154bf51b1950b1ac2a3448ed17709a76b3f39b2ac4af5436}
 
 if [ "$DATA_REVISION" = "__PUBLIC_DATASET_REVISION__" ]; then
   echo "INITIALS_DATA_REVISION is still the publication placeholder; set it to the immutable public dataset commit" >&2
@@ -233,6 +239,39 @@ else
     parent-replay
 fi
 
+
+if [ "$STAGE3_ENABLED" = 1 ]; then
+  if [ ! -f "$STAGE3_RECIPE" ]; then
+    echo "stage-3 recipe is missing: $STAGE3_RECIPE" >&2
+    exit 2
+  fi
+  STAGE3_DATASET_PATH=$("$PYTHON_BIN" - "$STAGE3_RECIPE" <<'PYDATA'
+import sys
+import yaml
+
+with open(sys.argv[1], encoding="utf-8") as handle:
+    recipe = yaml.safe_load(handle)
+dataset = recipe.get("dataset")
+if not isinstance(dataset, list) or len(dataset) != 1:
+    raise SystemExit("stage-3 recipe must name exactly one dataset")
+print(dataset[0])
+PYDATA
+)
+  STAGE3_DATA_SOURCE=${INITIALS_STAGE3_DATA:-$DATA_BASE_URL/stage3/proposed.jsonl}
+  mkdir -p "$(dirname "$STAGE3_DATASET_PATH")"
+  if [[ "$STAGE3_DATA_SOURCE" =~ ^https?:// ]]; then
+    fetch "$STAGE3_DATA_SOURCE" \
+      "$STAGE3_DATASET_PATH" \
+      "$STAGE3_DATA_SHA256" \
+      stage3-data
+  else
+    copy_and_check "$STAGE3_DATA_SOURCE" \
+      "$STAGE3_DATASET_PATH" \
+      "$STAGE3_DATA_SHA256" \
+      stage3-data
+  fi
+fi
+
 if [ "${INITIALS_PREPARE_ONLY:-0}" = 1 ]; then
   printf 'prepare_only=1; stopping before GPU training\n'
   exit 0
@@ -248,6 +287,9 @@ CHAIN_COMMAND=(
 )
 if [ "${INITIALS_REBUILD_PARENT_DATA:-0}" != 1 ]; then
   CHAIN_COMMAND+=(--skip-parent-data-build)
+fi
+if [ "$STAGE3_ENABLED" = 1 ]; then
+  CHAIN_COMMAND+=(--stage3-recipe "$STAGE3_RECIPE")
 fi
 "${CHAIN_COMMAND[@]}"
 
@@ -281,4 +323,16 @@ PY
 printf 'shipped_adapter_dir=%s\n' "$FINAL_DIR"
 printf 'original_checkpoint1024_weight_sha256=%s\n' "$ORIGINAL_WEIGHT_SHA256"
 printf 'reproduced_checkpoint1024_weight_sha256=%s\n' "$(sha256_of "$FINAL_DIR/adapter_model.safetensors")"
+if [ "$STAGE3_ENABLED" = 1 ]; then
+  STAGE3_DIR=$CHAIN_OUT/stage3-adapter
+  if [ ! -f "$STAGE3_DIR/adapter_config.json" ]; then
+    echo "stage-3 adapter is missing adapter_config.json" >&2
+    exit 1
+  fi
+  check_sha256 "$STAGE3_DIR/adapter_config.json" \
+    "$CONFIG_SHA256" \
+    stage3-config
+  printf 'stage3_adapter_dir=%s\n' "$STAGE3_DIR"
+  printf 'stage3_weight_sha256=%s\n' "$(sha256_of "$STAGE3_DIR/adapter_model.safetensors")"
+fi
 printf 'receipt=%s\n' "$CHAIN_OUT/receipt.json"
