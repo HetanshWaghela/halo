@@ -1,0 +1,11 @@
+{
+  "files": {
+    "pair49-preflight-audit.jsonl": "15954144161213589c5adb8934db83be8f75fb54542d37d461ba000fc10a471d",
+    "pair49-preflight-rows.jsonl": "89bb3cb1b50acdbe8e9d1590d71e5d993dfff831355ccf08559ebd165f2c5cca",
+    "pair49-test-audit.jsonl": "7906d8870347a0387b6091898228458bafe53ef4edd059ec185ba67041038002",
+    "pair49-test-rows.jsonl": "987b776754b53a8d99fd2f479b33e26a54e806630678f3e4775170d56e892533",
+    "testmask49.json": "d5f062443b8c5a01ffc2c7f8ccccb6ecf1c74b23be385fb80a28578564baa2d2"
+  },
+  "notes": "SHA-256 pins for the locked same-initial position study inputs. testmask49.json is the fixed no-near sensitivity subset.",
+  "schema": 1
+}
