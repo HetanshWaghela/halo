@@ -13,7 +13,7 @@ from typing import Any
 import modal
 import yaml
 
-from competition.initials.evaluation.jsonl import canonical_json, read_jsonl, sha256_file, sha256_text, write_json
+from competition.initials.evaluation.jsonl import canonical_training_hash, read_jsonl, sha256_file, write_json
 from competition.initials.scripts import modal_app, modal_serve
 from competition.initials.scripts.modal_checkpoints import link_checkpoints
 from competition.initials.scripts.modal_instruction_tail import adapter_file_hashes, publish_tail_checkpoint
@@ -48,15 +48,6 @@ def arm_config(arm: str) -> dict[str, Any]:
     if arm not in ARMS:
         raise ValueError(f"this launcher supports only the ordinary completion arm {sorted(ARMS)}, got {arm!r}")
     return ARMS[arm]
-
-
-def canonical_training_hash(rows: list[dict[str, Any]]) -> str:
-    stripped = []
-    for row in rows:
-        value = dict(row)
-        value.pop("weight_spans", None)
-        stripped.append(value)
-    return sha256_text("\n".join(canonical_json(row) for row in stripped))
 
 
 def resolve_container_file(value: str, label: str) -> Path:

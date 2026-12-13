@@ -13,6 +13,15 @@ def canonical_json(value: Any) -> str:
     return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False)
 
 
+def canonical_training_hash(rows: list[dict[str, Any]]) -> str:
+    stripped = []
+    for row in rows:
+        value = dict(row)
+        value.pop("weight_spans", None)
+        stripped.append(value)
+    return sha256_text("\n".join(canonical_json(row) for row in stripped))
+
+
 def sha256_bytes(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
