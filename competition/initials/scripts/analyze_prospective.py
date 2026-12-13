@@ -3,6 +3,7 @@
 # ruff: noqa: T201
 import argparse
 import json
+import math
 import re
 from pathlib import Path
 from typing import Any
@@ -13,9 +14,12 @@ from competition.initials.data.contamination import (
     unique_token_sets,
     wording_label,
 )
+from competition.initials.evaluation.decoding import draws_for_ranking, letters_match, visible_ranked_candidates
 from competition.initials.evaluation.jsonl import iter_jsonl, read_jsonl, sha256_file, sha256_text, write_json
 from competition.initials.evaluation.prospective import (
+    AUTHORSHIP_CONDITIONS,
     AUTHORSHIP_PANEL,
+    EXPECTED_FRESH_CONTEXT_PAIRS,
     EXPECTED_FRESH_MAIN_ROWS,
     EXPECTED_FRESH_SEAL_SHA256,
     MAIN_PANEL,
@@ -28,6 +32,9 @@ from competition.initials.evaluation.prospective import (
     teacher_forced_metrics,
     verify_fresh_eval_content,
 )
+from competition.initials.evaluation.rerank import pool_for_item, rank_candidates
+from competition.initials.evaluation.scoring import rank_draws, score_item
+from competition.initials.evaluation.text_units import normalize_words
 
 BASE_MODEL = "nvidia/NVIDIA-Nemotron-3.5-Bolt-E2B-BF16"
 BASE_MODEL_REVISION = "a72c56a64fbff24246ca8ffb44e7e445c1d08631"
@@ -38,6 +45,14 @@ REQUIRED_REPLICATION_SYSTEMS = ("tail", "four-shot-base", "constrained-base")
 TAIL_ADAPTER_CONFIG_SHA256 = "d2c239523cb0ab5078e6471693dacc006b721c01f434493d7e1fa30c49557410"
 TAIL_ADAPTER_WEIGHT_SHA256 = "7e8c17b0174984f89546de06d92321bf6c29f2ef606317065b1d6a0250cd8560"
 SHA256_PATTERN = re.compile(r"[0-9a-f]{64}")
+COMMIT_PATTERN = re.compile(r"[0-9a-f]{40}")
+IMAGE_DIGEST_PATTERN = re.compile(r"sha256:[0-9a-f]{64}")
+EXPECTED_REVIEWED_GRID_SHA256 = "922c647d3a473dde6f562441f0554e77a00e1d3cb9e35f86f03bd94184de9bb6"
+REVIEWED_GRID_PATH = Path(__file__).resolve().parents[1] / "evaluation" / "grids" / "fresh-prospective-replication-authorship.grid.json"
+NO_NOMINEE_SMOKE_SYSTEMS = ("tail-filter-seqlogprob", "base-filter-seqlogprob", "base-regex")
+CANDIDATE_SMOKE_SYSTEMS = ("tail-filter-seqlogprob", "candidate-filter-seqlogprob", "base-filter-seqlogprob", "base-regex")
+STAGE3_NO_NOMINEE_EXCLUSION = "stage 3 is excluded because it is not in the shipped weights"
+PANEL_ARTIFACT_FILENAMES = {"scored-items.jsonl", "per-item.jsonl", "panel-manifest.json", "summary.json"}
 REPLICATION_METRICS = ("first_raw", "first3_raw", "top3_final", "pool_valid", "pool_any")
 EXPOSURE_STAGE_ORDER = ("parent", "replay", "tail", "stage3")
 BASE_EXPOSURE_STAGES = ("parent", "replay", "tail")
@@ -165,9 +180,19 @@ def discover_candidate_adapter_pins(root: Path) -> dict[str, dict[str, Any]]:
     if not isinstance(adapter_pin, dict):
         raise ValueError(f"{path} is missing the adapter pin")
     tail = normalize_adapter_identity(adapter_pin, f"{path} tail adapter pin")
+    files = adapter_pin.get("files")
+    if not isinstance(files, dict) or set(files) != {"adapter_config.json", "adapter_model.safetensors"}:
+        raise ValueError(f"{path} tail adapter pin does not record both pinned tail files")
+    config_file = files.get("adapter_config.json") if isinstance(files.get("adapter_config.json"), dict) else {}
+    weight_file = files.get("adapter_model.safetensors") if isinstance(files.get("adapter_model.safetensors"), dict) else {}
     if (
         tail["weight_sha256"] != TAIL_ADAPTER_WEIGHT_SHA256
         or tail["config_sha256"] != TAIL_ADAPTER_CONFIG_SHA256
+        or sha256_hex(config_file.get("sha256")) != TAIL_ADAPTER_CONFIG_SHA256
+        or sha256_hex(weight_file.get("sha256")) != TAIL_ADAPTER_WEIGHT_SHA256
+        or str(config_file.get("path") or "") != f"{TAIL_ADAPTER_PATH}/adapter_config.json"
+        or str(weight_file.get("path") or "") != f"{TAIL_ADAPTER_PATH}/adapter_model.safetensors"
+        or str(adapter_pin.get("path") or "") != TAIL_ADAPTER_PATH
     ):
         raise ValueError(f"{path} tail adapter pin does not match the pinned tail adapter")
     candidate_value = adapter_pin.get("candidate")
@@ -184,8 +209,10 @@ def grid_reporting_mode(document: dict[str, Any], candidate_pins: dict[str, dict
         raise ValueError(f"grid summary status is {document.get('status')!r}, expected 'ok'")
     if document.get("stopped") is not None or document.get("failure") is not None or document.get("failed_entries"):
         raise ValueError("grid summary is incomplete or failed; withhold confirmatory fresh analysis")
+    if document.get("exit_code") != 0:
+        raise ValueError("grid summary exit code is not zero; withhold confirmatory fresh analysis")
     auxiliary = document.get("auxiliary")
-    if isinstance(auxiliary, dict) and not auxiliary.get("ok", True):
+    if not isinstance(auxiliary, dict) or auxiliary.get("ok") is not True or auxiliary.get("problems") or auxiliary.get("errors"):
         raise ValueError("grid summary auxiliary teacher-forced checks failed")
     if "nominee" not in document or "promotion_endpoint" not in document:
         raise ValueError("grid summary is missing nominee and promotion_endpoint records")
@@ -422,7 +449,9 @@ def apply_exposure_labels(
                 raise ValueError(f"scored row {row_id!r} is missing from the fresh exposure labels")
             label = labels[row_id]
             scored_wording = str(item.get("wording") or "missing")
-            scored_near_duplicate = bool(item.get("near_duplicate", False))
+            if type(item.get("near_duplicate")) is not bool:
+                raise ValueError(f"scored row {row_id!r} is missing an actual boolean near_duplicate exposure label")
+            scored_near_duplicate = item["near_duplicate"]
             if scored_wording != str(label["wording"]) or scored_near_duplicate != bool(label["near_duplicate"]):
                 raise ValueError(
                     f"scored exposure label disagreement for {row_id!r}: "
@@ -457,6 +486,19 @@ def discover_artifact_paths(root: Path, filename: str) -> list[Path]:
     return [path for path in sorted(root.rglob(filename)) if not is_smoke_artifact(root, path)]
 
 
+def expected_fresh_output_tag(system: str, seed: int, adapter: dict[str, Any] | None, prompt_variant: str, decode: str, rank: str) -> str:
+    model_tag = str((adapter or {}).get("tag") or "base")
+    parts = [model_tag, decode, "draws128", "temperature1", "topp1"]
+    if prompt_variant != "plain":
+        parts.append(f"prompt-{prompt_variant}")
+    if rank != "freq":
+        parts.append(f"rank-{rank}")
+    if seed != 42:
+        parts.append(f"seed{seed}")
+    parts.append("data-v3")
+    return "-".join(parts)
+
+
 def discover_scored_runs(
     root: Path, candidate_pins: dict[str, dict[str, Any]]
 ) -> dict[tuple[str, int, str], dict[str, Any]]:
@@ -466,16 +508,49 @@ def discover_scored_runs(
         if not summary_path.is_file():
             continue
         summary = json.loads(summary_path.read_text(encoding="utf-8"))
-        prompt_variant = str((summary.get("prompt") or {}).get("variant") or "plain")
-        decode = str((summary.get("decode") or {}).get("mode") or "")
-        model = str(summary.get("model", ""))
+        prompt = summary.get("prompt")
+        decode_info = summary.get("decode")
+        rank_info = summary.get("rank")
+        sampler = summary.get("sampler")
+        if not isinstance(prompt, dict) or not isinstance(prompt.get("variant"), str) or not prompt.get("variant"):
+            raise ValueError(f"{summary_path} is missing the prompt variant")
+        if not isinstance(decode_info, dict) or not isinstance(decode_info.get("mode"), str) or not decode_info.get("mode"):
+            raise ValueError(f"{summary_path} is missing the decode mode")
+        if not isinstance(rank_info, dict) or not isinstance(rank_info.get("mode"), str) or not rank_info.get("mode"):
+            raise ValueError(f"{summary_path} is missing the rank mode")
+        if not isinstance(sampler, dict) or type(sampler.get("draws")) is not int:
+            raise ValueError(f"{summary_path} is missing the sampler draw count")
+        prompt_variant = prompt["variant"]
+        decode = decode_info["mode"]
+        model_value = summary.get("model")
+        if not isinstance(model_value, str) or not model_value:
+            raise ValueError(f"{summary_path} is missing the model identifier")
+        model = model_value
         adapter = summary_adapter_identity(summary, f"{summary_path} adapter identity")
         system = classify_system(model, prompt_variant, decode, adapter, candidate_pins)
-        seed = int(summary.get("seed", 0))
-        panel = str(summary.get("split") or path.parent.name)
+        seed_value = summary.get("seed")
+        if type(seed_value) is not int:
+            raise ValueError(f"{summary_path} is missing the integer seed")
+        seed = seed_value
+        split = summary.get("split")
+        if not isinstance(split, str) or not split:
+            raise ValueError(f"{summary_path} is missing the panel split")
+        panel = split
+        if panel != path.parent.name:
+            raise ValueError(f"{summary_path} panel split does not match its artifact directory")
+        relative = path.relative_to(root)
+        if len(relative.parts) != 3:
+            raise ValueError(f"{path} is not resolved as tag/panel/scored-items.jsonl")
+        rank_mode = rank_info["mode"]
         key = (system, seed, panel)
         if key in found:
             raise ValueError(f"duplicate scored run for {key}: {path} and {found[key]['path']}")
+        expected_tag = expected_fresh_output_tag(system, seed, adapter, prompt_variant, decode, rank_mode)
+        if relative.parts[0] != expected_tag:
+            raise ValueError(
+                f"{path} does not resolve to the exact reviewed-grid result tag {expected_tag} "
+                "for the declared prompt, decode and rank configuration"
+            )
         found[key] = {
             "path": path,
             "summary_path": summary_path,
@@ -487,13 +562,14 @@ def discover_scored_runs(
             "adapter": adapter,
             "prompt_variant": prompt_variant,
             "decode": decode,
-            "rank": str((summary.get("rank") or {}).get("mode") or ""),
-            "sampler": dict(summary.get("sampler") or {}),
+            "rank": rank_mode,
+            "sampler": dict(sampler),
             "base_model": dict(summary.get("base_model") or {}),
             "items": list(iter_jsonl(path)),
             "input_sha256": str((summary.get("input") or {}).get("sha256") or ""),
             "answers_sha256": str((summary.get("answers") or {}).get("sha256") or ""),
-            "expected_draws": int((summary.get("sampler") or {}).get("draws") or 128),
+            "expected_draws": sampler["draws"],
+            "tag": relative.parts[0],
         }
     return found
 
@@ -629,8 +705,8 @@ def validate_scored_run_integrity(runs: dict[tuple[str, int, str], dict[str, Any
     for (system, seed, panel), run in sorted(runs.items()):
         if panel not in {MAIN_PANEL, AUTHORSHIP_PANEL}:
             continue
-        expected_draws = int(run.get("expected_draws") or 128)
-        if expected_draws != 128:
+        expected_draws = run.get("expected_draws")
+        if type(expected_draws) is not int or expected_draws != 128:
             raise ValueError(f"{panel} {system} seed {seed} does not use exactly 128 draws")
         for item in run["items"]:
             row_id = str(item.get("id") or "")
@@ -661,6 +737,426 @@ def require_exact_scored_cells(
             if extra:
                 parts.append(f"extra {extra}")
             raise ValueError(f"missing {panel} scored runs; scored systems and seeds are not exact: {'; '.join(parts)}")
+
+
+def _finite_score(value: Any) -> bool:
+    return isinstance(value, int | float) and not isinstance(value, bool) and math.isfinite(float(value))
+
+
+def _canonical_draw_candidates(draws: list[str], letters: str) -> dict[str, dict[str, Any]]:
+    canonical: dict[str, dict[str, Any]] = {}
+    valid_index = 0
+    for raw_index, raw_text in enumerate(draws):
+        text = " ".join(raw_text.strip().split())
+        if not text or not letters_match(text, letters):
+            continue
+        key = normalize_words(text)
+        row = canonical.setdefault(
+            key,
+            {"text": text, "count": 0, "first_raw": raw_index, "first_valid": valid_index},
+        )
+        row["count"] += 1
+        valid_index += 1
+    return canonical
+
+
+def _validate_candidate_counts(
+    item: dict[str, Any],
+    candidates: list[dict[str, Any]],
+    canonical: dict[str, dict[str, Any]],
+    letters: str,
+    rank_mode: str,
+    context: str,
+) -> None:
+    if not isinstance(candidates, list):
+        raise ValueError(f"{context} has no candidate list")
+    seen = set()
+    sequence_rank = rank_mode.startswith("seqlogprob")
+    for candidate in candidates:
+        if not isinstance(candidate, dict) or not isinstance(candidate.get("text"), str) or not candidate.get("text"):
+            raise ValueError(f"{context} has a malformed candidate")
+        key = normalize_words(candidate["text"])
+        if key in seen or key not in canonical:
+            raise ValueError(f"{context} has a duplicate or non-draw candidate")
+        seen.add(key)
+        expected = canonical[key]
+        if candidate["text"] != expected["text"]:
+            raise ValueError(f"{context} candidate text does not reconcile exactly with the raw draws")
+        count = candidate.get("count")
+        first_draw = candidate.get("first_draw")
+        expected_first = expected["first_raw"] if sequence_rank else expected["first_valid"]
+        if type(count) is not int or count != expected["count"]:
+            raise ValueError(f"{context} candidate count does not match the raw draws")
+        if type(first_draw) is not int or first_draw != expected_first:
+            raise ValueError(f"{context} candidate first draw does not match the raw draws")
+        if not letters_match(candidate["text"], letters):
+            raise ValueError(f"{context} keeps a letter-invalid candidate")
+        if sequence_rank:
+            if not _finite_score(candidate.get("seqlogprob")):
+                raise ValueError(f"{context} has a non-finite candidate sequence score")
+            if (
+                type(candidate.get("sequence_count")) is not int
+                or int(candidate.get("sequence_count")) < 1
+                or int(candidate.get("sequence_count")) > count
+            ):
+                raise ValueError(f"{context} is missing candidate sequence evidence")
+    if seen != set(canonical):
+        raise ValueError(f"{context} does not retain every valid raw candidate exactly once")
+
+
+def validate_recomputed_scored_evidence(
+    runs: dict[tuple[str, int, str], dict[str, Any]],
+    main_answers: dict[str, str],
+    authorship_answers: dict[str, str],
+) -> None:
+    """Recompute display and raw-pool evidence before any report metric is computed."""
+    for (system, seed, panel), run in sorted(runs.items()):
+        if panel not in {MAIN_PANEL, AUTHORSHIP_PANEL}:
+            continue
+        answers = main_answers if panel == MAIN_PANEL else authorship_answers
+        for item in run["items"]:
+            row_id = str(item.get("id") or "")
+            context = f"{panel} {system} seed {seed} row {row_id!r}"
+            target = answers.get(row_id)
+            if target is None:
+                raise ValueError(f"{context} has no verified hidden target")
+            letters = item.get("letters")
+            if not isinstance(letters, str) or not letters:
+                raise ValueError(f"{context} is missing letters")
+            draws = item.get("draws")
+            if not isinstance(draws, list) or len(draws) != 128 or not all(isinstance(text, str) for text in draws):
+                raise ValueError(f"{context} does not carry exactly 128 raw draws")
+            candidates = item.get("candidates")
+            canonical = _canonical_draw_candidates(draws, letters)
+            if not isinstance(candidates, list):
+                raise ValueError(f"{context} is missing saved candidates")
+            _validate_candidate_counts(item, candidates, canonical, letters, run["rank"], context)
+
+            decode_info = item.get("decode")
+            rank_info = item.get("rank")
+            if not isinstance(decode_info, dict) or decode_info.get("mode") != run["decode"]:
+                raise ValueError(f"{context} item decode evidence does not match the run declaration")
+            if not isinstance(rank_info, dict) or rank_info.get("mode") != run["rank"]:
+                raise ValueError(f"{context} item rank evidence does not match the run declaration")
+            if not _finite_score(rank_info.get("mix_weight")):
+                raise ValueError(f"{context} is missing a finite rank mix weight")
+            mismatch_count = sum(not letters_match(text, letters) for text in draws)
+            if decode_info.get("letter_mismatches") != mismatch_count:
+                raise ValueError(f"{context} raw letter-validity counts do not match the actual draws")
+            ranked_draws, filter_fallback = draws_for_ranking(draws, letters, run["decode"])
+            if run["decode"] == "filter" and decode_info.get("filter_fallback") is not filter_fallback:
+                raise ValueError(f"{context} filter fallback evidence does not match the actual draws")
+            legacy_ranked = rank_draws(ranked_draws, letters)
+            if run["rank"] == "freq":
+                pre_display = legacy_ranked
+            elif candidates:
+                pre_display = rank_candidates(candidates, run["rank"], float(rank_info["mix_weight"]))
+            else:
+                pre_display = legacy_ranked
+            expected_ranked = visible_ranked_candidates(pre_display, letters, run["decode"])
+            if item.get("ranked") != expected_ranked:
+                raise ValueError(f"{context} displayed ranks do not recompute from the saved candidates and draws")
+            suppressed = len(pre_display) - len(expected_ranked)
+            if "display_suppressed_candidates" in decode_info and decode_info["display_suppressed_candidates"] != suppressed:
+                raise ValueError(f"{context} display suppression count does not recompute")
+
+            expected_scores = score_item(target, expected_ranked)
+            if item.get("scores") != expected_scores:
+                raise ValueError(f"{context} stored exact-match scores disagree with the recomputed display")
+            expected_pool = pool_for_item(candidates, target, draws, expected_ranked)
+            if item.get("pool") != expected_pool or item.get("target_index") != expected_pool["target_index"]:
+                raise ValueError(f"{context} raw pool evidence does not recompute from the actual draws")
+
+
+def _load_json_object(path: Path, context: str) -> dict[str, Any]:
+    if not path.is_file():
+        raise ValueError(f"{context} is missing: {path}")
+    document = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(document, dict):
+        raise ValueError(f"{context} is not a JSON object: {path}")
+    return document
+
+
+def verify_reviewed_grid_bytes() -> dict[str, str]:
+    if not REVIEWED_GRID_PATH.is_file():
+        raise ValueError(f"reviewed fresh grid is missing: {REVIEWED_GRID_PATH}")
+    actual = sha256_file(REVIEWED_GRID_PATH)
+    if actual != EXPECTED_REVIEWED_GRID_SHA256:
+        raise ValueError("reviewed fresh grid bytes do not match the pinned grid digest")
+    return {"path": str(REVIEWED_GRID_PATH), "sha256": actual}
+
+
+def validate_successful_smoke(root: Path, candidate_present: bool) -> dict[str, Any]:
+    path = root / "smoke" / "fresh-smoke-gate.json"
+    document = _load_json_object(path, "successful fresh smoke receipt")
+    if document.get("schema") != 1 or document.get("kind") != "fresh-smoke-gate" or document.get("enabled") is not True:
+        raise ValueError("fresh smoke receipt is not a successful enabled smoke gate")
+    if document.get("ok") is False:
+        raise ValueError("fresh smoke receipt records failure")
+    expected = list(CANDIDATE_SMOKE_SYSTEMS if candidate_present else NO_NOMINEE_SMOKE_SYSTEMS)
+    generation = document.get("generation")
+    if not isinstance(generation, list) or [str(row.get("system") or "") for row in generation] != expected:
+        raise ValueError("fresh smoke generation systems are not the exact signed smoke set")
+    for row in generation:
+        system = str(row.get("system"))
+        expected_rows = 3 if system == "base-regex" else 1
+        if type(row.get("rows")) is not int or row["rows"] != expected_rows or row.get("draws_per_row") != 128:
+            raise ValueError(f"fresh smoke {system} does not record the required rows and 128 draws")
+        evidence = row.get("row_evidence")
+        times = row.get("row_times")
+        if not isinstance(evidence, dict) or len(evidence) != expected_rows or not isinstance(times, dict):
+            raise ValueError(f"fresh smoke {system} is missing row-level completion evidence")
+        if any(not _finite_score(value) or float(value) <= 0.0 for value in times.values()):
+            raise ValueError(f"fresh smoke {system} has a missing or nonpositive row time")
+        if any(not isinstance(item, dict) or item.get("draws") != 128 for item in evidence.values()):
+            raise ValueError(f"fresh smoke {system} has incomplete per-row draw evidence")
+    teacher = document.get("teacher_forced")
+    expected_teacher = [system for system in expected if system.endswith("filter-seqlogprob")]
+    if not isinstance(teacher, list) or [str(row.get("system") or "") for row in teacher] != expected_teacher:
+        raise ValueError("fresh smoke teacher-forced systems are not exact")
+    if any(type(row.get("rows")) is not int or row["rows"] != 1 for row in teacher):
+        raise ValueError("fresh smoke teacher-forced rows are incomplete")
+    return {"path": str(path), "sha256": sha256_file(path), "systems": expected}
+
+
+def validate_auxiliary_status(root: Path, candidate_present: bool) -> dict[str, Any]:
+    path = root / "auxiliary" / "fresh-auxiliary-status.json"
+    document = _load_json_object(path, "successful auxiliary status receipt")
+    expected = {"tail", "four-shot-base"}
+    if candidate_present:
+        expected.add("candidate")
+    systems = {str(row.get("system") or "") for row in document.get("teacher_forced", [])}
+    if (
+        document.get("enabled") is not True
+        or document.get("ok") is not True
+        or document.get("problems")
+        or document.get("errors")
+        or systems != expected
+    ):
+        raise ValueError("auxiliary teacher-forced status is not successful and exact")
+    return {"path": str(path), "sha256": sha256_file(path), "systems": sorted(systems)}
+
+
+def _validate_grid_identity(document: dict[str, Any], candidate_present: bool) -> tuple[str, str, str, dict[str, dict[str, Any]]]:
+    run_name = document.get("run_name")
+    commit = str(document.get("commit") or "")
+    image = str(document.get("image_digest") or "")
+    if not isinstance(run_name, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", run_name):
+        raise ValueError("grid summary does not record the exact run name")
+    if not COMMIT_PATTERN.fullmatch(commit):
+        raise ValueError("grid summary does not record the exact staged commit")
+    if not IMAGE_DIGEST_PATTERN.fullmatch(image):
+        raise ValueError("grid summary does not record the exact image digest")
+    entries = document.get("entries")
+    expected_count = len(analysis_systems(candidate_present)) * len(SEEDS)
+    if not isinstance(entries, list) or len(entries) != expected_count:
+        raise ValueError(f"grid summary does not record exactly {expected_count} successful entry tags")
+    positions = []
+    tags = {}
+    for entry in entries:
+        if not isinstance(entry, dict):
+            raise ValueError("grid summary contains a malformed entry receipt")
+        tag = entry.get("tag")
+        if not isinstance(tag, str) or not tag or tag in tags:
+            raise ValueError("grid summary entry tags are not unique")
+        if "error" in entry or entry.get("interrupted_in_flight") is True:
+            raise ValueError(f"grid entry {tag} is not successful")
+        if entry.get("panels") != [MAIN_PANEL, AUTHORSHIP_PANEL] or entry.get("general") is not False:
+            raise ValueError(f"grid entry {tag} does not match the signed fresh panels")
+        if str(entry.get("data_version") or "") != "v3" or type(entry.get("seed")) is not int:
+            raise ValueError(f"grid entry {tag} does not record the signed data version and integer seed")
+        output_dir = str(entry.get("output_dir") or "")
+        if Path(output_dir).name != tag:
+            raise ValueError(f"grid entry {tag} does not resolve to its recorded output directory")
+        if not _finite_score(entry.get("wall_seconds")) or float(entry["wall_seconds"]) <= 0.0:
+            raise ValueError(f"grid entry {tag} has no positive completion time")
+        positions.append(entry.get("position"))
+        tags[tag] = entry
+    if sorted(positions) != list(range(1, expected_count + 1)):
+        raise ValueError("grid summary entry positions are not the exact complete sequence")
+    seeds = sorted(int(entry["seed"]) for entry in tags.values())
+    if seeds != sorted(SEEDS * len(analysis_systems(candidate_present))):
+        raise ValueError("grid summary entry seeds are not the exact repeat set")
+    return run_name, commit, image, tags
+
+
+def _validate_exposure_union(document: dict[str, Any], candidate_present: bool) -> None:
+    if candidate_present:
+        return
+    expected = {
+        "stages": ["parent", "replay", "tail"],
+        "excluded": [{"stage": "stage3", "reason": STAGE3_NO_NOMINEE_EXCLUSION}],
+    }
+    if document.get("exposure_union") != expected:
+        raise ValueError("grid summary does not record the signed no-nominee exposure union")
+
+
+def _validate_panel_file_reconciliation(
+    root: Path,
+    runs: dict[tuple[str, int, str], dict[str, Any]],
+    entries: dict[str, dict[str, Any]],
+    run_name: str,
+    commit: str,
+    image: str,
+    candidate_present: bool,
+) -> dict[str, Any]:
+    systems = analysis_systems(candidate_present)
+    expected_roles = {(system, seed) for system in systems for seed in SEEDS}
+    role_tags: dict[tuple[str, int], str] = {}
+    for (system, seed, panel), run in sorted(runs.items()):
+        if panel not in {MAIN_PANEL, AUTHORSHIP_PANEL}:
+            continue
+        role = (system, seed)
+        tag = str(run.get("tag") or "")
+        if role_tags.setdefault(role, tag) != tag:
+            raise ValueError(f"{system} seed {seed} panels do not resolve to one entry tag")
+    if set(role_tags) != expected_roles:
+        raise ValueError("scored panels do not resolve to the exact system and seed tag set")
+    expected_tags = set(entries)
+    if set(role_tags.values()) != expected_tags:
+        raise ValueError("scored panels do not resolve to the exact unique successful grid tags")
+
+    expected_panel_dirs = {root / tag / panel for tag in expected_tags for panel in (MAIN_PANEL, AUTHORSHIP_PANEL)}
+    seen_panel_dirs = set()
+    orphans = []
+    for filename in sorted(PANEL_ARTIFACT_FILENAMES):
+        for path in discover_artifact_paths(root, filename):
+            if path.parent in expected_panel_dirs:
+                seen_panel_dirs.add(path.parent)
+            else:
+                orphans.append(str(path))
+    if orphans:
+        raise ValueError(f"extra or orphan panel artifact files refused: {orphans[:3]}")
+    expected_panel_count = len(expected_tags) * 2
+    if len(seen_panel_dirs) != expected_panel_count or seen_panel_dirs != expected_panel_dirs:
+        raise ValueError(f"expected exactly {expected_panel_count} panel artifact sets resolved by tag and panel")
+    expected_receipt_dirs = {root / tag for tag in expected_tags}
+    receipt_orphans = [
+        str(path)
+        for path in discover_artifact_paths(root, "evaluation-summary.json")
+        if path.parent not in expected_receipt_dirs
+    ]
+    if receipt_orphans:
+        raise ValueError(f"extra or orphan evaluation receipts refused: {receipt_orphans[:3]}")
+
+    receipt_details = []
+    for (system, seed), tag in sorted(role_tags.items()):
+        entry = entries[tag]
+        if int(entry["seed"]) != seed:
+            raise ValueError(f"grid entry {tag} seed does not match its scored panels")
+        tag_dir = root / tag
+        receipt_path = tag_dir / "evaluation-summary.json"
+        receipt = _load_json_object(receipt_path, "immutable tag evaluation receipt")
+        if receipt.get("schema") != 1 or receipt.get("kind") != "evaluation":
+            raise ValueError(f"immutable tag evaluation receipt {tag} is malformed")
+        if (
+            receipt.get("run_name") != run_name
+            or receipt.get("commit") != commit
+            or receipt.get("image_digest") != image
+            or receipt.get("seed") != seed
+        ):
+            raise ValueError(f"immutable tag evaluation receipt {tag} does not match the run name, commit, image and seed")
+        declared = {
+            "tail": ("plain", "filter", "seqlogprob"),
+            "candidate": ("plain", "filter", "seqlogprob"),
+            "four-shot-base": ("instructed", "filter", "seqlogprob"),
+            "constrained-base": ("instructed", "regex", "freq"),
+        }[system]
+        if (
+            receipt.get("prompt_variant") != declared[0]
+            or receipt.get("decode") != declared[1]
+            or receipt.get("rank") != declared[2]
+            or receipt.get("draws") != 128
+            or float(receipt.get("temperature", 0.0)) != 1.0
+            or float(receipt.get("top_p", 0.0)) != 1.0
+            or receipt.get("top_k") != 0
+        ):
+            raise ValueError(f"immutable tag evaluation receipt {tag} does not match the reviewed grid configuration")
+        receipt_panels = receipt.get("panels")
+        if not isinstance(receipt_panels, dict) or set(receipt_panels) != {MAIN_PANEL, AUTHORSHIP_PANEL}:
+            raise ValueError(f"immutable tag evaluation receipt {tag} does not cover exactly both panels")
+        for panel in (MAIN_PANEL, AUTHORSHIP_PANEL):
+            run = runs[(system, seed, panel)]
+            panel_dir = root / tag / panel
+            raw_path = panel_dir / "per-item.jsonl"
+            manifest_path = panel_dir / "panel-manifest.json"
+            scored_path = panel_dir / "scored-items.jsonl"
+            summary = _load_json_object(run["summary_path"], f"{tag} {panel} panel summary")
+            artifacts = summary.get("artifacts")
+            if not isinstance(artifacts, dict):
+                raise ValueError(f"{tag} {panel} panel summary is missing immutable artifact digests")
+            digest_pairs = (
+                ("per_item_sha256", raw_path),
+                ("scored_items_sha256", scored_path),
+                ("panel_manifest_sha256", manifest_path),
+            )
+            file_digests = {}
+            for key, artifact_path in digest_pairs:
+                recorded = sha256_hex(artifacts.get(key))
+                actual = sha256_file(artifact_path) if artifact_path.is_file() else ""
+                if not recorded or recorded != actual:
+                    raise ValueError(f"{tag} {panel} {key} does not reconcile with the artifact file")
+                file_digests[key] = actual
+            raw_rows = list(iter_jsonl(raw_path))
+            if len(raw_rows) != len(run["items"]):
+                raise ValueError(f"{tag} {panel} raw and scored row counts differ")
+            for raw, scored in zip(raw_rows, run["items"], strict=True):
+                reconstructed = {key: value for key, value in scored.items() if key != "scores"}
+                if raw != reconstructed:
+                    raise ValueError(f"{tag} {panel} raw evidence does not reconcile exactly with the scored rows")
+            panel_manifest = _load_json_object(manifest_path, f"{tag} {panel} panel manifest")
+            manifest_input = panel_manifest.get("input") if isinstance(panel_manifest.get("input"), dict) else {}
+            if (
+                panel_manifest.get("schema") != 1
+                or panel_manifest.get("panel") != panel
+                or manifest_input.get("sha256") != run["input_sha256"]
+                or type(manifest_input.get("rows")) is not int
+                or manifest_input["rows"] != len(run["items"])
+            ):
+                raise ValueError(f"{tag} {panel} panel manifest does not reconcile with the verified input and rows")
+            data = panel_manifest.get("data") if isinstance(panel_manifest.get("data"), dict) else {}
+            if data.get("version") != "v3":
+                raise ValueError(f"{tag} {panel} panel manifest does not pin data version v3")
+            receipt_panel = receipt_panels.get(panel)
+            if not isinstance(receipt_panel, dict):
+                raise ValueError(f"immutable tag evaluation receipt {tag} is missing {panel}")
+            receipt_input = receipt_panel.get("input") if isinstance(receipt_panel.get("input"), dict) else {}
+            summary_path_text = str(receipt_panel.get("summary_path") or "").replace("\\", "/")
+            if (
+                receipt_input.get("sha256") != run["input_sha256"]
+                or receipt_panel.get("panel_manifest_sha256") != file_digests["panel_manifest_sha256"]
+                or not summary_path_text.endswith(f"/{tag}/{panel}/summary.json")
+            ):
+                raise ValueError(f"immutable receipt for {tag} {panel} does not reconcile with the panel files")
+        receipt_details.append({"tag": tag, "system": system, "seed": seed, "sha256": sha256_file(receipt_path)})
+    return {
+        "panel_sets": len(expected_panel_dirs),
+        "tags": len(expected_tags),
+        "receipts": receipt_details,
+    }
+
+
+def validate_complete_artifact_reconciliation(
+    root: Path,
+    grid_document: dict[str, Any],
+    runs: dict[tuple[str, int, str], dict[str, Any]],
+    candidate_present: bool,
+) -> dict[str, Any]:
+    grid = verify_reviewed_grid_bytes()
+    run_name, commit, image, entries = _validate_grid_identity(grid_document, candidate_present)
+    _validate_exposure_union(grid_document, candidate_present)
+    smoke = validate_successful_smoke(root, candidate_present)
+    auxiliary = validate_auxiliary_status(root, candidate_present)
+    panels = _validate_panel_file_reconciliation(root, runs, entries, run_name, commit, image, candidate_present)
+    return {
+        "run_name": run_name,
+        "staged_commit": commit,
+        "image_digest": image,
+        "reviewed_grid": grid,
+        "smoke": smoke,
+        "auxiliary": auxiliary,
+        "panels": panels,
+    }
 
 
 def mean_rate(values: list[float]) -> float:
@@ -979,13 +1475,22 @@ def discover_teacher_scores(root: Path, candidate_pins: dict[str, dict[str, Any]
     for path in discover_artifact_paths(root, "teacher-forced-scores.jsonl"):
         summary_path = path.with_name("teacher-forced-summary.json")
         if not summary_path.is_file():
-            continue
+            raise ValueError(f"teacher-forced score file has no summary receipt: {path}")
         summary = json.loads(summary_path.read_text(encoding="utf-8"))
         rows = list(iter_jsonl(path))
-        model = str(summary.get("model", ""))
+        model_value = summary.get("model")
+        if not isinstance(model_value, str) or not model_value:
+            raise ValueError(f"{summary_path} is missing the teacher-forced model")
+        model = model_value
         adapter = summary_adapter_identity(summary, f"{summary_path} adapter identity")
-        prompt_variant = str(summary.get("prompt_variant", ""))
-        seed = int(summary.get("seed", 0))
+        prompt_value = summary.get("prompt_variant")
+        if prompt_value not in {"plain", "instructed"}:
+            raise ValueError(f"{summary_path} is missing the teacher-forced prompt variant")
+        prompt_variant = str(prompt_value)
+        seed_value = summary.get("seed")
+        if type(seed_value) is not int:
+            raise ValueError(f"{summary_path} is missing the integer teacher-forced seed")
+        seed = seed_value
         system = classify_system(model, prompt_variant, "filter", adapter, candidate_pins)
         key = (system, seed, prompt_variant)
         if key in seen:
@@ -994,14 +1499,15 @@ def discover_teacher_scores(root: Path, candidate_pins: dict[str, dict[str, Any]
         output.append(
             {
                 "path": str(path),
+                "summary_path": str(summary_path),
+                "summary": summary,
                 "sha256": sha256_file(path),
                 "system": system,
-                "model": summary.get("model", ""),
+                "model": model,
                 "adapter": adapter,
                 "prompt_variant": prompt_variant,
                 "seed": seed,
                 "rows": rows,
-                "metrics": teacher_forced_metrics(rows),
             }
         )
     return output
@@ -1077,26 +1583,77 @@ def verify_analysis_seal_pin(fresh_eval_dir: Path, manifest: dict[str, Any], fre
 
 
 def require_exact_teacher_outputs(
-    teacher_rows: list[dict[str, Any]], candidate_present: bool, expected_rows: int
+    teacher_rows: list[dict[str, Any]],
+    candidate_present: bool,
+    scoring_specs: dict[str, dict[str, Any]],
+    scoring_input_sha256: str,
+    *,
+    strict_sealed_shape: bool,
 ) -> None:
-    expected = {"tail", "four-shot-base"}
+    expected_roles = {("tail", 42, "plain"), ("four-shot-base", 42, "instructed")}
     if candidate_present:
-        expected.add("candidate")
-    actual = {str(row.get("system")) for row in teacher_rows}
-    missing = sorted(expected - actual)
-    extra = sorted(actual - expected)
-    if missing or extra:
-        parts = []
-        if missing:
-            parts.append(f"missing {missing}")
-        if extra:
-            parts.append(f"extra {extra}")
-        raise ValueError(f"teacher-forced systems are not exact: {'; '.join(parts)}")
-    for row in teacher_rows:
-        if len(row["rows"]) != expected_rows:
-            raise ValueError(
-                f"teacher-forced output for {row['system']} has {len(row['rows'])} rows, expected {expected_rows}"
+        expected_roles.add(("candidate", 42, "plain"))
+    actual_roles = {(str(row.get("system")), row.get("seed"), str(row.get("prompt_variant"))) for row in teacher_rows}
+    if actual_roles != expected_roles or len(teacher_rows) != len(expected_roles):
+        raise ValueError("teacher-forced outputs are not exactly one seed-42 receipt per declared system")
+    scoring_ids = list(scoring_specs)
+    if len(scoring_ids) != len(set(scoring_ids)):
+        raise ValueError("authorship scoring input does not have unique ordered scoring IDs")
+    expected_side_count = EXPECTED_FRESH_CONTEXT_PAIRS * 2 if strict_sealed_shape else len(scoring_specs) // len(AUTHORSHIP_CONDITIONS)
+    for output in teacher_rows:
+        system = output["system"]
+        summary = output["summary"]
+        input_info = summary.get("input") if isinstance(summary.get("input"), dict) else {}
+        score_info = summary.get("scores") if isinstance(summary.get("scores"), dict) else {}
+        if sha256_hex(input_info.get("sha256")) != scoring_input_sha256:
+            raise ValueError(f"teacher-forced {system} input digest does not match the verified scoring input")
+        if type(input_info.get("rows")) is not int or input_info["rows"] != len(scoring_ids):
+            raise ValueError(f"teacher-forced {system} input row count does not match the scoring input")
+        if sha256_hex(score_info.get("sha256")) != output["sha256"]:
+            raise ValueError(f"teacher-forced {system} output digest does not match its immutable receipt")
+        if type(summary.get("rows")) is not int or summary["rows"] != len(scoring_ids):
+            raise ValueError(f"teacher-forced {system} receipt row count is not exact")
+        rows = output["rows"]
+        if len(rows) != len(scoring_ids):
+            raise ValueError(f"teacher-forced {system} output rows are not exact")
+        seen_ids = []
+        sides = set()
+        side_conditions = {}
+        for index, (row, scoring_id) in enumerate(zip(rows, scoring_ids, strict=True)):
+            spec = scoring_specs[scoring_id]
+            context = f"teacher-forced {system} row {index}"
+            for field in ("id", "pair", "side", "condition", "letters", "typed_prefix"):
+                if row.get(field) != spec.get(field):
+                    raise ValueError(f"{context} {field} does not match the ordered scoring input")
+            if row["id"] in seen_ids:
+                raise ValueError(f"teacher-forced {system} has a duplicate scoring ID")
+            seen_ids.append(row["id"])
+            for role, spec_field in (("target", "target"), ("counterpart", "counterpart_target")):
+                value = row.get(role)
+                if not isinstance(value, dict):
+                    raise ValueError(f"{context} is missing the {role} score object")
+                if value.get("text") != spec.get(spec_field):
+                    raise ValueError(f"{context} {role} text does not match the ordered scoring input")
+                if not _finite_score(value.get("seqlogprob")):
+                    raise ValueError(f"{context} {role} seqlogprob is not finite")
+                if type(value.get("tokens")) is not int or value["tokens"] < 1:
+                    raise ValueError(f"{context} {role} token count is missing or malformed")
+            target_score = float(row["target"]["seqlogprob"])
+            counterpart_score = float(row["counterpart"]["seqlogprob"])
+            expected_preference = (
+                "target" if target_score > counterpart_score else "counterpart" if counterpart_score > target_score else "tie"
             )
+            if "preference" in row and row["preference"] != expected_preference:
+                raise ValueError(f"{context} preference disagrees with the finite teacher-forced scores")
+            sides.add((row["pair"], row["side"]))
+            side_conditions.setdefault((row["pair"], row["side"]), set()).add(row["condition"])
+        if seen_ids != scoring_ids:
+            raise ValueError(f"teacher-forced {system} scoring IDs are not the ordered unique scoring input IDs")
+        if len(sides) != expected_side_count:
+            raise ValueError(f"teacher-forced {system} does not cover all authorship sides exactly")
+        incomplete = [key for key, conditions in side_conditions.items() if conditions != set(AUTHORSHIP_CONDITIONS)]
+        if incomplete:
+            raise ValueError(f"teacher-forced {system} does not cover every condition for whole-pair resampling")
 
 
 def check_manifest_hashes(
@@ -1185,15 +1742,27 @@ def analyze(
         authorship_answers,
         strict_sealed_shape=seal_verification is not None,
     )
+    scoring_rows = read_jsonl(fresh_eval_dir / "authorship" / "scoring-input.jsonl")
+    scoring_id_list = [str(row.get("id") or "") for row in scoring_rows]
+    if not all(scoring_id_list) or len(scoring_id_list) != len(set(scoring_id_list)):
+        raise ValueError("authorship scoring input does not have unique ordered scoring IDs")
+    scoring_specs = {str(row["id"]): row for row in scoring_rows}
+    validate_recomputed_scored_evidence(runs, main_answers, authorship_answers)
+    teacher_scores = discover_teacher_scores(root, candidate_pins)
+    require_exact_teacher_outputs(
+        teacher_scores,
+        candidate_present,
+        scoring_specs,
+        sha256_file(fresh_eval_dir / "authorship" / "scoring-input.jsonl"),
+        strict_sealed_shape=seal_verification is not None,
+    )
     if manifest_problems:
         raise ValueError("run input or answer hashes do not match the eval manifest")
-    scoring_specs = {
-        str(row["id"]): row for row in read_jsonl(fresh_eval_dir / "authorship" / "scoring-input.jsonl")
-    }
+    artifact_reconciliation = validate_complete_artifact_reconciliation(root, grid_document, runs, candidate_present)
     replication = analyze_replication(runs, main_answers, candidate_present)
     authorship_generation = analyze_authorship(runs, authorship_answers, scoring_specs, candidate_present)
-    teacher_scores = discover_teacher_scores(root, candidate_pins)
-    require_exact_teacher_outputs(teacher_scores, candidate_present, len(scoring_specs))
+    for teacher_output in teacher_scores:
+        teacher_output["metrics"] = teacher_forced_metrics(teacher_output["rows"])
     document = {
         "schema": 1,
         "kind": "sealed-fresh-prospective-analysis",
@@ -1205,6 +1774,7 @@ def analyze(
         "exposure_union": reporting["exposure_union"],
         "eval_file_hashes": eval_file_hashes,
         "seal_verification": seal_verification,
+        "artifact_reconciliation": artifact_reconciliation,
         "manifest_hash_problems": manifest_problems,
         "manifest_hashes_match": not manifest_problems,
         "training_exposure": exposure,

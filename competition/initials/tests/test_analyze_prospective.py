@@ -4,8 +4,12 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
+from competition.initials.evaluation.decoding import draws_for_ranking, letters_match, visible_ranked_candidates
 from competition.initials.evaluation.jsonl import sha256_file, sha256_text, write_json, write_jsonl
 from competition.initials.evaluation.prospective import authorship_rows
+from competition.initials.evaluation.rerank import candidates_from_draws, pool_for_item, rank_candidates
+from competition.initials.evaluation.scoring import rank_draws, score_item
+from competition.initials.evaluation.text_units import normalize_words
 from competition.initials.scripts.analyze_prospective import BASE_MODEL, SEEDS, analyze, build_exposure_report
 
 TRAINED_TAG = "friday-instruction-tail-checkpoint-1024"
@@ -18,6 +22,9 @@ CANDIDATE_ADAPTER_CONFIG_SHA256 = "c" * 64
 CANDIDATE_ADAPTER_WEIGHT_SHA256 = "b" * 64
 TAIL_ADAPTER_PATH = "/mnt/halo/adapters/round10/friday-instruction-tail/checkpoint-1024"
 CANDIDATE_ADAPTER_PATH = "/mnt/halo/stage3-ce/r10-stage3-ce-v1/checkpoint-1024"
+RUN_NAME = "synthetic-reporting-run"
+STAGED_COMMIT = "1" * 40
+IMAGE_DIGEST = "sha256:" + "2" * 64
 
 
 def adapter_identity(path, tag, config_sha256, weight_sha256):
@@ -82,16 +89,63 @@ def scored_item(row_id, letters, target, first_text=None, wording="new", near_du
         "sampler": declared_sampler(seed),
         "draw_request": declared_request(seed),
         "draws": draws,
-        "ranked": [{"text": first}, {"text": target}],
-        "scores": {
-            "exact_words@1": True,
-            "exact_words@3": True,
-            "exact_words@5": True,
-            "exact_punctuation@1": False,
-            "exact_punctuation@3": False,
-            "exact_punctuation@5": False,
-        },
+        "_target": target,
     }
+
+
+def complete_scored_item(item, decode, rank):
+    target = item.pop("_target")
+    letters = item["letters"]
+    draws = item["draws"]
+    candidates = candidates_from_draws(draws, letters)
+    if rank.startswith("seqlogprob"):
+        normalized_positions = {}
+        for raw_index, draw in enumerate(draws):
+            draw_text = " ".join(draw.strip().split())
+            if not draw_text or not letters_match(draw_text, letters):
+                continue
+            normalized_positions.setdefault(normalize_words(draw_text), raw_index)
+        converted = []
+        for position, candidate in enumerate(candidates):
+            row = dict(candidate)
+            row["first_draw"] = normalized_positions[normalize_words(row["text"])]
+            row["seqlogprob"] = -0.25 - 0.01 * position
+            row["sequence_count"] = int(row["count"])
+            converted.append(row)
+        candidates = converted
+    ranked_draws, filter_fallback = draws_for_ranking(draws, letters, decode)
+    legacy_ranked = rank_draws(ranked_draws, letters)
+    rank_fallback = False
+    if rank == "freq":
+        pre_display = legacy_ranked
+    elif candidates:
+        pre_display = rank_candidates(candidates, rank, 1.0)
+    else:
+        pre_display = legacy_ranked
+        rank_fallback = True
+    ranked = visible_ranked_candidates(pre_display, letters, decode)
+    mismatch_count = sum(1 for draw in draws if not letters_match(draw, letters))
+    decode_info = {"mode": decode, "letter_mismatches": mismatch_count, "filter_fallback": filter_fallback}
+    if len(ranked) != len(pre_display):
+        decode_info["display_suppressed_candidates"] = len(pre_display) - len(ranked)
+    pool = pool_for_item(candidates, target, draws, ranked)
+    item.update(
+        {
+            "ranked": ranked,
+            "candidates": candidates,
+            "target_index": int(pool["target_index"]),
+            "pool": pool,
+            "scores": score_item(target, ranked),
+            "scoring": {"requests": 0, "candidates": 0, "wall_seconds": 0.0},
+            "base_scoring": {"requests": 0, "candidates": 0, "wall_seconds": 0.0},
+            "rank": {"mode": rank, "mix_weight": 1.0, "fallback_to_freq": rank_fallback, "score_candidates": False},
+            "decode": decode_info,
+            "agreement": {"top1_share": 1.0 if ranked else 0.0},
+            "payload_seed": item["sampler"]["seed"],
+            "max_tokens": 40,
+        }
+    )
+    return item
 
 
 def input_row(row_id, letters, group=None, pair=""):
@@ -118,17 +172,39 @@ def output_tag(system, seed):
 def write_run(root, system, seed, panel, rows, model, prompt_variant, decode, input_sha256, answers_sha256, adapter=None):
     out = root / output_tag(system, seed) / panel
     out.mkdir(parents=True)
-    write_jsonl(out / "scored-items.jsonl", rows)
+    rank = "freq" if decode == "regex" else "seqlogprob"
+    completed = [complete_scored_item(dict(row), decode, rank) for row in rows]
+    raw_rows = [{key: value for key, value in row.items() if key != "scores"} for row in completed]
+    write_jsonl(out / "per-item.jsonl", raw_rows)
+    write_jsonl(out / "scored-items.jsonl", completed)
+    panel_manifest = {
+        "schema": 1,
+        "panel": panel,
+        "input": {"path": f"synthetic/{panel}/model-input.jsonl", "sha256": input_sha256, "rows": len(completed)},
+        "selected_rows": len(completed),
+        "recipe": {"status": "unknown", "note": "synthetic fixture"},
+        "training_files": [],
+        "data": {"version": "v3", "manifest_sha256": "0" * 64},
+        "label_source": "input_rows",
+        "label_counts": {"input": {}, "selected": {}},
+    }
+    write_json(out / "panel-manifest.json", panel_manifest)
     summary = {
+        "schema": 1,
         "model": model,
         "seed": seed,
         "split": panel,
         "prompt": {"variant": prompt_variant},
         "decode": {"mode": decode},
-        "rank": {"mode": "freq" if decode == "regex" else "seqlogprob"},
-        "input": {"sha256": input_sha256},
+        "rank": {"mode": rank},
+        "input": {"path": f"synthetic/{panel}/model-input.jsonl", "sha256": input_sha256, "rows": len(completed)},
         "answers": {"sha256": answers_sha256},
         "sampler": declared_sampler(seed),
+        "artifacts": {
+            "per_item_sha256": sha256_file(out / "per-item.jsonl"),
+            "scored_items_sha256": sha256_file(out / "scored-items.jsonl"),
+            "panel_manifest_sha256": sha256_file(out / "panel-manifest.json"),
+        },
         "base_model": {
             "model": BASE_MODEL,
             "revision": "a72c56a64fbff24246ca8ffb44e7e445c1d08631",
@@ -155,44 +231,90 @@ def teacher_score_row(target_score=-1.0, counterpart_score=-2.0, spec=None):
         "side": spec["side"],
         "condition": spec["condition"],
         "letters": spec["letters"],
+        "typed_prefix": spec.get("typed_prefix", ""),
         "target": {"text": spec["target"], "seqlogprob": target_score, "tokens": 4},
         "counterpart": {"text": spec["counterpart_target"], "seqlogprob": counterpart_score, "tokens": 4},
         "cost": {"scoring": {"requests": 2, "total_tokens": 8}},
     }
 
 
-def write_teacher_output(root, system, model, prompt_variant, smoke=False, smoke_key="", adapter=None, scoring=None):
+def write_teacher_output(
+    root,
+    system,
+    model,
+    prompt_variant,
+    smoke=False,
+    smoke_key="",
+    adapter=None,
+    scoring=None,
+    input_path=None,
+):
     out = root / "smoke" / smoke_key / "teacher-forced" if smoke else root / "auxiliary" / "teacher-forced" / system
     out.mkdir(parents=True, exist_ok=True)
     rows = [teacher_score_row(spec=spec) for spec in scoring] if scoring is not None else [teacher_score_row()]
     write_jsonl(out / "teacher-forced-scores.jsonl", rows)
+    input_sha256 = sha256_file(input_path) if input_path is not None else "0" * 64
+    input_rows = len(scoring) if scoring is not None else 1
     summary = {
         "schema": 1,
         "kind": "fresh-authorship-teacher-forced-scores",
+        "input": {"path": str(input_path or "synthetic-teacher-input.jsonl"), "sha256": input_sha256, "rows": input_rows},
         "model": model,
         "prompt_variant": prompt_variant,
         "seed": 42,
         "rows": len(rows),
+        "scores": {
+            "path": str(out / "teacher-forced-scores.jsonl"),
+            "sha256": sha256_file(out / "teacher-forced-scores.jsonl"),
+        },
     }
     if adapter is not None:
         summary["adapter"] = dict(adapter)
     write_json(out / "teacher-forced-summary.json", summary)
 
 
-def write_smoke_outputs(root):
+def write_smoke_outputs(root, include_candidate=True):
     smoke_systems = {
         "tail-filter-seqlogprob": (TRAINED_TAG, "plain", "filter"),
         "candidate-filter-seqlogprob": (CANDIDATE_TAG, "plain", "filter"),
         "base-filter-seqlogprob": (BASE_MODEL, "instructed", "filter"),
         "base-regex": (BASE_MODEL, "instructed", "regex"),
     }
+    if not include_candidate:
+        smoke_systems.pop("candidate-filter-seqlogprob")
     (root / "smoke").mkdir(parents=True, exist_ok=True)
-    write_json(root / "smoke" / "fresh-smoke-gate.json", {"kind": "fresh-smoke-gate", "ok": True})
+    generation = []
+    teacher_rows = []
+    for key in smoke_systems:
+        row_count = 3 if key == "base-regex" else 1
+        evidence_keys = [f"{key}-row" if row_count == 1 else f"{key}-row-{index}" for index in range(row_count)]
+        generation.append(
+            {
+                "system": key,
+                "rows": row_count,
+                "draws_per_row": 128,
+                "row_times": dict.fromkeys(evidence_keys, 0.25),
+                "row_evidence": {row_id: {"draws": 128} for row_id in evidence_keys},
+            }
+        )
+        if key.endswith("filter-seqlogprob"):
+            teacher_rows.append({"system": key, "rows": 1})
+    write_json(
+        root / "smoke" / "fresh-smoke-gate.json",
+        {
+            "schema": 1,
+            "kind": "fresh-smoke-gate",
+            "enabled": True,
+            "ok": True,
+            "generation": generation,
+            "teacher_forced": teacher_rows,
+        },
+    )
     for key, (model, prompt_variant, decode) in smoke_systems.items():
         output = root / "smoke" / key / "output"
         output.mkdir(parents=True, exist_ok=True)
         panel = f"smoke-{key}"
-        write_jsonl(output / "scored-items.jsonl", [scored_item(f"{key}-row", "s w c g", "surely we can go")])
+        write_jsonl(output / "scored-items.jsonl", [complete_scored_item(scored_item(f"{key}-row", "s w c g", "surely we can go"), decode, "seqlogprob" if decode == "filter" else "freq")])
         write_json(
             output / "summary.json",
             {
@@ -206,10 +328,65 @@ def write_smoke_outputs(root):
             },
         )
     write_teacher_output(root, "tail", TRAINED_TAG, "plain", smoke=True, smoke_key="tail-filter-seqlogprob")
-    write_teacher_output(root, "candidate", CANDIDATE_TAG, "plain", smoke=True, smoke_key="candidate-filter-seqlogprob")
+    if include_candidate:
+        write_teacher_output(root, "candidate", CANDIDATE_TAG, "plain", smoke=True, smoke_key="candidate-filter-seqlogprob")
     write_teacher_output(
         root, "four-shot-base", BASE_MODEL, "instructed", smoke=True, smoke_key="base-filter-seqlogprob"
     )
+
+
+def write_evaluation_receipts(root, systems):
+    for system in systems:
+        model = {"tail": TRAINED_TAG, "candidate": CANDIDATE_TAG}.get(system, BASE_MODEL)
+        prompt_variant = "plain" if system in {"tail", "candidate"} else "instructed"
+        decode = "regex" if system == "constrained-base" else "filter"
+        rank = "freq" if decode == "regex" else "seqlogprob"
+        for seed in SEEDS:
+            tag = output_tag(system, seed)
+            panels = {}
+            for panel in ("fresh-main", "fresh-authorship"):
+                panel_dir = root / tag / panel
+                summary = json.loads((panel_dir / "summary.json").read_text(encoding="utf-8"))
+                panels[panel] = {
+                    "panel": panel,
+                    "input": dict(summary["input"]),
+                    "summary_path": str(panel_dir / "summary.json"),
+                    "panel_manifest_sha256": summary["artifacts"]["panel_manifest_sha256"],
+                }
+            document = {
+                "schema": 1,
+                "kind": "evaluation",
+                "run_name": RUN_NAME,
+                "commit": STAGED_COMMIT,
+                "image_digest": IMAGE_DIGEST,
+                "seed": seed,
+                "decode": decode,
+                "row_limit": 0,
+                "wording": "all",
+                "draws": 128,
+                "temperature": 1.0,
+                "top_k": 0,
+                "top_p": 1.0,
+                "min_p": 0.0,
+                "prompt_variant": prompt_variant,
+                "rank": rank,
+                "mix_weight": 1.0,
+                "score_base": False,
+                "score_candidates": False,
+                "model": {
+                    "spec": model,
+                    "kind": "adapter" if system in {"tail", "candidate"} else "base",
+                    "tag": model,
+                    "served_model": model,
+                    "base_model": BASE_MODEL,
+                    "base_revision": "a72c56a64fbff24246ca8ffb44e7e445c1d08631",
+                },
+                "panels": panels,
+                "general": {"enabled": False, "categories": {}},
+                "data": {"version": "v3", "manifest_sha256": "0" * 64},
+                "training_labels": {"files": []},
+            }
+            write_json(root / tag / "evaluation-summary.json", document)
 
 
 def write_exposure_training_rows(path, texts):
@@ -315,22 +492,58 @@ def write_grid_summary(root, include_candidate=True):
             },
         }
     nominee = adapter_pin.get("candidate") if include_candidate else None
-    write_json(
-        root / "grid-summary.json",
-        {
-            "schema": 1,
-            "kind": "evaluation-grid",
-            "adapter_pin": adapter_pin,
-            "nominee": nominee,
-            "promotion_endpoint": "candidate_minus_tail" if include_candidate else "not_applicable",
-            "status": "ok",
-            "exit_code": 0,
-            "failed_entries": [],
-            "stopped": None,
-            "failure": None,
-            "auxiliary": {"ok": True, "problems": [], "errors": []},
-        },
+    systems = ("tail", "candidate", "four-shot-base", "constrained-base") if include_candidate else (
+        "tail",
+        "four-shot-base",
+        "constrained-base",
     )
+    entries = []
+    position = 1
+    for system in systems:
+        for seed in SEEDS:
+            tag = output_tag(system, seed)
+            entries.append(
+                {
+                    "position": position,
+                    "entry_index": position - 1,
+                    "tag": tag,
+                    "seed": seed,
+                    "panels": ["fresh-main", "fresh-authorship"],
+                    "general": False,
+                    "data_version": "v3",
+                    "output_dir": str(root / tag),
+                    "wall_seconds": 1.0 + position / 100.0,
+                }
+            )
+            position += 1
+    document = {
+        "schema": 1,
+        "kind": "evaluation-grid",
+        "run_name": RUN_NAME,
+        "commit": STAGED_COMMIT,
+        "image_digest": IMAGE_DIGEST,
+        "entries": entries,
+        "adapter_pin": adapter_pin,
+        "nominee": nominee,
+        "promotion_endpoint": "candidate_minus_tail" if include_candidate else "not_applicable",
+        "status": "ok",
+        "exit_code": 0,
+        "failed_entries": [],
+        "stopped": None,
+        "failure": None,
+        "auxiliary": {"ok": True, "problems": [], "errors": []},
+    }
+    if not include_candidate:
+        document["exposure_union"] = {
+            "stages": ["parent", "replay", "tail"],
+            "excluded": [
+                {
+                    "stage": "stage3",
+                    "reason": "stage 3 is excluded because it is not in the shipped weights",
+                }
+            ],
+        }
+    write_json(root / "grid-summary.json", document)
 
 
 def write_analysis_fixture(root: Path, include_candidate=True):
@@ -448,11 +661,34 @@ def write_analysis_fixture(root: Path, include_candidate=True):
                 *hashes["fresh-authorship"],
                 adapter=adapter,
             )
-    write_teacher_output(artifacts, "tail", TRAINED_TAG, "plain", adapter=TAIL_ADAPTER, scoring=scoring)
+    write_evaluation_receipts(artifacts, systems)
+    scoring_input_path = fresh / "authorship" / "scoring-input.jsonl"
+    write_teacher_output(
+        artifacts, "tail", TRAINED_TAG, "plain", adapter=TAIL_ADAPTER, scoring=scoring, input_path=scoring_input_path
+    )
     if include_candidate:
-        write_teacher_output(artifacts, "candidate", CANDIDATE_TAG, "plain", adapter=CANDIDATE_ADAPTER, scoring=scoring)
-    write_teacher_output(artifacts, "four-shot-base", BASE_MODEL, "instructed", scoring=scoring)
-    write_smoke_outputs(artifacts)
+        write_teacher_output(
+            artifacts,
+            "candidate",
+            CANDIDATE_TAG,
+            "plain",
+            adapter=CANDIDATE_ADAPTER,
+            scoring=scoring,
+            input_path=scoring_input_path,
+        )
+    write_teacher_output(artifacts, "four-shot-base", BASE_MODEL, "instructed", scoring=scoring, input_path=scoring_input_path)
+    auxiliary_systems = ["tail"] + (["candidate"] if include_candidate else []) + ["four-shot-base"]
+    write_json(
+        artifacts / "auxiliary" / "fresh-auxiliary-status.json",
+        {
+            "enabled": True,
+            "teacher_forced": [{"system": system} for system in auxiliary_systems],
+            "errors": [],
+            "problems": [],
+            "ok": True,
+        },
+    )
+    write_smoke_outputs(artifacts, include_candidate=include_candidate)
     write_grid_summary(artifacts, include_candidate=include_candidate)
     return artifacts, fresh
 
@@ -713,6 +949,18 @@ class AnalyzeProspectiveTest(unittest.TestCase):
                         row["wording"] = "repeated"
                         row["near_duplicate"] = True
                 write_jsonl(path, rows)
+                raw_path = path.with_name("per-item.jsonl")
+                raw_rows = [json.loads(line) for line in raw_path.read_text(encoding="utf-8").splitlines() if line]
+                for row in raw_rows:
+                    if row["id"] == "main-row":
+                        row["wording"] = "repeated"
+                        row["near_duplicate"] = True
+                write_jsonl(raw_path, raw_rows)
+                summary_path = path.with_name("summary.json")
+                summary = json.loads(summary_path.read_text(encoding="utf-8"))
+                summary["artifacts"]["scored_items_sha256"] = sha256_file(path)
+                summary["artifacts"]["per_item_sha256"] = sha256_file(raw_path)
+                summary_path.write_text(json.dumps(summary), encoding="utf-8")
             output = analyze_with_exposure(
                 artifacts, fresh, root / "analysis.json", stage3_texts=["hello there"]
             )
