@@ -4,11 +4,9 @@
 
 This reproduction plan covers one artifact, checkpoint 1,024 from the instruction-repair stage. The data preparation path has been checked on CPU with the exact staged input bytes. The full one-H100 first-stage plus repair-stage training chain has not yet been re-run from a clean public checkout.
 
-The complete training dataset has been locally staged for validation but not uploaded, so there is no immutable public dataset commit yet. The publication step still has to assemble and upload the complete tree, including the 200,000-row first-stage `train.jsonl`.
+The complete training dataset is staged locally, including the 200,000-row first-stage `train.jsonl`, but it has not been uploaded. The immutable public dataset revision therefore remains the explicit publication substitution value `__PUBLIC_DATASET_REVISION__` until `submission/pin_publication.sh` fills it.
 
-[PENDING_PUBLICATION: immutable complete training-dataset commit]
-
-[PENDING_TRAINING_RESULT: final artifact selection from the matched preference-training experiment. If that experiment passes its pre-registered thresholds, replace the checkpoint, recipes, hashes, results and evaluation evidence in this document with the winning artifact; if it does not, checkpoint 1,024 remains.]
+The First Lost Word experiment missed its pre-registered ship gate, so checkpoint 1,024 remains the measured artifact. Its identity and hashes are centralized in `submission/final-artifact.conf`. If the approved overnight hill climb replaces the artifact, update that block, this document, the result evidence and the model card in the same commit.
 
 ## One command
 
@@ -97,7 +95,7 @@ The updated script's pre-publication preparation path was run on CPU with the st
 
 No GPU training was run during this package preparation. The original integrated training run's trainer state records global step 1,024 of 1,024, final logged loss 0.2202 and final mean token accuracy 0.9650.
 
-The original first-stage run billed 10,603 Modal seconds and the repair stage billed 952 Modal seconds, for 11,555 seconds or 192.58 minutes in all. The manifest rounds this component sum to 194 minutes. The sum is not a clean chained re-run measurement.
+The original first-stage run billed 10,603 Modal seconds and the repair stage billed 952 Modal seconds, for 11,555 seconds or 192.58 minutes in all. The manifest leaves the run-time field empty because this component sum is not a clean chained re-run measurement.
 
 ## Evaluation after reproduction
 
@@ -109,7 +107,7 @@ bash submission/eval_public.sh MODEL_OR_ADAPTER 42
 bash submission/eval_public.sh nvidia/NVIDIA-Nemotron-3.5-Bolt-E2B-BF16 42 instructed
 ```
 
-The first command is the plain base row. The second command evaluates a local adapter directory or, after publication, the final public adapter repository. The third command is the four-shot instructed base row. Replace 42 with 17 and 73 for the other seeds. The final adapter identification is [PENDING_PUBLICATION: final adapter Hugging Face repository ID] at [PENDING_PUBLICATION: immutable final adapter commit].
+The first command is the plain base row. The second command evaluates a local adapter directory or, after publication, the final public adapter repository. The third command is the four-shot instructed base row. Replace 42 with 17 and 73 for the other seeds. The planned adapter repository is `hetanshwaghela/initials-nemotron-e2b-firstletters-lora`; `submission/pin_publication.sh` fills that repository and its immutable revision after upload.
 
 The frozen-panel hashes are:
 
@@ -168,6 +166,4 @@ A separate saved-pool replay diagnostic measured extra-letter value without runn
 
 On 100 synthetic name rows, exact@3 rose from 7 percent without memory text to 54 percent with user-provided memory text under the 32-draw constrained sampled decoder. On 50 intrusion controls, no control fell out of the top three when memory was added. With at most two correction searches, final success was 44 of 50 AAC dialogue rows after a 36-of-50 first screen and 40 of 50 development rows after a 22-of-50 first screen. The measured correction runs had zero regressions, zero locked-word violations and zero typed-letter violations. The correction user is simulated.
 
-[PENDING_FINAL_EVALUATION: sealed fresh-item evaluation of the final artifact]
-
-Do not train on or select against the sealed fresh-item set.
+The sealed fresh-item evaluation of the final artifact has not been run. Do not train on or select against the sealed fresh-item set.

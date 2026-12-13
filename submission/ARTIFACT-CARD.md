@@ -14,13 +14,15 @@ This dataset is for the White Circle Halo Competition. It contains evidence arti
 
 ## Layout
 
-- `training/`: parent and instruction-tail training receipts, adapter publication receipts, trainer-state hashes and the original tail manifest.
+- `training/`: instruction-tail training receipts, adapter publication receipts, trainer-state hashes and the original tail manifest.
 - `validation/`: checkpoint-selection and three-seed general-capability summaries used when checkpoint 1,024 was selected.
-- `frozen/`: frozen-panel aggregate and panel summaries for the base model, the instructed few-shot base model and checkpoint 1,024.
-- `fresh/`: fresh-item evaluation summaries after the sealed run is complete.
-- `reproduction/`: the clean-checkout reproduction receipt and the printed original and reproduced adapter hashes after the one-H100 verification run.
-- `scrub/`: secret-scan and text-scan outputs for the public package.
-- `trajectories/`: redacted agent session archives only if the participant approves their publication.
+- `frozen/`: the recomputed frozen-result manifest, base-model aggregate summaries and a compressed archive of the 54 scored row files.
+- `capabilities/`: exact-search, sampling, memory and correction evaluation summaries.
+- `flw/`: evaluation grid, verification and analysis receipts for the First Lost Word negative result.
+- `scrub/`: final secret-scan and text-scan outputs for the public package.
+- `REDACTIONS.md`: the path redactions applied before publication.
+
+Fresh-item and clean-checkout reproduction evidence are absent because those runs have not happened. Trajectory archives are published separately only if the participant approves them.
 
 ## Integrity
 

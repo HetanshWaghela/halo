@@ -22,7 +22,7 @@ A laptop-sized 2B model using this adapter recovers the intended sentence in thr
 | Exact@3 | 0.78% | 7.71% | 59.15% |
 | Exact@3 on unseen, non-near-duplicate wording | 0.16% | 2.51% | 44.23% |
 
-Release status: this card documents the shipped instruction-repair checkpoint 1,024. The frozen typing comparison has plain-base, four-shot-base and adapter rows at three seeds. Fresh-item evaluation, offline laptop latency and the matched preference-training experiment remain unmeasured and are not claimed.
+Release status: this card documents the shipped instruction-repair checkpoint 1,024. The frozen typing comparison has plain-base, four-shot-base and adapter rows at three seeds. The First Lost Word experiment is measured and missed its ship gate, so it is not part of this artifact. Fresh-item evaluation and offline laptop latency remain unmeasured and are not claimed.
 
 ## What the model does
 
@@ -58,6 +58,12 @@ The shipped adapter continues the first-stage adapter for 1,024 additional optim
 The repair recipe uses learning rate `3.5e-5`, cosine schedule, 32 warmup steps, the same LoRA and batch shape as the first stage, seed 42 and sequential sampling. Checkpoints were written at steps 512 and 1,024. The assembled repair mixture SHA-256 is `cf82ed9b80b9c53e9235dd9b55013e2e0b133e19e1d5d29890488bc57cc7bf73`.
 
 The integrated training run used commit `5ca849c30945167365a9aee0962268028f74052c`, completed global step 1,024 of 1,024, and billed 952 Modal seconds. Checkpoint 512 also passed the shipping gate. Checkpoint 1,024 won the pre-registered tie-break because it had fewer length-cap hits, and it had the better long-panel typing result.
+
+## First Lost Word negative result
+
+A diagnostic showed that the first dropped word of a sentence vanished from independent samples far more often than a matched random word: 61.7% against 26.2%. The pre-registered three-arm test compared training that up-weighted that word, plain continued training on the same rows and equal-length random-word weighting. Up-weighting gained 1.08 exact@3 points over this adapter, but plain continuation gained 1.50 and random weighting 1.23. Directly against plain continuation, the First Lost Word arm was at -0.42 points [-0.89, +0.05]; on long sentences it was at -1.34 points [-2.57, -0.13]. Its ranking was neutral, while fewer right answers remained in its 128-sample pool. It missed the registered bar, so it is not part of this artifact. Each arm was trained once and evaluated with three decoding seeds; the intervals quantify dialogue-sampling uncertainty, not variation across independent training runs.
+
+Plain continuation's +1.50 points is a side finding only. It was selected after all three arms had been seen and had no general-skills check at the decision point.
 
 ## Frozen typing results
 
@@ -140,7 +146,7 @@ Modal ran the shipped chain on H100 capacity. The first-stage training run bille
 - The motor-action figures are simulations, not user-study timings. The predictive keyboard remains better on strict long turns.
 - The two-stage exact-search decoder does not improve accuracy under the paired validation check. It is a latency and interaction design, not an accuracy claim.
 - The offline laptop path has no final batch-one latency measurement on this adapter.
-- The planned preference-training stage is not part of this artifact and has no result yet.
+- The First Lost Word continuation experiment missed its registered ship gate and is not part of this artifact.
 - First-letter prediction can suggest the wrong sentence. The host interface must make correction easy, keep the user's typed letters authoritative and avoid treating a prediction as user intent.
 - The model is a research adapter. It has not been clinically evaluated, and it is not a medical device.
 

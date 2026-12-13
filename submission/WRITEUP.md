@@ -11,7 +11,7 @@ A laptop-sized 2B model recovers the intended sentence in three suggestions 59.1
 | Exact@3 | 0.78% | 7.71% | 59.15% |
 | Exact@3 on unseen, non-near-duplicate wording | 0.16% | 2.51% | 44.23% |
 
-This entry post-trains `nvidia/NVIDIA-Nemotron-3.5-Bolt-E2B-BF16`, revision `a72c56a64fbff24246ca8ffb44e7e445c1d08631`, for first-letter sentence expansion in augmentative and alternative communication. The input is the conversation plus the first letter of each intended word. With constrained decoding, the output is a small ranked set of complete sentences that obey those letters. The shipped artifact is a LoRA adapter, not a decoding-only system.
+This entry post-trains `nvidia/NVIDIA-Nemotron-3.5-Bolt-E2B-BF16`, revision `a72c56a64fbff24246ca8ffb44e7e445c1d08631`, for first-letter sentence expansion in augmentative and alternative communication. The input is the conversation plus the first letter of each intended word. With constrained decoding, the output is a small ranked set of complete sentences that obey those letters. The shipped artifact is a LoRA adapter; constrained decoding is part of the evaluation stack around it.
 
 ## 1. Method
 
@@ -25,33 +25,29 @@ The training data was filtered against the evaluation targets. Exact overlaps of
 
 The pinned first-letter training sources are Taskmaster-2 `d92cb6af`, Persona-Chat `a29567f7`, MultiWOZ 2.2 `fe0c8e65`, ABCD v1.1 `6b8700ce`, STAR `30589750`, the Vertanen AAC Zenodo record `23565608`, BlendedSkillTalk archive hash `5fbed006` and SODA `fdc848ab`. Taskmaster-1 and Taskmaster-3 use the same upstream Taskmaster revision and are evaluation-only; the development panel is drawn from Taskmaster-2 dev. Replay prompts come from OpenAssistant oasst2 `179dd21f` and GSM8K `740312ad`. Their licenses include CC BY 4.0, MIT and Apache 2.0. The dataset card gives the exact source mapping, row counts, filtering and hashes.
 
-### Diagnostic preference training
+### First Lost Word diagnostic training
 
-The next training stage is designed around the model's own measured near misses. It mines new training turns that do not overlap the training or evaluation rows, decodes them with the shipped adapter, and turns the failure cases into preference pairs. The correct sentence is the chosen answer. The rejected answer is one of three measured kinds of mistake:
-
-1. a minimal one-word rival, where the model's sentence differs from the intended sentence at one position; mining prioritizes cases where the intended sentence never appeared in any saved guess list;
-2. a letter-breaking draw, the most probable model output that violates the typed letters;
-3. a close valid rival, another high-scoring letter-valid wrong sentence.
-
-The training objective is reference-free smooth-margin preference optimization: the model is trained to put the chosen answer above the rejected answer without keeping a frozen reference model in memory. Plain supervised training can teach the correct sentence, but it cannot by itself teach the model that its own near miss was wrong. The control arm therefore trains on the same chosen answers, the same row multiplicities, the same replay rows and the same number of updates. The only intended difference is the preference signal.
+The next-stage diagnostic asked whether the model's first unresolved word could be trained directly. The first dropped word of a sentence vanished from independent samples far more often than a matched random word: 61.7% against 26.2%. That finding motivated a token-weighted cross-entropy experiment. One arm up-weighted the first lost word, one control used plain continued training on the same rows, and a second control up-weighted an equal-length random word. The comparison was designed to separate a causal signal from the effect of training longer.
 
 ## 2. Discovery
 
 The failure analysis used 3,024 saved validation rows and compared the shipped adapter's sampled guesses with its deeper exact-search candidates. Exact@3 means that at least one of the first three displayed sentences exactly matches the intended words after the evaluation normalization.
 
-Most failure happens before ranking. In final exact@3 misses, the intended sentence is absent from every saved candidate pool in 83.7% of cases [81.6, 85.8]. Ranking cannot recover those rows because the right sentence was never generated. The strict oracle headroom from exact-search candidates already sitting at ranks 4 to 10 is only 3.02 equal-weighted panel points, or 4.30 points when every deeper candidate is counted. Pool-absent misses exactly one word away from a displayed sentence account for 15.55 points. That anatomy motivated training generation rather than adding another reranker.
+Most failure happens before ranking. In final exact@3 misses, the intended sentence is absent from every saved candidate pool in 83.7% of cases [81.6, 85.8]. Ranking cannot recover those rows because the right sentence was never generated. The strict oracle headroom from exact-search candidates already sitting at ranks 4 to 10 is only 3.02 equal-weighted panel points, or 4.30 points when every deeper candidate is counted. Pool-absent misses exactly one word away from a displayed sentence account for 15.55 points. That anatomy motivated training generation directly.
 
-The uncertainty result is a system capability of the trained adapter plus the constrained sampling stack, not a trained-against-base comparison. The system carries usable information about where it is uncertain. The agreement share of the most common sampled candidate predicts final exact@3 with an equal-weighted AUROC of 0.855. On 482 one-word-away misses where the wrong position is unambiguous, the most uncertain word position is the wrong one 58.1% of the time [53.9, 62.4], against 16.9% for a random position. For proper names the rate is 81.0% [72.2, 89.5]. The signal is not a calibrated probability, and it is much weaker on long turns, so it is evidence that the model localizes some of its own errors, not a stand-alone confidence score.
+The uncertainty result is a system capability of the trained adapter plus the constrained sampling stack. It does not compare training against the base model. The system carries usable information about where it is uncertain. The agreement share of the most common sampled candidate predicts final exact@3 with an equal-weighted AUROC of 0.855. On 482 one-word-away misses where the wrong position is unambiguous, the most uncertain word position is the wrong one 58.1% of the time [53.9, 62.4], against 16.9% for a random position. For proper names the rate is 81.0% [72.2, 89.5]. The signal is uncalibrated, and it is much weaker on long turns. It is evidence that the model localizes some of its own errors; a stand-alone confidence score remains unmeasured.
 
 This capability result and the miss anatomy point to the same conclusion. The model often knows which word it cannot resolve, and in the pool-absent rows the needed word is not in any candidate list. Filtering, paging and reranking cannot create that word. The training stage in the Method section is the direct response.
 
 ## 3. Controlled experiment
 
-The controlled experiment compares the preference-trained adapter with a matched plain-training control. Both arms start from the same shipped checkpoint, see the same correct answers, row multiplicities, replay rows, length mix and update count, and save checkpoints at the same steps. The attribution rule is strict: the preference method is credited only if it beats the matched control with a positive paired interval. A gain over the current checkpoint alone is only evidence that more training helped.
+The controlled experiment compared three training arms under one pre-registered contract. Every arm started from checkpoint 1,024, saw the same correct answers, row multiplicities, replay rows, length mix and update count, and saved checkpoints at the same steps. The First Lost Word arm up-weighted the measured first dropped word. The plain control trained ordinary completion cross-entropy. The random control up-weighted an equal-length random position. The attribution rule was strict: the method was credited only if it beat both controls.
 
-The pre-registered accuracy gate is at least +2.0 exact@3 points over the shipped adapter under identical 128-draw constrained decoding, with a dialogue-clustered lower bound above zero and no validation panel worse by more than 2.5 points. Exact@3 under the two-stage decoder, which takes 32 samples first and exact-searches low-confidence rows, must not regress. The general-behavior gate keeps the mean instruction drop to at most 3.0 points, the worst seed to at most 4.0, the length-cap excess to at most +3, and other categories within 2.5 points. Held-out rule families must be no more than 0.5 points worse than the first-stage adapter. If the accuracy gate fails, the negative result is reported instead of being tuned away.
+The registered accuracy gate required at least +2.0 exact@3 points over the shipped adapter under identical 128-draw constrained decoding, with a positive paired lower bound and no validation panel worse by more than 2.5 points. The method missed that bar. First Lost Word training gained 1.08 exact@3 points over the shipped adapter [+0.27, +1.91]. Plain continuation gained 1.50 [+0.75, +2.23], and random-word weighting gained 1.23 [+0.49, +1.98]. Directly against plain continuation, First Lost Word training was at -0.42 points [-0.89, +0.05]. On long sentences it was at -1.34 points [-2.57, -0.13].
 
-[RESULT PENDING: filled after the matched experiment; if it fails the ship gate this section reports the negative]
+The mechanism explains the sign. Against the controls, the method's ranking was neutral, but its coverage fell: more right answers dropped out of its 128 samples than entered. The weighting narrowed the sample pool, the opposite of its aim. It missed the registered bar and stays outside the shipped artifact. Each arm was trained once and evaluated with three decoding seeds; the intervals quantify dialogue-sampling uncertainty, not variation across independent training runs.
+
+Plain continuation's +1.50 points is a side finding. It was selected only after all three arms had been seen, and it had no general-skills check at the decision point.
 
 ## 4. Results
 
@@ -112,7 +108,7 @@ The model is meant to sit behind a communication interface, so accuracy alone is
 
 ### Motor actions
 
-The motor-action simulation charges initials, suggestion requests, selections, correction actions, retries and fallback typing. The sentence-side replay uses the stored two-stage decoder outputs. Strict acceptance requires exact capitalization and punctuation; normalized acceptance uses the evaluation's word normalization. The hybrid system starts with sentence suggestions and corrections, then falls back to a predictive word keyboard after a final miss. These are system capabilities of the adapter plus decoder and interface policy, not isolated evidence that training beat the base model on this interface task.
+The motor-action simulation charges initials, suggestion requests, selections, correction actions, retries and fallback typing. The sentence-side replay uses the stored two-stage decoder outputs. Strict acceptance requires exact capitalization and punctuation; normalized acceptance uses the evaluation's word normalization. The hybrid system starts with sentence suggestions and corrections, then falls back to a predictive word keyboard after a final miss. These are system capabilities of the adapter plus decoder and interface policy. They do not isolate the effect of training on this interface task.
 
 | System | Strict action saving | Normalized action saving | Strict list reads | Normalized list reads |
 |---|---:|---:|---:|---:|
@@ -120,11 +116,11 @@ The motor-action simulation charges initials, suggestion requests, selections, c
 | Hybrid with keyboard fallback | 45.38% [44.18, 46.57] | 54.76% [53.70, 55.79] | 8.08 | 5.71 |
 | N-gram word keyboard | not comparable | 44.34% [43.99, 44.69] | not comparable | 14.26 |
 
-Actions, display cost and latency need separate readings. On actions, the hybrid saves 45.38% strict and 54.76% normalized. On display cost, it reads 8.08 slates per sentence strict and 5.71 normalized, against 14.26 for the keyboard. The simulation records slate reads, not the number of displayed words, so a word-level reading cost remains unmeasured. On latency, the earlier paired decoder analysis expected 0.67 to 0.77 seconds per sentence for sample-first escalation and 1.66 to 1.76 seconds for exact search on every row; those are server-side decoder measurements, not batch-one laptop latency.
+Actions, display cost and latency need separate readings. On actions, the hybrid saves 45.38% strict and 54.76% normalized. On display cost, it reads 8.08 slates per sentence strict and 5.71 normalized, against 14.26 for the keyboard. The simulation records slate reads; displayed-word reading cost remains unmeasured. On latency, the earlier paired decoder analysis expected 0.67 to 0.77 seconds per sentence for sample-first escalation and 1.66 to 1.76 seconds for exact search on every row; those are server-side decoder measurements; batch-one laptop latency remains unmeasured.
 
 Reading cost changes the ordering. When one slate read costs `r` motor actions, the hybrid's overall strict crossover against the keyboard is `r = 0.207` [0.094, 0.333]. On long turns it is `r = 1.056` [0.694, 1.530]. At zero reading cost the keyboard is cheaper in mean strict cost overall, 26.1 against 27.4 action units, even though the hybrid has the better row-normalized saving.
 
-The keyboard still wins strict long-turn motor actions: it saves 51.47% [50.91, 52.02] and reads 21.76 slates, against the hybrid's 43.47% [41.14, 45.84] and 14.94 reads. The keyboard comparison is normalized-surface accounting, and the simulation uses an oracle-driven user and keyboard after fallback, so these are controlled motor-action estimates, not user-study timings.
+The keyboard still wins strict long-turn motor actions: it saves 51.47% [50.91, 52.02] and reads 21.76 slates, against the hybrid's 43.47% [41.14, 45.84] and 14.94 reads. The keyboard comparison is normalized-surface accounting, and the simulation uses an oracle-driven user and keyboard after fallback, so these are controlled motor-action estimates; user-study timings remain unmeasured.
 
 ### Memory and corrections
 
@@ -148,12 +144,12 @@ The zero counts are not a proof for every future input. They are measured eviden
 
 ## 6. Negative results
 
-- The two-stage exact-search decoder did not beat 128-sample filtering on the paired validation check. It remains useful only as a latency and interaction design, not as an accuracy claim.
+- The two-stage exact-search decoder did not beat 128-sample filtering on the paired validation check. It remains useful only as a latency and interaction design.
 - The predictive keyboard still wins strict long-turn motor actions. A sentence system is not uniformly better than a good word keyboard.
 - A larger teacher model was tested for distillation and dropped because it could not reliably obey the first-letter constraint; on long rows only 0.7% of its guesses were letter-valid.
-- Training with letter-breaking tokens masked out of the probability distribution was cut during design review, not after a failed training run. The concern was that masking removes the normalization pressure that keeps raw samples letter-valid. The planned experiment instead trains against actual letter-breaking draws.
-- A standalone one-word editor path was dropped before training. The planned experiment instead uses the miss anatomy directly as preference data, so no editor result is claimed.
-- Pinning earlier same-speaker phrases produced zero exact repeats in 3,024 validation rows and only three partial-match rows. The phrase shelf remains an interface feature, not an accuracy claim.
+- Training with letter-breaking tokens masked out of the probability distribution was cut during design review before any training run. The concern was that masking removes the normalization pressure that keeps raw samples letter-valid. The tested alternative trained against actual letter-breaking draws and missed its registered ship gate.
+- A standalone one-word editor path was dropped before training. The miss anatomy was tested directly through token weighting instead, so no editor result is claimed.
+- Pinning earlier same-speaker phrases produced zero exact repeats in 3,024 validation rows and only three partial-match rows. The phrase shelf remains an interface feature.
 - The offline laptop path is not yet a measured claim. Export work exists, but there is no final batch-one latency measurement on the shipped adapter.
 - The sealed fresh-item evaluation has not been run. Because short generic exact overlaps remain in first-stage training data, the frozen comparison is not sufficient evidence of fresh-item generalization.
 - No people who use augmentative communication participated in these measurements. The motor-action results are simulations and need interface and user validation.
@@ -200,7 +196,7 @@ base model
   -> capability and decoder checks
 ```
 
-The matched preference-training experiment had not launched when this section was written, so it has no measured GPU seconds or cost yet. Its runbook fixes the stop points before launch: pilot mining at a 20-minute cap, full mining at 90 minutes, smoke training at 13 minutes, each training arm at 26 minutes, the first filter evaluation at 90 minutes, control-arm evaluation at 36 minutes, escalation evaluation at 30 minutes, general evaluation at 28 minutes and a post-decision probe at 20 minutes. It stops after a negative filter result, before control-arm evaluation, escalation, general evaluation and the probe. The midpoint plan is about $12.66 for that negative stop and about $18.14 if every stage continues; the worst-case cap total is $32.82. Those figures are budget plans, not measurements.
+The First Lost Word experiment is a completed negative result outside the shipped training stage. It does not change the shipped artifact or the reproduction command.
 
 ## 8. Reproducibility
 
@@ -222,4 +218,4 @@ It evaluates the six committed frozen panels with 128 draws, temperature 1.0, to
 
 ## Platforms used
 
-Modal ran the Halo H100 training and GPU evaluation. The shipped first-stage plus repair-stage training chain billed 11,555 Modal seconds. The final frozen adapter evaluation grid billed 4,023 seconds, and the base comparison billed 4,375 seconds. Hugging Face hosted the base model and the public replay input. The complete dataset and adapter artifacts are still staged for publication. vLLM served the base model and adapters for evaluation. No other partner platform was used.
+Modal ran the Halo H100 training and GPU evaluation. The shipped first-stage plus repair-stage training chain billed 11,555 Modal seconds. The final frozen adapter evaluation grid billed 4,023 seconds, and the base comparison billed 4,375 seconds. Hugging Face hosts the base model, the complete dataset, the adapter and the evidence artifacts. vLLM served the base model and adapters for evaluation. No other partner platform was used.

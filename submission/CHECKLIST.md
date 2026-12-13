@@ -13,12 +13,11 @@ Status: single-winner package. The shipped adapter is instruction-tail checkpoin
 
 ## Evidence gates before publication
 
-1. Fill `[PENDING: capability re-run on 1,024]` in `MODEL-CARD.md`, `WRITEUP.md` and `REPRODUCE.md` with measurements made on checkpoint 1,024. Do not present the parent-v3 memory, correction or exact-search numbers as final-adapter measurements.
-2. Fill `[PENDING: plain and few-shot base rows, 3 seeds]` with the plain base and instructed few-shot base rows at seeds 42, 17 and 73. Keep the panel names, row counts and seed IDs beside the result.
-3. Fill `[PENDING: fresh set]` after the fresh-set run. Do not train on or select against that set.
-4. If any new result contradicts the current evidence, stop and reassess. Do not edit the decision after the fact without recording why.
-5. Upload the complete dataset and record the immutable commit in `REPRODUCE.md`, `submission.yaml` and `reproduce.sh`. The current marker is `[PENDING: dataset upload and immutable commit]`.
-6. Upload the adapter and replace both `__PUBLIC_ADAPTER_REPO__` and `__PUBLIC_ADAPTER_REVISION__` in `eval_public.sh` with the final values.
+1. Keep the checkpoint-1,024 capability, plain-base and four-shot-base measurements in `MODEL-CARD.md`, `WRITEUP.md` and `REPRODUCE.md` tied to their committed evidence. Do not present parent-v3 memory, correction or exact-search numbers as final-adapter measurements.
+2. Run the sealed fresh-set evaluation before claiming fresh-item generalization. Do not train on or select against that set.
+3. If any new result contradicts the current evidence, stop and reassess. Do not edit the decision after the fact without recording why.
+4. Upload the complete dataset and record the immutable commit in `REPRODUCE.md`, `submission.yaml` and `reproduce.sh` through `submission/pin_publication.sh`.
+5. Upload the adapter and replace both `__PUBLIC_ADAPTER_REPO__` and `__PUBLIC_ADAPTER_REVISION__` in `eval_public.sh` with the final values through the same pinning script.
 7. Run the full clean-checkout reproduction command on one H100 and record the original and reproduced adapter-weight hashes. Bitwise equality is desirable but not required; the exact data, recipe, layout and step count are required.
 8. Run `submission/eval_public.sh` on the public adapter repository after the adapter upload.
 9. Complete the competition manifest, one-page submission description, writeup publication and X post only after the participant approves those publication steps.

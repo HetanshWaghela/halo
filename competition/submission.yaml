@@ -124,11 +124,11 @@ optimization:
 # 5. Post-training tracks                                                                         (ft-* only)
 # ------------------------------------------------------------------------------------------------------------
 finetune:
-  checkpoint: "[PENDING_PUBLICATION: final adapter Hugging Face repository URL]"        # HuggingFace repo with your checkpoint or adapter. Private while you work;
+  checkpoint: "__PUBLICATION_ADAPTER_REPO_URL__"        # HuggingFace repo with your checkpoint or adapter. Private while you work;
                         # make it public for your final submission.
   recipe: "competition/initials/recipes/initials-v3-instruction-tail.yaml"            # path of the Halo config you trained with
   command: "bash submission/reproduce.sh"           # the training command you ran. Its seed goes in result.seed.
-  dataset: "[PENDING_PUBLICATION: complete training dataset Hugging Face URL]"           # where your FULL training dataset is, on HuggingFace
+  dataset: "__PUBLICATION_DATASET_REPO_URL__"           # where your FULL training dataset is, on HuggingFace
   dataset_code: "competition/initials/data"      # path of the code that generated it
   generated_with: ["vLLM: nvidia/NVIDIA-Nemotron-3.5-Bolt-E2B-BF16", "OpenAI: text-davinci-002", "Ollama: llama4:maverick"]    # models that generated the data, each as "<service>: <model>"
   # Substitute the base model id, or a local directory holding the downloaded adapter, for MODEL_OR_ADAPTER,
@@ -139,7 +139,7 @@ finetune:
   #   --output-dir /tmp/initials-general-results
   eval_command: "bash submission/eval_public.sh MODEL_OR_ADAPTER SEED"      # ONE command that scores a model. We run it on the base model and on yours, 3 seeds.
   eval_data: "competition/initials/evaluation/frozen/"         # where your eval data is. Scores for the base model and yours go in result.baseline/.value
-  post: "[PENDING_PUBLICATION: public X post URL]"              # FOR YOUR FINAL SUBMISSION: address of your post on X (https://x.com/<you>/status/<number>)
+  post: "__PUBLICATION_X_POST_URL__"              # FOR YOUR FINAL SUBMISSION: address of your post on X (https://x.com/<you>/status/<number>)
                         # about what you fine-tuned with Halo, with a link to your writeup
 
 # ------------------------------------------------------------------------------------------------------------
@@ -149,7 +149,7 @@ finetune:
 # much, and why. A platform you don't disclose there can't count toward its partner's track.
 partner:
   used: "Modal: all Halo H100 training and GPU evaluation. The first-stage plus instruction-repair training chain billed 11,555 Modal seconds. Final-evidence bills include 4,023 seconds for the frozen adapter grid, 4,375 seconds for the plain and four-shot base comparison, 1,346 seconds for the general check, 593 seconds for the decoder check and 616 seconds for the sampled capability run."          # which partner platforms you used, and for what
-  url: "[PENDING_PUBLICATION: public writeup URL]"           # where to look at what you built, for example a demo
+  url: "__PUBLICATION_WRITEUP_URL__"           # where to look at what you built, for example a demo
   video: ""
 
 # ------------------------------------------------------------------------------------------------------------
@@ -176,15 +176,15 @@ final_review: false
 #   3. Upload the archive to a Hugging Face repository, public by your final submission, and list its
 #      https://huggingface.co/ address here. An archive under 10 MB can be committed instead: list its path,
 #      for example trajectories.tar.gz.
-trajectories: ["[PENDING_PARTICIPANT: approved redacted trajectory archive or none]"]
+trajectories: ["__PUBLICATION_TRAJECTORY_URL__"]
 builds_on:        # anyone else's published work you reused. You only get credit for what you add on top.
   - "munimtechnologies/fewkeys, Apache-2.0, commit 9a86850e6f99fdaaa9b27076b4b9aa6934a54e80"
   - "Cai et al. 2022, first-letter sentence expansion for augmentative communication"
-writeup: "[PENDING_PUBLICATION: public writeup URL]"         # pending: public writeup address
+writeup: "__PUBLICATION_WRITEUP_URL__"         # pending: public writeup address
                     # Required with final_review: true. Keep it online until results are out.
-artifacts: ["[PENDING_PUBLICATION: public evidence artifact Hugging Face URL]"]       # paths with logs, traces or profiles
-agents: [{name: "[PENDING_PARTICIPANT: final agent name]", model: "[PENDING_PARTICIPANT: final agent model]"}]          # pending: final entries and models
-notes: "The measured artifact is checkpoint 1024 from the instruction-repair stage. The adapter uses rank 16. The first-stage mixture contains 200,000 first-letter rows and 12,030 replay rows; the repair mixture contains 16,384 rows. The final-stage recipe is the repair recipe; the first-stage recipe is recorded in extra because the artifact is a continuation of that first stage. The training reproduction downloads hash-pinned public training artifacts and does not rely on a Modal volume. For a four-shot base row, run the eval command with the base model and append instructed as its third argument. [PENDING_TRAINING_RESULT: final artifact selection from the matched preference-training experiment]. __PUBLIC_DATASET_REVISION__ in reproduce.sh and __PUBLIC_ADAPTER_REPO__ and __PUBLIC_ADAPTER_REVISION__ in eval_public.sh must be replaced with the final immutable Hugging Face values before publication. The base commit predates the Halo 1.3.1 merge, so the training image is hopper-1.3.0 and the vLLM eval image is vllm-0.32.0-1.3.0. The run-time field is empty because no clean end-to-end rerun measurement exists; component training times are not a substitute for that measurement."           # free form: anything else the judges should know
+artifacts: ["__PUBLICATION_EVIDENCE_REPO_URL__"]       # paths with logs, traces or profiles
+agents: [{name: "__PARTICIPANT_AGENT_NAME__", model: "__PARTICIPANT_AGENT_MODEL__"}]          # pending: final entries and models
+notes: "The measured artifact is checkpoint 1024 from the instruction-repair stage. The adapter uses rank 16. The first-stage mixture contains 200,000 first-letter rows and 12,030 replay rows; the repair mixture contains 16,384 rows. The final-stage recipe is the repair recipe; the first-stage recipe is recorded in extra because the artifact is a continuation of that first stage. The training reproduction downloads hash-pinned public training artifacts and does not rely on a Modal volume. For a four-shot base row, run the eval command with the base model and append instructed as its third argument. The First Lost Word experiment missed its pre-registered ship gate and is not shipped. submission/final-artifact.conf is the single substitution point for artifact identity and hashes if the approved overnight hill climb replaces the checkpoint. submission/pin_publication.sh fills the immutable Hugging Face repository identifiers and revisions after publication. The base commit predates the Halo 1.3.1 merge, so the training image is hopper-1.3.0 and the vLLM eval image is vllm-0.32.0-1.3.0. The run-time field is empty because no clean end-to-end rerun measurement exists; component training times are not a substitute for that measurement."           # free form: anything else the judges should know
 limitations: "The adapter is a research component for first-letter sentence expansion, not a medical device. It requires a constrained decoder to guarantee that suggestions match the typed letters. Exact search costs about 1 to 8 seconds per sentence on one H100 and is not the default interactive path. The sealed fresh-item evaluation has not been run, and the clean end-to-end training re-run has not been measured. Short formulaic exact overlaps remain in the first-stage training data after decontamination. The offline laptop path is not measured on this adapter, and no people who use augmentative communication participated in these measurements."     # free form: where it does not help, what it costs, what you did not test
 # Name the exact model you worked on as `model` under `extra`, by its Hub ID: submissions are compared on the same
 # model and GPU type. If you measured with a reference row, also name it as `reference_row`.

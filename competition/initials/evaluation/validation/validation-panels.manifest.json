@@ -51,7 +51,7 @@
   },
   "schema": 1,
   "sources": {
-    "seen": "/Users/Hetansh/halo-comp/research-r10/valsets/out/MANIFEST.json",
-    "unseen": "/Users/Hetansh/halo-comp/data-friday/MANIFEST2.json"
+    "seen": "<local-path>",
+    "unseen": "<local-path>"
   }
 }

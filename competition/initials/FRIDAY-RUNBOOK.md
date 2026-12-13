@@ -9,13 +9,13 @@ One integration limit is explicit: the merged code cannot put the base-answer jo
 Run every command from the repository root:
 
 ```bash
-cd /Users/Hetansh/halo-comp/research-r10/integrate/repo
+cd <local-path>
 ```
 
 Use this Python for local validation because the host `python3` does not have the Modal or test dependencies:
 
 ```bash
-PY=/Users/Hetansh/halo-comp/research-r10/fsa-merge/.venv/bin/python
+PY=<local-path>
 ```
 
 | name | value |
@@ -111,7 +111,7 @@ Upload the pinned typing file. The `/longdata` directory does not exist before t
 
 ```bash
 modal volume put initials-halo-runs \
-  /Users/Hetansh/halo-comp/data-friday/friday-typing-14336-u.jsonl \
+  <local-path> \
   /longdata/friday-typing-14336-u.jsonl
 mkdir -p ../out/friday-volume-checks
 modal volume get initials-halo-runs \
@@ -122,13 +122,13 @@ shasum -a 256 ../out/friday-volume-checks/friday-typing-14336-u.jsonl
 
 The hash command must print `e842424e70adaba81b4aeb2be75be0567729726f2fde941befb0b1cc17a99ee5`. Do not pipe stdout from `modal volume get` into `shasum`; download the file first and hash the downloaded bytes.
 
-A person must read `/Users/Hetansh/halo-comp/research-r10/replayfix/out2/prompt-sample-30.jsonl` before the 09:00 answer spend. A wrong-speaker prompt, a rule that cannot be satisfied, or evaluation wording in a prompt blocks GPU 1.
+A person must read `<local-path>` before the 09:00 answer spend. A wrong-speaker prompt, a rule that cannot be satisfied, or evaluation wording in a prompt blocks GPU 1.
 
 Materialize the four scaled adapters in the shared volume. The CPU Modal helper reads only the pinned parent adapter and writes `/mnt/halo/adapters/round10/scale-adapters.manifest.json` plus the four adapter directories.
 
 ```bash
 mkdir -p ../out/friday-guarded
-/Users/Hetansh/halo-comp/bin/modal_guarded.sh ../out/friday-guarded/scale-adapters.log \
+<local-path> ../out/friday-guarded/scale-adapters.log \
   run competition/initials/scripts/modal_scale_adapters.py \
   --expected-input-weight-sha256 5f10b98083f5491228872d306c53e8152a34a576d58b224130c532b094e8a8b0
 ```
@@ -140,7 +140,7 @@ Stop condition: a parent-hash mismatch, an incomplete existing output, or a diff
 ### Base answers for the replay prompts
 
 ```bash
-/Users/Hetansh/halo-comp/bin/modal_guarded.sh ../out/friday-guarded/base-answers.log \
+<local-path> ../out/friday-guarded/base-answers.log \
   run --detach competition/initials/scripts/modal_replay_answers.py \
   --run-name friday-replay-base \
   --prompt-sha256 d24361f853ee83519398e415f1fb3d968630fe2e820f5d5689efc16ce837ba41
@@ -173,7 +173,7 @@ Stop conditions:
 Launch this grid after the adapter materialization command has finished. It can run in parallel with the base-answer job if Modal capacity allows; it does not read the answers.
 
 ```bash
-/Users/Hetansh/halo-comp/bin/modal_guarded.sh ../out/friday-guarded/gpu1-scale-pools.log \
+<local-path> ../out/friday-guarded/gpu1-scale-pools.log \
   run --detach competition/initials/scripts/modal_serve.py \
   --mode grid \
   --grid competition/initials/evaluation/grids/adapter-scale-round10.grid.json \
@@ -217,7 +217,7 @@ modal volume get initials-halo-runs \
 Then launch the integrated validate-assemble-hash-train job:
 
 ```bash
-/Users/Hetansh/halo-comp/bin/modal_guarded.sh ../out/friday-guarded/tail-train.log \
+<local-path> ../out/friday-guarded/tail-train.log \
   run --detach competition/initials/scripts/modal_instruction_tail.py \
   --run-name friday-instruction-tail \
   --answer-run-name friday-replay-base \
@@ -254,7 +254,7 @@ Cost: the Modal timeout is 90 minutes, a hard cost ceiling of about $6.44. The G
 Run the three-entry screen grid after the tail job publishes both adapters. Entry 1 is the v3-main reference needed by `decide_tail.py`; entries 2 and 3 are the two tail checkpoints.
 
 ```bash
-/Users/Hetansh/halo-comp/bin/modal_guarded.sh ../out/friday-guarded/tail-screens.log \
+<local-path> ../out/friday-guarded/tail-screens.log \
   run --detach competition/initials/scripts/modal_serve.py \
   --mode grid \
   --grid competition/initials/evaluation/grids/friday-tail-screen-round10.grid.json \
@@ -302,7 +302,7 @@ Exit 0 means **advance to the three-repeat full general check**; it does not mea
 If the screen exits nonzero, stop the tail. If it exits 0, read `selected_checkpoint.label` from `screen-decision.json` and launch only the matching confirmation grid. For checkpoint 512:
 
 ```bash
-/Users/Hetansh/halo-comp/bin/modal_guarded.sh ../out/friday-guarded/tail-confirm-512.log \
+<local-path> ../out/friday-guarded/tail-confirm-512.log \
   run --detach competition/initials/scripts/modal_serve.py \
   --mode grid \
   --grid competition/initials/evaluation/grids/friday-tail-confirm-512-round11.grid.json \
@@ -312,7 +312,7 @@ If the screen exits nonzero, stop the tail. If it exits 0, read `selected_checkp
 For checkpoint 1,024:
 
 ```bash
-/Users/Hetansh/halo-comp/bin/modal_guarded.sh ../out/friday-guarded/tail-confirm-1024.log \
+<local-path> ../out/friday-guarded/tail-confirm-1024.log \
   run --detach competition/initials/scripts/modal_serve.py \
   --mode grid \
   --grid competition/initials/evaluation/grids/friday-tail-confirm-1024-round11.grid.json \
@@ -352,7 +352,7 @@ The five-row real-adapter smoke already ran at 10:51 IST. It functionally passed
 Launch the lean grid with this exact guarded command:
 
 ```bash
-/Users/Hetansh/halo-comp/bin/modal_guarded.sh ../out/friday-guarded/gpu2-beam-lean.log \
+<local-path> ../out/friday-guarded/gpu2-beam-lean.log \
   run --detach competition/initials/scripts/modal_serve.py \
   --mode grid \
   --grid competition/initials/evaluation/grids/friday-beam-lean-round12.grid.json \
@@ -391,14 +391,14 @@ Every beam artifact stores the full `candidates` list with sequence scores where
 Warm the teacher snapshot on CPU before attaching the H100:
 
 ```bash
-PYTHONPATH=. /Users/Hetansh/halo-comp/bin/modal_guarded.sh ../out/friday-guarded/teacher-prefetch.log \
+PYTHONPATH=. <local-path> ../out/friday-guarded/teacher-prefetch.log \
   run competition/initials/scripts/modal_teacher_prefetch.py
 ```
 
 Run the five-row smoke first. It loads the real teacher, searches five real rows, writes `/mnt/halo/teacher-gate/teacher-gate-r10-smoke/verdict.json` with status `smoke_complete`, and exits nonzero on an error or cap. The smoke verdict is operational evidence only; it cannot be finalized into a teacher pass.
 
 ```bash
-PYTHONPATH=. /Users/Hetansh/halo-comp/bin/modal_guarded.sh ../out/friday-guarded/teacher-gate-smoke.log \
+PYTHONPATH=. <local-path> ../out/friday-guarded/teacher-gate-smoke.log \
   run competition/initials/scripts/modal_teacher_gate.py \
   --gate-rows competition/initials/evaluation/validation/gate300u.jsonl \
   --student-exact /mnt/halo/results/friday-gpu2-beam/initials-v3-checkpoint-13252-beam-rank-seqlogprob-data-v3/gate600u/scored-items.jsonl \
@@ -416,7 +416,7 @@ PYTHONPATH=. /Users/Hetansh/halo-comp/bin/modal_guarded.sh ../out/friday-guarded
 Run the full gate against the real GPU 1 and GPU 2 artifacts only after the smoke exits 0:
 
 ```bash
-PYTHONPATH=. /Users/Hetansh/halo-comp/bin/modal_guarded.sh ../out/friday-guarded/teacher-gate-full.log \
+PYTHONPATH=. <local-path> ../out/friday-guarded/teacher-gate-full.log \
   run --detach competition/initials/scripts/modal_teacher_gate.py \
   --gate-rows competition/initials/evaluation/validation/gate300u.jsonl \
   --student-exact /mnt/halo/results/friday-gpu2-beam/initials-v3-checkpoint-13252-beam-rank-seqlogprob-data-v3/gate600u/scored-items.jsonl \
@@ -446,7 +446,7 @@ Cost: the cap is 3,776 seconds, 62.93 H100-minutes, $4.50. Stop at the cap, at t
 The H100 run ends in `style_review_required` after the exact generation and diagnostics. It does not generate the decisional style sample. Generate the 50 primary replies through the pinned HF Inference Providers route (`deepinfra`, approved model revision verified before the first request):
 
 ```bash
-HFSTYLE=/Users/Hetansh/halo-comp/data-friday/teacher-style
+HFSTYLE=<local-path>
 mkdir -p "$HFSTYLE"
 $PY -m competition.initials.scripts.teacher_hosted_style \
   --gate-rows competition/initials/evaluation/validation/gate300u.jsonl \
@@ -458,7 +458,7 @@ $PY -m competition.initials.scripts.teacher_hosted_style \
 The command writes the sample and a review template, prints token use and the estimated provider cost, and refuses if the provider estimate crosses $0.50. Stop if the provider is not live, the Hub revision differs from `4d7ae4984b7db7de8f8457170b3f1a419ee76d52`, any row fails, or the cost cap trips. Copy the template to `review-primary.json`, keep its `sample_sha256` unchanged, fill `bad_count`, `bad_row_ids` drawn only from the 50 sampled row ids, `reviewer` and `notes`, then finalize the primary read:
 
 ```bash
-PYTHONPATH=. /Users/Hetansh/halo-comp/bin/modal_guarded.sh ../out/friday-guarded/teacher-finalize-primary.log \
+PYTHONPATH=. <local-path> ../out/friday-guarded/teacher-finalize-primary.log \
   run competition/initials/scripts/modal_teacher_gate.py \
   --finalize-only \
   --run-name teacher-gate-r10-v1 \
@@ -471,7 +471,7 @@ Finalization copies the hosted sample into the run directory, validates its 50 r
 If every accuracy check passed and only the style check failed, reopen the one repair slot. This is a CPU bookkeeping call, not another H100 generation:
 
 ```bash
-PYTHONPATH=. /Users/Hetansh/halo-comp/bin/modal_guarded.sh ../out/friday-guarded/teacher-repair-open.log \
+PYTHONPATH=. <local-path> ../out/friday-guarded/teacher-repair-open.log \
   run competition/initials/scripts/modal_teacher_gate.py \
   --repair-style-only \
   --run-name teacher-gate-r10-v1
@@ -491,7 +491,7 @@ $PY -m competition.initials.scripts.teacher_hosted_style \
 Copy the repair template to `review-repair.json`, fill it under the same hash and row-id rules, and finalize the repaired sample:
 
 ```bash
-PYTHONPATH=. /Users/Hetansh/halo-comp/bin/modal_guarded.sh ../out/friday-guarded/teacher-finalize-repair.log \
+PYTHONPATH=. <local-path> ../out/friday-guarded/teacher-finalize-repair.log \
   run competition/initials/scripts/modal_teacher_gate.py \
   --finalize-only \
   --run-name teacher-gate-r10-v1 \
@@ -515,10 +515,10 @@ The output must be `complete True`. Upload the unseen-validation dialogue exclus
 
 ```bash
 modal volume put initials-halo-runs \
-  /Users/Hetansh/halo-comp/data-friday/exclude-dialogue-ids-u.txt \
+  <local-path> \
   /teacher-inputs/exclude-dialogue-ids-u.txt
 
-PYTHONPATH=. /Users/Hetansh/halo-comp/bin/modal_guarded.sh ../out/friday-guarded/teacher-tranche.log \
+PYTHONPATH=. <local-path> ../out/friday-guarded/teacher-tranche.log \
   run --detach competition/initials/scripts/modal_teacher_tranche.py \
   --route hosted \
   --gate-verdict /mnt/halo/teacher-gate/teacher-gate-r10-v1/verdict.json \
@@ -552,7 +552,7 @@ Use the round-10 trigger, not the older lane wording: run the rescue only if the
 Download the inputs locally:
 
 ```bash
-KLB=/Users/Hetansh/halo-comp/data-friday/kl-block
+KLB=<local-path>
 mkdir -p "$KLB/inputs" "$KLB/build"
 modal volume get initials-halo-runs \
   /instruction-replay/friday-replay-base/instruction-replay-answers.jsonl \
@@ -609,7 +609,7 @@ modal volume get initials-halo-runs \
   ../out/friday-tail-decision/published-adapters.json
 TAIL_ADAPTER_SHA=$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print(next(x["sha256"]["adapter_model.safetensors"] for x in d["checkpoints"] if x["path"].endswith("checkpoint-1024")))' \
   ../out/friday-tail-decision/published-adapters.json)
-/Users/Hetansh/halo-comp/bin/modal_guarded.sh ../out/friday-guarded/kl-rescue-smoke.log \
+<local-path> ../out/friday-guarded/kl-rescue-smoke.log \
   run --detach competition/initials/scripts/modal_app.py \
   --mode klrescue-smoke \
   --recipe competition/initials/recipes/initials-v4-klrescue.yaml \
@@ -624,7 +624,7 @@ Stop conditions: the first `distillation_loss` must be finite and positive; the 
 ### Run the full rescue
 
 ```bash
-/Users/Hetansh/halo-comp/bin/modal_guarded.sh ../out/friday-guarded/kl-rescue-full.log \
+<local-path> ../out/friday-guarded/kl-rescue-full.log \
   run --detach competition/initials/scripts/modal_app.py \
   --mode klrescue \
   --recipe competition/initials/recipes/initials-v4-klrescue.yaml \

@@ -8,7 +8,7 @@
 - Reference row (optimization tracks): not applicable
 - Best-use tracks: Modal
 - Team lead: @HetanshWaghela
-- Branch of the public fork that holds the final code: [PENDING_PUBLICATION: final public branch]
+- Branch of the public fork that holds the final code: r10-final
 
 ## What changed and why
 
@@ -16,7 +16,7 @@ This submission post-trains Nemotron 3.5 Bolt E2B for first-letter sentence expa
 
 The measured artifact is checkpoint 1,024 from the instruction-repair stage. A rank-16 LoRA adapter first trains on 200,000 first-letter rows and 12,030 replay rows, then continues for 1,024 optimizer steps on 16,384 typing and replay rows. The first stage improved typing but regressed instruction following. The repair stage reduced that regression while retaining the typing behavior.
 
-[PENDING_TRAINING_RESULT: final artifact selection from the matched preference-training experiment. If that experiment passes its pre-registered thresholds, replace the artifact, training details, hashes and result values on this page with the winning checkpoint; if it does not, checkpoint 1,024 remains.]
+The First Lost Word experiment missed its pre-registered ship gate, so it is not part of the shipped artifact. The artifact identity and hashes are centralized in `submission/final-artifact.conf` in case the approved overnight hill climb replaces this checkpoint with a newly measured winner.
 
 ## Result
 
@@ -30,7 +30,7 @@ The measurement conditions are seeds 42, 17 and 73; 128 draws; temperature 1.0; 
 bash submission/reproduce.sh
 ```
 
-The command trains on one H100. Its complete data download is blocked on [PENDING_PUBLICATION: immutable complete training-dataset commit]. The manifest leaves the run-time field empty because no clean chained re-run has been measured.
+The command trains on one H100. Its complete data download is pinned through `submission/reproduce.sh`; the immutable public dataset revision remains `__PUBLIC_DATASET_REVISION__` until the dataset repository exists and `submission/pin_publication.sh` fills it. The manifest leaves the run-time field empty because no clean chained re-run has been measured.
 
 The evaluation command is:
 
@@ -38,7 +38,7 @@ The evaluation command is:
 bash submission/eval_public.sh MODEL_OR_ADAPTER SEED
 ```
 
-Use seeds 42, 17 and 73. Passing the base model identifier evaluates the plain base row. Appending `instructed` evaluates the four-shot base row. The final adapter identification is [PENDING_PUBLICATION: final adapter Hugging Face repository ID] at [PENDING_PUBLICATION: immutable final adapter commit].
+Use seeds 42, 17 and 73. Passing the base model identifier evaluates the plain base row. Appending `instructed` evaluates the four-shot base row. The planned adapter repository is `hetanshwaghela/initials-nemotron-e2b-firstletters-lora`; `submission/pin_publication.sh` fills that repository and its immutable revision after upload.
 
 ## What it builds on
 
@@ -51,4 +51,4 @@ The adapter is a research text-prediction component, not a complete communicatio
 
 ## Acknowledgment
 
-- Rules read and accepted by: [PENDING_PARTICIPANT: GitHub handle] on [PENDING_PARTICIPANT: acknowledgment date]
+- Rules read and accepted by: __ENTRANT_ACK_HANDLE__ on __ENTRANT_ACK_DATE__

@@ -18,7 +18,7 @@
       "hard_cap_minutes": 30,
       "modal_timeout_minutes": 38,
       "worst_case_cost_usd": 2.717,
-      "launch_line": "cd /Users/Hetansh/halo-comp/research-r10/eval-prep/repo && RUN_NAME=\"r10-evalprep-tail-u-filter128-s42-$(date -u +%Y%m%dT%H%M%SZ)\" && mkdir -p /Users/Hetansh/halo-comp/research-r10/eval-prep/out && /Users/Hetansh/halo-comp/bin/modal_guarded.sh \"/Users/Hetansh/halo-comp/research-r10/eval-prep/out/${RUN_NAME}.log\" run --detach competition/initials/scripts/modal_serve.py --mode grid --grid competition/initials/evaluation/grids/evalprep-tail-u-filter128-seed42.grid.json --run-name \"$RUN_NAME\" --hard-cap-minutes 30"
+      "launch_line": "cd <local-path> && RUN_NAME=\"r10-evalprep-tail-u-filter128-s42-$(date -u +%Y%m%dT%H%M%SZ)\" && mkdir -p <local-path> && <local-path> \"<local-path>\" run --detach competition/initials/scripts/modal_serve.py --mode grid --grid competition/initials/evaluation/grids/evalprep-tail-u-filter128-seed42.grid.json --run-name \"$RUN_NAME\" --hard-cap-minutes 30"
     },
     "seeds42_and_17_same_warm_container": {
       "cap_cost_usd": 4.147,
@@ -39,7 +39,7 @@
       "modal_timeout_minutes": 58,
       "worst_case_cost_usd": 4.147,
       "incremental_seed17_cost_usd": 1.25,
-      "launch_line": "cd /Users/Hetansh/halo-comp/research-r10/eval-prep/repo && RUN_NAME=\"r10-evalprep-tail-u-filter128-s42s17-$(date -u +%Y%m%dT%H%M%SZ)\" && mkdir -p /Users/Hetansh/halo-comp/research-r10/eval-prep/out && /Users/Hetansh/halo-comp/bin/modal_guarded.sh \"/Users/Hetansh/halo-comp/research-r10/eval-prep/out/${RUN_NAME}.log\" run --detach competition/initials/scripts/modal_serve.py --mode grid --grid competition/initials/evaluation/grids/evalprep-tail-u-filter128-seeds42-17.grid.json --run-name \"$RUN_NAME\" --hard-cap-minutes 50"
+      "launch_line": "cd <local-path> && RUN_NAME=\"r10-evalprep-tail-u-filter128-s42s17-$(date -u +%Y%m%dT%H%M%SZ)\" && mkdir -p <local-path> && <local-path> \"<local-path>\" run --detach competition/initials/scripts/modal_serve.py --mode grid --grid competition/initials/evaluation/grids/evalprep-tail-u-filter128-seeds42-17.grid.json --run-name \"$RUN_NAME\" --hard-cap-minutes 50"
     }
   },
   "cost_rate_usd_per_h100_hour": 4.29,

@@ -44,7 +44,7 @@
     }
   ],
   "kind": "evalprep-cost-estimate",
-  "launch_line": "cd /Users/Hetansh/halo-comp/research-r10/eval-prep/repo && RUN_NAME=\"r10-evalprep-base-frozen-public-$(date -u +%Y%m%dT%H%M%SZ)\" && mkdir -p /Users/Hetansh/halo-comp/research-r10/eval-prep/out && /Users/Hetansh/halo-comp/bin/modal_guarded.sh \"/Users/Hetansh/halo-comp/research-r10/eval-prep/out/${RUN_NAME}.log\" run --detach competition/initials/scripts/modal_serve.py --mode frozen-public --run-name \"$RUN_NAME\" --hard-cap-minutes 130",
+  "launch_line": "cd <local-path> && RUN_NAME=\"r10-evalprep-base-frozen-public-$(date -u +%Y%m%dT%H%M%SZ)\" && mkdir -p <local-path> && <local-path> \"<local-path>\" run --detach competition/initials/scripts/modal_serve.py --mode frozen-public --run-name \"$RUN_NAME\" --hard-cap-minutes 130",
   "measurement_basis": {
     "cautious_instructed_prompt_factor": 1.1,
     "fixed_overhead_seconds": 20.0,

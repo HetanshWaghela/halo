@@ -10,10 +10,12 @@ The script trains the v3 parent, validates and assembles the verified instructio
 tail, trains 1,024 tail steps, and copies the final checkpoint.
 
 Outputs stay under /tmp. Set INITIALS_REPRODUCE_ROOT to choose another work
-directory. The default dataset revision is the publication placeholder
-__PUBLIC_DATASET_REVISION__; replace it with the final immutable commit of
-hetanshwaghela/initials-data before publication. INITIALS_DATA_REVISION can
-override the revision for a pre-publication check. INITIALS_TAIL_ARTIFACT_DIR
+directory. The default dataset revision must be the final immutable commit
+of hetanshwaghela/initials-data; before publication the script refuses the
+placeholder. The artifact identity and hashes come from
+submission/final-artifact.conf, the single substitution point for a replacement
+final artifact. INITIALS_DATA_REVISION can override the revision for a
+pre-publication check. INITIALS_TAIL_ARTIFACT_DIR
 can point at a local tail directory and INITIALS_PARENT_DATA_DIR at a local
 processed v3 directory during that check. INITIALS_PREPARE_ONLY=1 stops after
 validating and assembling the data. INITIALS_REBUILD_PARENT_DATA=1 rebuilds the
@@ -38,8 +40,15 @@ DATA_REVISION=${INITIALS_DATA_REVISION:-__PUBLIC_DATASET_REVISION__}
 DATA_BASE_URL="https://huggingface.co/datasets/$DATA_REPO/resolve/$DATA_REVISION"
 REPLAY_URL="$DATA_BASE_URL/replay/general-sd.jsonl"
 BASE_URL="https://huggingface.co/nvidia/NVIDIA-Nemotron-3.5-Bolt-E2B-BF16/resolve/a72c56a64fbff24246ca8ffb44e7e445c1d08631"
-ORIGINAL_WEIGHT_SHA256=7e8c17b0174984f89546de06d92321bf6c29f2ef606317065b1d6a0250cd8560
-CONFIG_SHA256=d2c239523cb0ab5078e6471693dacc006b721c01f434493d7e1fa30c49557410
+ARTIFACT_ENV=${INITIALS_ARTIFACT_ENV:-$ROOT/submission/final-artifact.conf}
+if [ ! -f "$ARTIFACT_ENV" ]; then
+  echo "final artifact manifest is missing: $ARTIFACT_ENV" >&2
+  exit 2
+fi
+# shellcheck source=submission/final-artifact.conf
+. "$ARTIFACT_ENV"
+ORIGINAL_WEIGHT_SHA256=$ARTIFACT_WEIGHT_SHA256
+CONFIG_SHA256=$ARTIFACT_CONFIG_SHA256
 
 if [ "$DATA_REVISION" = "__PUBLIC_DATASET_REVISION__" ]; then
   echo "INITIALS_DATA_REVISION is still the publication placeholder; set it to the immutable public dataset commit" >&2
@@ -101,7 +110,7 @@ fetch() {
 }
 
 mkdir -p "$WORK"
-printf 'shipped_adapter=checkpoint-1024\n'
+printf 'shipped_adapter=%s\n' "$ARTIFACT_ID"
 printf 'work=%s\n' "$WORK"
 
 VOLUME=$WORK/volume-inputs
