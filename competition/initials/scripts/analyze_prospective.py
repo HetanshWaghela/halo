@@ -20,7 +20,11 @@ from competition.initials.evaluation.prospective import (
 
 BASE_MODEL = "nvidia/NVIDIA-Nemotron-3.5-Bolt-E2B-BF16"
 SEEDS = [42, 17, 73]
-REPLICATION_SYSTEMS = ("trained", "four-shot-base", "constrained-base")
+REPLICATION_SYSTEMS = ("tail", "candidate", "four-shot-base", "constrained-base")
+TAIL_MODEL_TAGS = {
+    "friday-instruction-tail-checkpoint-1024",
+    "/mnt/halo/adapters/round10/friday-instruction-tail/checkpoint-1024",
+}
 REPLICATION_METRICS = ("first_raw", "first3_raw", "top3_final", "pool_valid", "pool_any")
 AUTHORSHIP_RATE_KEYS = (
     "own_context_recovery_top3",
@@ -37,7 +41,7 @@ def classify_system(model: str, prompt_variant: str, decode: str) -> str:
     if decode == "regex":
         return "constrained-base"
     if model != BASE_MODEL:
-        return "trained"
+        return "tail" if model in TAIL_MODEL_TAGS else "candidate"
     if prompt_variant == "instructed":
         return "four-shot-base"
     return "plain-base"
@@ -99,15 +103,20 @@ def replication_subset_metrics(seed_results: dict[str, dict[str, Any]]) -> dict[
 
 
 def replication_comparison_results(cells: dict[tuple[str, int], list[dict[str, Any]]]) -> dict[str, Any]:
-    if not cells.get(("trained", SEEDS[0])):
+    if not cells.get(("tail", SEEDS[0])) or not cells.get(("candidate", SEEDS[0])):
         return {}
     comparisons = {}
-    for base_system in ("four-shot-base", "constrained-base"):
-        for trained_metric in ("first_raw", "first3_raw", "top3_final"):
-            label = f"trained_{trained_metric}_minus_{base_system}_pool_valid"
-            comparisons[label] = paired_bootstrap_difference(
-                cells, "trained", trained_metric, base_system, "pool_valid", SEEDS
-            )
+    for trained_system in ("tail", "candidate"):
+        for base_system in ("four-shot-base", "constrained-base"):
+            for trained_metric in ("first_raw", "first3_raw", "top3_final"):
+                label = f"{trained_system}_{trained_metric}_minus_{base_system}_pool_valid"
+                comparisons[label] = paired_bootstrap_difference(
+                    cells, trained_system, trained_metric, base_system, "pool_valid", SEEDS
+                )
+    for metric in ("first_raw", "first3_raw", "top3_final", "pool_valid"):
+        comparisons[f"candidate_{metric}_minus_tail_{metric}"] = paired_bootstrap_difference(
+            cells, "candidate", metric, "tail", metric, SEEDS
+        )
     return comparisons
 
 
@@ -262,10 +271,14 @@ def analyze_authorship(
     comparisons = {}
     for metric in bootstrap_cells:
         metric_key = metric
-        for base_system in ("four-shot-base", "constrained-base"):
-            comparisons[f"trained_{metric}_minus_{base_system}"] = paired_bootstrap_difference(
-                bootstrap_cells[metric], "trained", metric_key, base_system, metric_key, SEEDS
-            )
+        for trained_system in ("tail", "candidate"):
+            for base_system in ("four-shot-base", "constrained-base"):
+                comparisons[f"{trained_system}_{metric}_minus_{base_system}"] = paired_bootstrap_difference(
+                    bootstrap_cells[metric], trained_system, metric_key, base_system, metric_key, SEEDS
+                )
+        comparisons[f"candidate_{metric}_minus_tail_{metric}"] = paired_bootstrap_difference(
+            bootstrap_cells[metric], "candidate", metric_key, "tail", metric_key, SEEDS
+        )
     return {"systems": per_system, "comparisons": comparisons, "artifacts": artifacts}
 
 
@@ -306,7 +319,7 @@ def discover_memory_summaries(root: Path) -> list[dict[str, Any]]:
 
 def auxiliary_completeness(document: dict[str, Any]) -> dict[str, Any]:
     teacher_systems = {str(row.get("system")) for row in document["authorship_teacher_forced"]}
-    expected = {"trained", "four-shot-base"}
+    expected = {"tail", "candidate", "four-shot-base"}
     return {
         "expected_teacher_forced_systems": sorted(expected),
         "missing_teacher_forced_systems": sorted(expected - teacher_systems),

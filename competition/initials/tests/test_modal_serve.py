@@ -2209,13 +2209,25 @@ class FreshCustomPanelTest(unittest.TestCase):
             modal_serve.main.info.raw_f(mode="grid", grid="grid.json", hard_cap_minutes=1.0)
         spawn.assert_not_called()
 
-    def test_fresh_adapter_pin_rejects_missing_or_substituted_trained_adapter(self):
+    def test_fresh_adapter_pin_requires_the_tail_and_allows_one_candidate(self):
         fresh = {"panels": ["fresh-main"], "general": False}
+        candidate = "/mnt/halo/stage3-ce/r10-stage3-ce-v1/checkpoint-1024"
         with self.assertRaisesRegex(ValueError, "requires the pinned trained adapter"):
             modal_serve.validate_fresh_adapter_pin([{**fresh, "model": "base"}])
-        with self.assertRaisesRegex(ValueError, "must be exactly"):
-            modal_serve.validate_fresh_adapter_pin([{**fresh, "model": "/mnt/halo/adapters/other/checkpoint-1"}])
+        with self.assertRaisesRegex(ValueError, "requires the pinned trained adapter"):
+            modal_serve.validate_fresh_adapter_pin([{**fresh, "model": candidate}])
         modal_serve.validate_fresh_adapter_pin([{**fresh, "model": str(modal_serve.PINNED_FRESH_ADAPTER)}])
+        modal_serve.validate_fresh_adapter_pin(
+            [{**fresh, "model": str(modal_serve.PINNED_FRESH_ADAPTER)}, {**fresh, "model": candidate}]
+        )
+        with self.assertRaisesRegex(ValueError, "at most the pinned tail and one candidate"):
+            modal_serve.validate_fresh_adapter_pin(
+                [
+                    {**fresh, "model": str(modal_serve.PINNED_FRESH_ADAPTER)},
+                    {**fresh, "model": candidate},
+                    {**fresh, "model": "/mnt/halo/adapters/other/checkpoint-1"},
+                ]
+            )
 
     def test_pinned_fresh_adapter_file_hashes_are_verified(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -2322,6 +2334,10 @@ class FreshSmokeGateTest(unittest.TestCase):
     def test_smoke_entry_selection_covers_all_required_server_paths(self):
         selected = modal_serve.select_fresh_smoke_entries(self.fresh_entries())
         self.assertEqual(set(modal_serve.FRESH_SMOKE_SYSTEMS), set(selected))
+        self.assertEqual(str(modal_serve.PINNED_FRESH_ADAPTER), selected["tail-filter-seqlogprob"]["model"])
+        self.assertEqual(
+            "/mnt/halo/stage3-ce/r10-stage3-ce-v1/checkpoint-1024", selected["candidate-filter-seqlogprob"]["model"]
+        )
         regex_rows = modal_serve.fresh_smoke_row_specs("regex")
         self.assertEqual("su w c g", regex_rows[1]["letters"])
         self.assertEqual(modal_serve.FRESH_SMOKE_REGEX_CANARY_ROW_ID, regex_rows[2]["id"])
@@ -2368,8 +2384,8 @@ class FreshSmokeGateTest(unittest.TestCase):
             server.server_close()
             thread.join(timeout=5)
         self.assertTrue(document["enabled"])
-        self.assertEqual(3, len(document["generation"]))
-        self.assertEqual(2, len(document["teacher_forced"]))
+        self.assertEqual(4, len(document["generation"]))
+        self.assertEqual(3, len(document["teacher_forced"]))
         regex = next(row for row in document["generation"] if row["system"] == "base-regex")
         self.assertEqual({"smoke-regex", "smoke-regex-override", modal_serve.FRESH_SMOKE_REGEX_CANARY_ROW_ID}, set(regex["row_times"]))
         self.assertEqual(
@@ -2519,11 +2535,12 @@ class FreshSmokeGateTest(unittest.TestCase):
             def fake_resolve_model(value):
                 if value == "base":
                     return {"kind": "base", "tag": "base", "served_model": modal_serve.BASE_MODEL, "adapter": None, "spec": value}
+                tag = modal_serve.model_tag(Path(value))
                 return {
                     "kind": "adapter",
-                    "tag": "trained",
-                    "served_model": "trained",
-                    "adapter": root / "adapter",
+                    "tag": tag,
+                    "served_model": tag,
+                    "adapter": Path(value),
                     "spec": value,
                 }
 
@@ -2673,11 +2690,12 @@ class FreshRuntimePreflightTest(unittest.TestCase):
                             "adapter": None,
                             "spec": value,
                         }
+                    tag = modal_serve.model_tag(Path(value))
                     return {
                         "kind": "adapter",
-                        "tag": "trained",
-                        "served_model": "trained",
-                        "adapter": root / "adapter",
+                        "tag": tag,
+                        "served_model": tag,
+                        "adapter": Path(value),
                         "spec": value,
                     }
 
@@ -2746,11 +2764,12 @@ class FreshRuntimePreflightTest(unittest.TestCase):
                         "adapter": None,
                         "spec": value,
                     }
+                tag = modal_serve.model_tag(Path(value))
                 return {
                     "kind": "adapter",
-                    "tag": "trained",
-                    "served_model": "trained",
-                    "adapter": root / "adapter",
+                    "tag": tag,
+                    "served_model": tag,
+                    "adapter": Path(value),
                     "spec": value,
                 }
 
@@ -2812,11 +2831,12 @@ class FreshSmokeOnlyTest(unittest.TestCase):
                         "adapter": None,
                         "spec": value,
                     }
+                tag = modal_serve.model_tag(Path(value))
                 return {
                     "kind": "adapter",
-                    "tag": "trained",
-                    "served_model": "trained",
-                    "adapter": root / "adapter",
+                    "tag": tag,
+                    "served_model": tag,
+                    "adapter": Path(value),
                     "spec": value,
                 }
 
@@ -2900,11 +2920,12 @@ class FreshSmokeOnlyTest(unittest.TestCase):
                         "adapter": None,
                         "spec": value,
                     }
+                tag = modal_serve.model_tag(Path(value))
                 return {
                     "kind": "adapter",
-                    "tag": "trained",
-                    "served_model": "trained",
-                    "adapter": root / "adapter",
+                    "tag": tag,
+                    "served_model": tag,
+                    "adapter": Path(value),
                     "spec": value,
                 }
 
@@ -2977,7 +2998,12 @@ class FreshAuxiliaryTest(unittest.TestCase):
             entries = [
                 {
                     "panels": ["fresh-main", "fresh-authorship"],
-                    "model": "/mnt/halo/adapters/winner/checkpoint-1",
+                    "model": str(modal_serve.PINNED_FRESH_ADAPTER),
+                    "options": {"decode": "filter", "prompt_variant": "plain"},
+                },
+                {
+                    "panels": ["fresh-main", "fresh-authorship"],
+                    "model": str(modal_serve.PINNED_FRESH_ADAPTER),
                     "options": {"decode": "filter", "prompt_variant": "plain"},
                 },
                 {
@@ -3011,8 +3037,8 @@ class FreshAuxiliaryTest(unittest.TestCase):
                 mock.patch.object(modal_serve, "score_file", side_effect=fake_score),
             ):
                 output = modal_serve.run_fresh_auxiliary_outputs(entries, "http://127.0.0.1:8123", root / "grid", deadline=10**12)
-            self.assertEqual(2, len(scoring_calls))
-            self.assertEqual({"trained", "four-shot-base"}, {row["system"] for row in output["teacher_forced"]})
+            self.assertEqual(3, len(scoring_calls))
+            self.assertEqual({"tail", "candidate", "four-shot-base"}, {row["system"] for row in output["teacher_forced"]})
             self.assertNotIn("memory_privacy", output)
             self.assertTrue(output["ok"])
             self.assertTrue(all(call[1]["deadline"] == 10**12 for call in scoring_calls))
@@ -3024,7 +3050,7 @@ class FreshAuxiliaryTest(unittest.TestCase):
             root = Path(temporary)
             output = {
                 "enabled": True,
-                "teacher_forced": [{"system": "trained"}],
+                "teacher_forced": [{"system": "tail"}, {"system": "candidate"}],
                 "errors": [{"kind": "teacher_forced", "system": "four-shot-base", "error": "RuntimeError('boom')"}],
             }
             finalized = modal_serve.finalize_fresh_auxiliary_output(output, root)

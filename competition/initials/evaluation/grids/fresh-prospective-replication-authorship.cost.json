@@ -2,7 +2,7 @@
   "schema": 1,
   "kind": "evalprep-cost-estimate",
   "status": "prepared_not_launched",
-  "run": "sealed fresh replication, context-then-override authorship and teacher-forced diagnostic",
+  "run": "sealed fresh replication, context-then-override authorship and teacher-forced diagnostic for the pinned tail plus one stage-3 candidate",
   "grid": "competition/initials/evaluation/grids/fresh-prospective-replication-authorship.grid.json",
   "model": "/mnt/halo/adapters/round10/friday-instruction-tail/checkpoint-1024",
   "preconditions": [
@@ -12,12 +12,14 @@
     "run bash submission/fresh/seal.sh before any fresh model output exists",
     "run python -m competition.initials.scripts.prepare_prospective_inputs --root . in that checkout",
     "commit submission/fresh/eval so the Modal image carries the exact hashed input and hidden-answer files",
+    "train or otherwise produce the stage-3 candidate at /mnt/halo/stage3-ce/r10-stage3-ce-v1/checkpoint-1024 before launch; the grid carries exactly one candidate besides the pinned tail",
     "verify the first grid model path is the pinned adapter path; the job re-verifies the two adapter file hashes remotely",
     "the launcher refuses tracked or untracked dirt under competition/initials or submission/fresh before spawn",
     "the job verifies the v3 parent train/replay files and the persisted instruction-tail mixture hashes before fresh generation"
   ],
   "systems": [
-    "trained pinned adapter, plain prompt, filter decoding, sequence-probability ranking",
+    "pinned tail adapter, plain prompt, filter decoding, sequence-probability ranking",
+    "stage-3 candidate adapter, plain prompt, filter decoding, sequence-probability ranking",
     "four-shot base, instructed prompt, filter decoding, sequence-probability ranking",
     "regex-constrained four-shot base, instructed prompt, per-row letter automaton through structured_outputs.regex, frequency ranking"
   ],
@@ -26,10 +28,10 @@
     "fresh_main_per_system_seed": 200,
     "authorship_per_system_seed": 320,
     "combined_per_system_seed": 520,
-    "systems_times_seeds": 9,
-    "sampled_rows_total_upper_bound": 4680,
+    "systems_times_seeds": 12,
+    "sampled_rows_total_upper_bound": 6240,
     "teacher_forced_rows_per_scoring_system": 320,
-    "teacher_forced_scoring_systems": 2
+    "teacher_forced_scoring_systems": 3
   },
   "measurement_basis": {
     "source": "decoder-check-filter128-round20-12120220 measured 900 rows; prior eval-prep cost files use the same H100 measurement",
@@ -41,19 +43,19 @@
     "longer_context_and_regex_margin": "estimate adds a 25 percent throughput margin because pair contexts, instructed prompts and regex structured outputs are not represented in the 900-row measurement"
   },
   "expected_minutes_range": [
-    37.0,
-    45.0
+    51.0,
+    57.0
   ],
   "expected_cost_usd_range": [
-    2.65,
-    3.22
+    3.65,
+    4.08
   ],
-  "hard_cap_minutes": 60,
-  "modal_timeout_minutes": 68,
+  "hard_cap_minutes": 75,
+  "modal_timeout_minutes": 83,
   "modal_timeout_margin_minutes": 8,
   "cost_rate_usd_per_h100_hour": 4.29,
-  "cap_cost_usd": 4.29,
-  "worst_case_cost_usd": 4.862,
+  "cap_cost_usd": 5.36,
+  "worst_case_cost_usd": 5.93,
   "worst_case_cost_basis": "(hard_cap_minutes + modal_timeout_margin_minutes) x cost_rate_usd_per_h100_hour / 60",
   "cost_labels": {
     "expected_cost_usd_range": "estimate",
@@ -62,7 +64,7 @@
   },
   "hard_cap_behavior": "The in-job deadline stops before the next grid entry or inside a running entry; completed artifacts, grid-summary.json, grid-stopped.json and billing records are written before the job exits nonzero. The outer Modal function timeout is hard_cap_minutes plus 8 minutes.",
   "no_overwrite": "evaluate_grid creates the run root atomically and refuses to launch evaluation work if /mnt/halo/results/<run-name> already exists.",
-  "launch_line": "cd /Users/Hetansh/halo-comp/research-r10/eval-prep/repo && RUN_NAME=\"r10-fresh-prospective-$(date -u +%Y%m%dT%H%M%SZ)\" && mkdir -p /Users/Hetansh/halo-comp/research-r10/eval-prep/out && /Users/Hetansh/halo-comp/bin/modal_guarded.sh \"/Users/Hetansh/halo-comp/research-r10/eval-prep/out/${RUN_NAME}.log\" run --detach competition/initials/scripts/modal_serve.py --mode grid --grid competition/initials/evaluation/grids/fresh-prospective-replication-authorship.grid.json --run-name \"$RUN_NAME\" --hard-cap-minutes 60",
+  "launch_line": "cd /Users/Hetansh/halo-comp/research-r10/eval-prep/repo && RUN_NAME=\"r10-fresh-prospective-$(date -u +%Y%m%dT%H%M%SZ)\" && mkdir -p /Users/Hetansh/halo-comp/research-r10/eval-prep/out && /Users/Hetansh/halo-comp/bin/modal_guarded.sh \"/Users/Hetansh/halo-comp/research-r10/eval-prep/out/${RUN_NAME}.log\" run --detach competition/initials/scripts/modal_serve.py --mode grid --grid competition/initials/evaluation/grids/fresh-prospective-replication-authorship.grid.json --run-name \"$RUN_NAME\" --hard-cap-minutes 75",
   "analysis_line": "python -m competition.initials.scripts.analyze_prospective --run-root <local-copy-of-/mnt/halo/results/RUN_NAME> --fresh-eval-dir submission/fresh/eval --output <analysis-output.json>",
   "stop_conditions": [
     "nonzero evaluation command",
@@ -76,12 +78,13 @@
     "teacher_forced": {
       "rows_per_system": 320,
       "systems": [
-        "trained",
+        "tail",
+        "candidate",
         "four-shot-base"
       ],
       "estimated_minutes_range": [
-        1.0,
-        3.0
+        1.5,
+        4.5
       ],
       "note": "two candidates per row, parallel workers 8; diagnostic only"
     },
@@ -90,7 +93,7 @@
       "estimated_cost_usd_range": "estimate"
     }
   },
-  "expected_cost_basis": "4680 upper-bound 128-draw grid rows scaled from the measured filter-128 row time with a 25 percent context/regex margin, plus one server startup and teacher-forced scoring. All are estimates; no fresh run was launched.",
+  "expected_cost_basis": "6240 upper-bound 128-draw grid rows scaled from the measured filter-128 row time with a 25 percent context/regex margin, plus one server startup and teacher-forced scoring for tail, candidate and four-shot base. All are estimates; no fresh run was launched.",
   "excluded_diagnostics": {
     "memory_privacy": "not part of the one-shot fresh job; the grid neither runs it nor requires its outputs"
   },
@@ -111,15 +114,24 @@
     "hard_cap_minutes": 15,
     "modal_timeout_minutes": 23,
     "expected_minutes_range": [
-      6.0,
-      10.0
+      7.0,
+      11.0
     ],
     "expected_cost_usd_range": [
-      0.43,
-      0.72
+      0.5,
+      0.79
     ],
     "worst_case_cost_usd": 1.645,
-    "cost_basis": "one server startup measured at 260.8 to 396.444 seconds plus an estimated 1 to 3 minute smoke and small overhead; the worst case is (15 + 8) minutes at $4.29 per H100-hour, before queue, provisioning, storage, network and billing granularity",
+    "cost_basis": "one server startup measured at 260.8 to 396.444 seconds plus an estimated 2 to 4 minute four-system smoke and small overhead; the worst case is (15 + 8) minutes at $4.29 per H100-hour, before queue, provisioning, storage, network and billing granularity",
     "launch_line": "cd /Users/Hetansh/halo-comp/research-r10/eval-prep/repo && RUN_NAME=\"r10-fresh-smoke-only-$(date -u +%Y%m%dT%H%M%SZ)\" && mkdir -p /Users/Hetansh/halo-comp/research-r10/eval-prep/out && /Users/Hetansh/halo-comp/bin/modal_guarded.sh \"/Users/Hetansh/halo-comp/research-r10/eval-prep/out/${RUN_NAME}.log\" run --detach competition/initials/scripts/modal_serve.py --mode smoke-only --grid competition/initials/evaluation/grids/fresh-prospective-replication-authorship.grid.json --run-name \"$RUN_NAME\" --hard-cap-minutes 15"
+  },
+  "models": [
+    "/mnt/halo/adapters/round10/friday-instruction-tail/checkpoint-1024",
+    "/mnt/halo/stage3-ce/r10-stage3-ce-v1/checkpoint-1024",
+    "nvidia/NVIDIA-Nemotron-3.5-Bolt-E2B-BF16"
+  ],
+  "candidate_adapter": {
+    "path": "/mnt/halo/stage3-ce/r10-stage3-ce-v1/checkpoint-1024",
+    "verification": "existence and LoRA rank are checked when the grid server prepares adapters; no weight hash is pinned here because the candidate is produced after this file is written"
   }
 }

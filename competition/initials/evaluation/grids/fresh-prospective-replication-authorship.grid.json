@@ -17,6 +17,21 @@
       "data-version": "v3"
     },
     {
+      "model": "/mnt/halo/stage3-ce/r10-stage3-ce-v1/checkpoint-1024",
+      "panels": [
+        "fresh-main",
+        "fresh-authorship"
+      ],
+      "general": false,
+      "repeats": 3,
+      "decode": "filter",
+      "rank": "seqlogprob",
+      "draws": 128,
+      "temperature": 1.0,
+      "top-p": 1.0,
+      "data-version": "v3"
+    },
+    {
       "model": "base",
       "panels": [
         "fresh-main",

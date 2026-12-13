@@ -8,6 +8,7 @@ from competition.initials.evaluation.prospective import authorship_rows
 from competition.initials.scripts.analyze_prospective import BASE_MODEL, SEEDS, analyze
 
 TRAINED_TAG = "friday-instruction-tail-checkpoint-1024"
+CANDIDATE_TAG = "r10-stage3-ce-v1-checkpoint-1024"
 FILTER_TAG_OPTIONS = "filter-draws128-temperature1-topp1-rank-seqlogprob"
 REGEX_TAG_OPTIONS = "regex-draws128-temperature1-topp1-prompt-instructed"
 
@@ -26,8 +27,10 @@ def scored_item(row_id, letters, target, first_text=None, wording="new", near_du
 
 
 def output_tag(system, seed):
-    if system == "trained":
+    if system == "tail":
         tag = f"{TRAINED_TAG}-{FILTER_TAG_OPTIONS}"
+    elif system == "candidate":
+        tag = f"{CANDIDATE_TAG}-{FILTER_TAG_OPTIONS}"
     elif system == "four-shot-base":
         tag = f"base-{FILTER_TAG_OPTIONS.replace('rank-', 'prompt-instructed-rank-')}"
     else:
@@ -89,7 +92,8 @@ def write_teacher_output(root, system, model, prompt_variant, smoke=False, smoke
 
 def write_smoke_outputs(root):
     smoke_systems = {
-        "trained-filter-seqlogprob": (TRAINED_TAG, "plain", "filter"),
+        "tail-filter-seqlogprob": (TRAINED_TAG, "plain", "filter"),
+        "candidate-filter-seqlogprob": (CANDIDATE_TAG, "plain", "filter"),
         "base-filter-seqlogprob": (BASE_MODEL, "instructed", "filter"),
         "base-regex": (BASE_MODEL, "instructed", "regex"),
     }
@@ -112,7 +116,8 @@ def write_smoke_outputs(root):
                 "answers": {"sha256": "0" * 64},
             },
         )
-    write_teacher_output(root, "trained", TRAINED_TAG, "plain", smoke=True, smoke_key="trained-filter-seqlogprob")
+    write_teacher_output(root, "tail", TRAINED_TAG, "plain", smoke=True, smoke_key="tail-filter-seqlogprob")
+    write_teacher_output(root, "candidate", CANDIDATE_TAG, "plain", smoke=True, smoke_key="candidate-filter-seqlogprob")
     write_teacher_output(
         root, "four-shot-base", BASE_MODEL, "instructed", smoke=True, smoke_key="base-filter-seqlogprob"
     )
@@ -159,9 +164,9 @@ def write_analysis_fixture(root: Path):
     write_json(fresh / "manifest.json", manifest)
 
     artifacts = root / "artifacts"
-    for system in ("trained", "four-shot-base", "constrained-base"):
-        model = TRAINED_TAG if system == "trained" else BASE_MODEL
-        prompt = "plain" if system == "trained" else "instructed"
+    for system in ("tail", "candidate", "four-shot-base", "constrained-base"):
+        model = {"tail": TRAINED_TAG, "candidate": CANDIDATE_TAG}.get(system, BASE_MODEL)
+        prompt = "plain" if system in {"tail", "candidate"} else "instructed"
         decode = "regex" if system == "constrained-base" else "filter"
         for seed in SEEDS:
             write_run(
@@ -170,7 +175,12 @@ def write_analysis_fixture(root: Path):
                 seed,
                 "fresh-main",
                 [
-                    scored_item("main-row", "h t", "hello there"),
+                    scored_item(
+                        "main-row",
+                        "h t",
+                        "hello there",
+                        first_text="wrong words" if system == "candidate" else None,
+                    ),
                     scored_item("generic-row", "h t", "hello there", first_text="wrong words", near_duplicate=True),
                 ],
                 model,
@@ -185,7 +195,8 @@ def write_analysis_fixture(root: Path):
                     text = spec["counterpart_target"]
                 items.append(scored_item(spec["id"], spec["letters"], spec["target"], first_text=text))
             write_run(artifacts, system, seed, "fresh-authorship", items, model, prompt, decode, *hashes["fresh-authorship"])
-    write_teacher_output(artifacts, "trained", TRAINED_TAG, "plain")
+    write_teacher_output(artifacts, "tail", TRAINED_TAG, "plain")
+    write_teacher_output(artifacts, "candidate", CANDIDATE_TAG, "plain")
     write_teacher_output(artifacts, "four-shot-base", BASE_MODEL, "instructed")
     write_smoke_outputs(artifacts)
     return artifacts, fresh
@@ -197,17 +208,31 @@ class AnalyzeProspectiveTest(unittest.TestCase):
             root = Path(temporary)
             artifacts, fresh = write_analysis_fixture(root)
             output = analyze(artifacts, fresh, root / "analysis.json")
-            self.assertEqual(0.5, output["replication"]["systems"]["trained"]["first_raw"]["rate"])
-            strict_trained = output["replication"]["subsets"]["strict_unseen_wording"]["systems"]["trained"]
+            self.assertEqual(
+                {"tail", "candidate", "four-shot-base", "constrained-base"}, set(output["replication"]["systems"])
+            )
+            self.assertEqual(0.5, output["replication"]["systems"]["tail"]["first_raw"]["rate"])
+            self.assertEqual(0.0, output["replication"]["systems"]["candidate"]["first_raw"]["rate"])
+            candidate_tail = output["replication"]["comparisons"]["candidate_first_raw_minus_tail_first_raw"]
+            self.assertAlmostEqual(-0.5, candidate_tail["point_difference"])
+            self.assertIn("candidate_pool_valid_minus_tail_pool_valid", output["replication"]["comparisons"])
+            strict_trained = output["replication"]["subsets"]["strict_unseen_wording"]["systems"]["tail"]
             self.assertEqual(1.0, strict_trained["metrics"]["first_raw"]["rate"])
             self.assertEqual({"42": 1, "17": 1, "73": 1}, strict_trained["items_by_seed"])
             self.assertEqual({"42": 1, "17": 1, "73": 1}, strict_trained["excluded_items_by_seed"])
             self.assertIn("all rows", output["replication"]["subsets"]["all_rows"]["label"])
-            self.assertEqual(1.0, output["authorship_generation"]["systems"]["trained"]["own_context_recovery_top1"]["rate"])
+            self.assertEqual(1.0, output["authorship_generation"]["systems"]["tail"]["own_context_recovery_top1"]["rate"])
+            self.assertEqual(
+                1.0, output["authorship_generation"]["systems"]["candidate"]["own_context_recovery_top1"]["rate"]
+            )
+            self.assertIn(
+                "candidate_own_context_recovery_top1_minus_tail_own_context_recovery_top1",
+                output["authorship_generation"]["comparisons"],
+            )
             self.assertTrue(output["manifest_hashes_match"])
             self.assertTrue(output["auxiliary_completeness"]["complete"])
-            self.assertEqual({"trained", "four-shot-base"}, {row["system"] for row in output["authorship_teacher_forced"]})
-            self.assertEqual(2, len(output["authorship_teacher_forced"]))
+            self.assertEqual({"tail", "candidate", "four-shot-base"}, {row["system"] for row in output["authorship_teacher_forced"]})
+            self.assertEqual(3, len(output["authorship_teacher_forced"]))
             self.assertTrue((root / "analysis.json").is_file())
 
     def test_analysis_rejects_a_run_summary_hash_that_differs_from_the_manifest(self):

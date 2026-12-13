@@ -1391,12 +1391,12 @@ def validate_fresh_adapter_pin(entries: list[dict[str, Any]]) -> None:
             if entry.get("model") != "base" and any(panel in CUSTOM_PANEL_INPUTS for panel in entry.get("panels", []))
         }
     )
-    if not adapter_models:
+    if str(PINNED_FRESH_ADAPTER) not in adapter_models:
         raise ValueError(f"fresh evaluation requires the pinned trained adapter {PINNED_FRESH_ADAPTER}")
-    wrong = [model for model in adapter_models if model != str(PINNED_FRESH_ADAPTER)]
-    if wrong:
+    if len(adapter_models) > 2:
         raise ValueError(
-            f"fresh evaluation adapter must be exactly {PINNED_FRESH_ADAPTER}; refusing {', '.join(wrong)}"
+            "fresh evaluation may carry at most the pinned tail and one candidate adapter; "
+            f"got {', '.join(adapter_models)}"
         )
 
 
@@ -2277,7 +2277,12 @@ def prepare_grid_data(
     return processed_dirs
 
 
-FRESH_SMOKE_SYSTEMS = ("trained-filter-seqlogprob", "base-filter-seqlogprob", "base-regex")
+FRESH_SMOKE_SYSTEMS = (
+    "tail-filter-seqlogprob",
+    "candidate-filter-seqlogprob",
+    "base-filter-seqlogprob",
+    "base-regex",
+)
 FRESH_SMOKE_REGEX_CANARY_ROW_ID = "smoke-regex-canary"
 SEQLOGPROB_SMOKE_RANKS = ("seqlogprob", "seqlogprob-mix")
 
@@ -2296,7 +2301,11 @@ def select_fresh_smoke_entries(expanded: list[dict[str, Any]]) -> dict[str, dict
             and options.prompt_variant == "plain"
             and spec.get("adapter") is not None
         ):
-            key = "trained-filter-seqlogprob"
+            key = (
+                "tail-filter-seqlogprob"
+                if fresh_adapter_system(spec) == "tail"
+                else "candidate-filter-seqlogprob"
+            )
         elif (
             options.decode == "filter"
             and options.rank in SEQLOGPROB_SMOKE_RANKS
@@ -2312,6 +2321,23 @@ def select_fresh_smoke_entries(expanded: list[dict[str, Any]]) -> dict[str, dict
     if missing:
         raise ValueError(f"fresh evaluation smoke gate cannot run; missing grid systems: {', '.join(missing)}")
     return selected
+
+
+def fresh_adapter_system(spec: dict[str, Any]) -> str:
+    adapter = spec.get("adapter")
+    if adapter is None:
+        return "base"
+    if Path(adapter) == PINNED_FRESH_ADAPTER or spec.get("tag") == "friday-instruction-tail-checkpoint-1024":
+        return "tail"
+    return "candidate"
+
+
+def fresh_generation_system(spec: dict[str, Any], options: EvaluationOptions) -> str:
+    if options.decode == "regex":
+        return "constrained-base"
+    if spec.get("adapter") is not None:
+        return fresh_adapter_system(spec)
+    return "four-shot-base" if options.prompt_variant == "instructed" else "plain-base"
 
 
 def fresh_smoke_row_specs(decode: str) -> list[dict[str, str]]:
@@ -2532,7 +2558,7 @@ def run_fresh_smoke_gate(
     teacher_input = smoke_dir / "teacher-forced-input.jsonl"
     write_teacher_smoke_input(teacher_input)
     teacher_forced = []
-    for key in ("trained-filter-seqlogprob", "base-filter-seqlogprob"):
+    for key in tuple(key for key in FRESH_SMOKE_SYSTEMS if key.endswith("filter-seqlogprob")):
         reject_evaluation_deadline_passed(deadline, f"fresh smoke teacher-forced scoring {key}")
         entry = selected[key]
         spec = resolve_model(entry["model"])
@@ -2653,7 +2679,7 @@ def fresh_auxiliary_output_problems(output: dict[str, Any], grid_root: Path) -> 
     if not output.get("enabled"):
         return []
     problems = [f"{error['kind']} for {error['system']}: {error['error']}" for error in output.get("errors", [])]
-    expected = {"trained", "four-shot-base"}
+    expected = {"tail", "candidate", "four-shot-base"}
     teacher_systems = {str(row.get("system")) for row in output.get("teacher_forced", [])}
     for system in sorted(expected - teacher_systems):
         problems.append(f"missing teacher-forced output for {system}")
@@ -2693,15 +2719,7 @@ def run_fresh_auxiliary_outputs(
         reject_evaluation_deadline_passed(deadline, "fresh auxiliary diagnostics")
         spec = resolve_model(entry["model"])
         options = EvaluationOptions(**entry["options"])
-        system = (
-            "constrained-base"
-            if options.decode == "regex"
-            else "trained"
-            if spec["kind"] == "adapter"
-            else "four-shot-base"
-            if options.prompt_variant == "instructed"
-            else "plain-base"
-        )
+        system = fresh_generation_system(spec, options)
         scoring_key = (spec["served_model"], options.prompt_variant)
         if system != "constrained-base" and scoring_key not in seen_scoring:
             seen_scoring.add(scoring_key)

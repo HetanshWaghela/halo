@@ -76,14 +76,14 @@ class EvalPrepGridsTest(unittest.TestCase):
 
     def test_fresh_prospective_grid_shape_and_cost_guards(self):
         entries = expand_grid_entries(load_grid(GRID_DIR / "fresh-prospective-replication-authorship.grid.json"))
-        self.assertEqual(9, len(entries))
+        self.assertEqual(12, len(entries))
         self.assertEqual(["fresh-main", "fresh-authorship"], entries[0]["panels"])
         self.assertEqual([42, 17, 73], [entry["seed"] for entry in entries[:3]])
         by_decode = {}
         for entry in entries:
             by_decode.setdefault(entry["options"]["decode"], []).append(entry)
         self.assertEqual({"filter", "regex"}, set(by_decode))
-        self.assertEqual(6, len(by_decode["filter"]))
+        self.assertEqual(9, len(by_decode["filter"]))
         self.assertEqual(3, len(by_decode["regex"]))
         self.assertTrue(all(entry["options"]["rank"] == "seqlogprob" for entry in by_decode["filter"]))
         self.assertTrue(all(entry["options"]["rank"] == "freq" for entry in by_decode["regex"]))
@@ -91,11 +91,11 @@ class EvalPrepGridsTest(unittest.TestCase):
         cost_text = (GRID_DIR / "fresh-prospective-replication-authorship.cost.json").read_text(encoding="utf-8")
         document = json.loads(cost_text)
         self.assertEqual("prepared_not_launched", document["status"])
-        self.assertEqual(60, document["hard_cap_minutes"])
-        self.assertEqual(68, document["modal_timeout_minutes"])
-        self.assertEqual(4.862, document["worst_case_cost_usd"])
+        self.assertEqual(75, document["hard_cap_minutes"])
+        self.assertEqual(83, document["modal_timeout_minutes"])
+        self.assertEqual(5.93, document["worst_case_cost_usd"])
         self.assertIn("--mode grid", document["launch_line"])
-        self.assertIn("--hard-cap-minutes 60", document["launch_line"])
+        self.assertIn("--hard-cap-minutes 75", document["launch_line"])
         self.assertIn("prepare_prospective_inputs", " ".join(document["preconditions"]))
         self.assertIn("/Users/Hetansh/halo-comp/research-r10/eval-prep/repo", document["launch_line"])
         self.assertNotIn("/fresh-fix/repo", cost_text)
@@ -108,7 +108,7 @@ class EvalPrepGridsTest(unittest.TestCase):
         self.assertIn("/Users/Hetansh/halo-comp/research-r10/eval-prep/repo", smoke["launch_line"])
         self.assertEqual(15, smoke["hard_cap_minutes"])
         self.assertEqual(23, smoke["modal_timeout_minutes"])
-        self.assertEqual([0.43, 0.72], smoke["expected_cost_usd_range"])
+        self.assertEqual([0.5, 0.79], smoke["expected_cost_usd_range"])
         self.assertEqual(1.645, smoke["worst_case_cost_usd"])
         self.assertNotIn("memory_queries_total", document["rows_upper_bound"])
         self.assertNotIn("memory_privacy", document["auxiliary_cost_allowance"])
@@ -120,6 +120,9 @@ class EvalPrepGridsTest(unittest.TestCase):
         self.assertEqual(
             "7e8c17b0174984f89546de06d92321bf6c29f2ef606317065b1d6a0250cd8560",
             document["adapter_pin"]["adapter_model_sha256"],
+        )
+        self.assertEqual(
+            "/mnt/halo/stage3-ce/r10-stage3-ce-v1/checkpoint-1024", document["candidate_adapter"]["path"]
         )
         self.assertIn("not part of the one-shot fresh job", document["excluded_diagnostics"]["memory_privacy"])
 
