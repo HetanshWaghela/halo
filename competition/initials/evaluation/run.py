@@ -816,6 +816,28 @@ def agreement_summary(items: list[dict[str, Any]]) -> dict[str, Any]:
     return result
 
 
+def reject_contaminated_fresh_rows(
+    rows: list[dict[str, Any]], split: str, training_files: list[Path]
+) -> None:
+    if split not in {"fresh-main", "fresh-authorship"}:
+        return
+    if not training_files:
+        raise ValueError(f"fresh panel {split} requires training files for a freshness check")
+    contaminated = []
+    for row in rows:
+        meta = row.get("meta") if isinstance(row.get("meta"), dict) else {}
+        wording = str(row.get("wording") or meta.get("wording") or "unknown")
+        near_duplicate = bool(row.get("near_duplicate") or meta.get("near_duplicate"))
+        if wording != "new" or near_duplicate:
+            contaminated.append(f"{row['id']}:{wording}:near_duplicate={near_duplicate}")
+    if contaminated:
+        shown = ", ".join(contaminated[:5])
+        raise ValueError(
+            f"fresh panel {split} is contaminated before generation: "
+            f"{len(contaminated)} rows match training text ({shown})"
+        )
+
+
 def run(args: argparse.Namespace) -> dict[str, Any]:
     draws_count = int(getattr(args, "draws", DRAW_COUNT))
     temperature = float(getattr(args, "temperature", TEMPERATURE))
@@ -851,6 +873,7 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
     training_files = [Path(path) for path in (getattr(args, "training_file", None) or [])]
     if training_files:
         rows = relabel_rows(rows, training_texts_from_files(training_files))
+    reject_contaminated_fresh_rows(rows, str(args.split), training_files)
     all_rows = list(rows)
     if args.wording:
         rows = [row for row in rows if row["wording"] == args.wording]

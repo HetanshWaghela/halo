@@ -182,6 +182,106 @@ class EvaluationTest(unittest.TestCase):
             with Handler.state.lock:
                 Handler.state.requests.clear()
 
+    def test_fresh_panels_abort_before_generation_on_exact_or_near_training_overlap(self) -> None:
+        cases = [
+            ("exact", "alpha beta gamma delta", "alpha beta gamma delta"),
+            ("near", "beta alpha gamma delta", "alpha beta gamma delta"),
+        ]
+        for label, target, training_target in cases:
+            with self.subTest(label=label), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                input_path = root / "input.jsonl"
+                answers_path = root / "answers.jsonl"
+                training_path = root / "training.jsonl"
+                letters = "a b g d"
+                input_row = {
+                    "id": "fresh-row",
+                    "messages": [{"role": "user", "content": f"Conversation so far: (none)\n\nLetters: {letters}"}],
+                    "meta": {"letters": letters, "wording": "unknown", "near_duplicate": False},
+                }
+                training_row = {
+                    "messages": [
+                        {"role": "user", "content": f"Conversation so far: (none)\n\nLetters: {letters}"},
+                        {"role": "assistant", "content": training_target},
+                    ],
+                    "meta": {"letters": letters},
+                }
+                input_path.write_text(json.dumps(input_row) + "\n", encoding="utf-8")
+                answers_path.write_text(json.dumps({"id": "fresh-row", "answer": target}) + "\n", encoding="utf-8")
+                training_path.write_text(json.dumps(training_row) + "\n", encoding="utf-8")
+                args = argparse.Namespace(
+                    input_file=input_path,
+                    input_sha256=None,
+                    answers=answers_path,
+                    answers_sha256=None,
+                    cache=None,
+                    split="fresh-main",
+                    max_items=None,
+                    output_dir=root / "out",
+                    endpoint="http://127.0.0.1:9",
+                    model="mock",
+                    base_model=None,
+                    server_command=None,
+                    seed=42,
+                    batch_size=1,
+                    workers=1,
+                    timeout=1.0,
+                    wording=None,
+                    decode="free",
+                    training_file=[training_path],
+                    training_recipe="synthetic",
+                    data_version="test",
+                    processed_manifest_sha256="",
+                )
+                with self.assertRaisesRegex(ValueError, "contaminated before generation"):
+                    run(args)
+                self.assertFalse((root / "out").exists())
+
+    def test_fresh_panels_require_training_files_for_the_freshness_check(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            input_path = root / "input.jsonl"
+            answers_path = root / "answers.jsonl"
+            letters = "a b g d"
+            input_path.write_text(
+                json.dumps(
+                    {
+                        "id": "fresh-row",
+                        "messages": [{"role": "user", "content": f"Conversation so far: (none)\n\nLetters: {letters}"}],
+                        "meta": {"letters": letters},
+                    }
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            answers_path.write_text(json.dumps({"id": "fresh-row", "answer": "alpha beta gamma delta"}) + "\n", encoding="utf-8")
+            args = argparse.Namespace(
+                input_file=input_path,
+                input_sha256=None,
+                answers=answers_path,
+                answers_sha256=None,
+                cache=None,
+                split="fresh-main",
+                max_items=None,
+                output_dir=root / "out",
+                endpoint="http://127.0.0.1:9",
+                model="mock",
+                base_model=None,
+                server_command=None,
+                seed=42,
+                batch_size=1,
+                workers=1,
+                timeout=1.0,
+                wording=None,
+                decode="free",
+                training_file=[],
+                training_recipe="synthetic",
+                data_version="test",
+                processed_manifest_sha256="",
+            )
+            with self.assertRaisesRegex(ValueError, "requires training files"):
+                run(args)
+
     def test_filter_fallback_is_suppressed_at_display_boundary(self) -> None:
         server = serve("127.0.0.1", 0)
         thread = threading.Thread(target=server.serve_forever, daemon=True)
