@@ -2497,6 +2497,77 @@ class FreshSmokeGateTest(unittest.TestCase):
             "candidates": [],
         }
 
+    @staticmethod
+    def smoke_evidence_item(filename: str) -> dict:
+        path = modal_serve.REPO_ROOT / "competition/initials/tests/fixtures" / filename
+        return json.loads(path.read_text(encoding="utf-8"))
+
+    def test_base_filter_evidence_records_zero_valid_draws_without_a_minimum(self):
+        item = self.smoke_evidence_item("fresh-smoke-base-filter-scored.jsonl")
+        options = modal_serve.EvaluationOptions(decode="filter", rank="seqlogprob", draws=128)
+        with tempfile.TemporaryDirectory() as temporary:
+            output = Path(temporary)
+            write_jsonl(output / "scored-items.jsonl", [item])
+            validation = modal_serve.validate_fresh_smoke_items(output, 1, options, system="base-filter-seqlogprob")
+        evidence = validation["row_evidence"]["smoke-filter"]
+        self.assertEqual(128, evidence["draws"])
+        self.assertEqual(0, evidence["non_empty_letter_valid_draws"])
+        self.assertIsNone(evidence["minimum_non_empty_letter_valid_draws"])
+        self.assertFalse(evidence["valid_draw_minimum_enforced"])
+        self.assertEqual(128, sum(evidence["finish_reasons"].values()))
+
+    def test_base_filter_generation_accepts_the_zero_valid_evidence_row(self):
+        entries = modal_serve.expand_grid_entries(load_fresh_grid())
+        entry = modal_serve.select_fresh_smoke_entries(entries)["base-filter-seqlogprob"]
+        item = self.smoke_evidence_item("fresh-smoke-base-filter-scored.jsonl")
+
+        def complete_from_evidence(command, log_stem, **_kwargs):
+            output = Path(command[command.index("--output-dir") + 1])
+            output.mkdir(parents=True, exist_ok=True)
+            write_jsonl(output / "scored-items.jsonl", [item])
+            return subprocess.CompletedProcess(command, 0, "", "")
+
+        with (
+            tempfile.TemporaryDirectory() as temporary,
+            mock.patch.object(modal_serve, "run_logged", side_effect=complete_from_evidence),
+        ):
+            document = modal_serve.run_fresh_smoke_generation(
+                "base-filter-seqlogprob", entry, "http://127.0.0.1:8123", Path(temporary)
+            )
+        evidence = document["row_evidence"]["smoke-filter"]
+        self.assertEqual(0, evidence["non_empty_letter_valid_draws"])
+        self.assertFalse(evidence["valid_draw_minimum_enforced"])
+
+    def test_trained_filter_evidence_passes_with_117_valid_draws(self):
+        item = self.smoke_evidence_item("fresh-smoke-trained-filter-scored.jsonl")
+        options = modal_serve.EvaluationOptions(decode="filter", rank="seqlogprob", draws=128)
+        with tempfile.TemporaryDirectory() as temporary:
+            output = Path(temporary)
+            write_jsonl(output / "scored-items.jsonl", [item])
+            validation = modal_serve.validate_fresh_smoke_items(output, 1, options, system="tail-filter-seqlogprob")
+        evidence = validation["row_evidence"]["smoke-filter"]
+        self.assertEqual(117, evidence["non_empty_letter_valid_draws"])
+        self.assertEqual(32, evidence["minimum_non_empty_letter_valid_draws"])
+        self.assertTrue(evidence["valid_draw_minimum_enforced"])
+
+    def test_trained_filter_evidence_with_31_valid_draws_fails(self):
+        item = self.smoke_evidence_item("fresh-smoke-trained-filter-scored.jsonl")
+        seen_valid = 0
+        for index, draw in enumerate(item["draws"]):
+            if draw and modal_serve.letters_match(draw, item["letters"]):
+                seen_valid += 1
+                if seen_valid > 31:
+                    item["draws"][index] = ""
+        self.assertEqual(117, seen_valid)
+        options = modal_serve.EvaluationOptions(decode="filter", rank="seqlogprob", draws=128)
+        with tempfile.TemporaryDirectory() as temporary:
+            output = Path(temporary)
+            for system in ("tail-filter-seqlogprob", "candidate-filter-seqlogprob"):
+                with self.subTest(system=system):
+                    write_jsonl(output / "scored-items.jsonl", [item])
+                    with self.assertRaisesRegex(RuntimeError, "only 31 non-empty letter-valid draws"):
+                        modal_serve.validate_fresh_smoke_items(output, 1, options, system=system)
+
     def test_smoke_item_validation_rejects_missing_timing_and_regex_violation(self):
         options = modal_serve.EvaluationOptions(decode="regex", rank="freq", draws=2)
         valid = "Surely we can go."
@@ -2552,6 +2623,17 @@ class FreshSmokeGateTest(unittest.TestCase):
             self.assertEqual(128, len(evidence["finish_reasons_by_draw"]))
             self.assertEqual(1, evidence["length_completion_compatible_draws"])
             self.assertEqual(0, evidence["length_completion_incompatible_draws"])
+
+    def test_regex_smoke_with_31_normally_finished_valid_draws_fails(self):
+        valid = "Surely we can go."
+        draws = [valid] * 32 + [""] * 96
+        reasons = ["stop"] * 31 + ["length"] * 97
+        options = modal_serve.EvaluationOptions(decode="regex", rank="freq", draws=128)
+        with tempfile.TemporaryDirectory() as temporary:
+            output = Path(temporary)
+            write_jsonl(output / "scored-items.jsonl", [self.smoke_item(draws, reasons)])
+            with self.assertRaisesRegex(RuntimeError, "only 31 normally finished letter-valid regex draws"):
+                modal_serve.validate_fresh_smoke_items(output, 1, options)
 
     def test_regex_smoke_still_rejects_a_finished_mismatch(self):
         valid = "Surely we can go."

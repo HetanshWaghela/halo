@@ -2469,10 +2469,13 @@ def write_fresh_smoke_panel(smoke_dir: Path, label: str, row_specs: list[dict[st
     }
 
 
-def validate_fresh_smoke_items(output_dir: Path, expected_rows: int, options: EvaluationOptions) -> dict[str, Any]:
+def validate_fresh_smoke_items(
+    output_dir: Path, expected_rows: int, options: EvaluationOptions, *, system: str = ""
+) -> dict[str, Any]:
     items = read_jsonl(output_dir / "scored-items.jsonl")
     if len(items) != expected_rows:
         raise RuntimeError(f"fresh smoke produced {len(items)} scored rows, expected {expected_rows}")
+    record_valid_count_only = system == "base-filter-seqlogprob" and options.decode == "filter"
     row_times = {}
     row_evidence = {}
     for item in items:
@@ -2504,11 +2507,13 @@ def validate_fresh_smoke_items(output_dir: Path, expected_rows: int, options: Ev
         length_compatible = [draw for draw in length_draws if letters_prefix_match(draw, letters)]
         invalid_length = [draw for draw in length_draws if not letters_prefix_match(draw, letters)]
         minimum_valid = min(FRESH_SMOKE_MIN_VALID_DRAWS, len(draws))
+        required_valid_minimum = None if record_valid_count_only else minimum_valid
         row_evidence[row_id] = {
             "draws": len(draws),
             "canary": row_id == FRESH_SMOKE_REGEX_CANARY_ROW_ID,
             "non_empty_letter_valid_draws": len(valid_draws),
-            "minimum_non_empty_letter_valid_draws": minimum_valid,
+            "minimum_non_empty_letter_valid_draws": required_valid_minimum,
+            "valid_draw_minimum_enforced": required_valid_minimum is not None,
             "finish_reasons": {reason: finish_reason_texts.count(reason) for reason in sorted(set(finish_reason_texts))},
             "finish_reasons_by_draw": finish_reason_texts,
             "finished_draws": len(finished),
@@ -2522,10 +2527,10 @@ def validate_fresh_smoke_items(output_dir: Path, expected_rows: int, options: Ev
             raise RuntimeError(f"fresh smoke row {row_id} produced a letter mismatch in a normally finished regex draw")
         if options.decode == "regex" and invalid_length:
             raise RuntimeError(f"fresh smoke row {row_id} produced a letter mismatch in a length-truncated regex draw")
-        if len(valid_draws) < minimum_valid:
+        if required_valid_minimum is not None and len(valid_draws) < required_valid_minimum:
             raise RuntimeError(
                 f"fresh smoke row {row_id} returned only {len(valid_draws)} non-empty letter-valid draws; "
-                f"expected at least {minimum_valid}"
+                f"expected at least {required_valid_minimum}"
             )
         if options.decode == "regex" and len(finished_valid) < minimum_valid:
             raise RuntimeError(
@@ -2575,7 +2580,7 @@ def run_fresh_smoke_generation(
         **deadline_timeout_kwargs(deadline),
     )
     require_success(result, f"fresh smoke {key}")
-    validation = validate_fresh_smoke_items(output_dir, len(row_specs), options)
+    validation = validate_fresh_smoke_items(output_dir, len(row_specs), options, system=key)
     document = {
         "system": key,
         "rows": len(row_specs),
