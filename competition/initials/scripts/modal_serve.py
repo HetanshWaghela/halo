@@ -2444,6 +2444,40 @@ def run_grid_entries(
     return entry_times
 
 
+def fresh_auxiliary_output_problems(output: dict[str, Any], grid_root: Path) -> list[str]:
+    if not output.get("enabled"):
+        return []
+    problems = [f"{error['kind']} for {error['system']}: {error['error']}" for error in output.get("errors", [])]
+    expected = {"trained", "four-shot-base"}
+    teacher_systems = {str(row.get("system")) for row in output.get("teacher_forced", [])}
+    memory_systems = {str(row.get("system")) for row in output.get("memory_privacy", [])}
+    for system in sorted(expected - teacher_systems):
+        problems.append(f"missing teacher-forced output for {system}")
+    for system in sorted(expected - memory_systems):
+        problems.append(f"missing memory-privacy output for {system}")
+    for system in sorted(expected & teacher_systems):
+        target = grid_root / "auxiliary" / "teacher-forced" / system
+        for name in ("teacher-forced-scores.jsonl", "teacher-forced-summary.json"):
+            if not (target / name).is_file():
+                problems.append(f"missing teacher-forced file for {system}: {name}")
+    for system in sorted(expected & memory_systems):
+        target = grid_root / "auxiliary" / "memory-privacy" / system
+        for name in ("memory-privacy-rows.jsonl", "memory-privacy-summary.json"):
+            if not (target / name).is_file():
+                problems.append(f"missing memory-privacy file for {system}: {name}")
+    return problems
+
+
+def finalize_fresh_auxiliary_output(output: dict[str, Any], grid_root: Path) -> dict[str, Any]:
+    if not output.get("enabled"):
+        return output
+    problems = fresh_auxiliary_output_problems(output, grid_root)
+    output["problems"] = problems
+    output["ok"] = not problems
+    write_json(grid_root / "auxiliary" / "fresh-auxiliary-status.json", output)
+    return output
+
+
 def run_fresh_auxiliary_outputs(
     server_entries: list[dict[str, Any]], endpoint: str, grid_root: Path, deadline: float | None = None
 ) -> dict[str, Any]:
@@ -2488,6 +2522,7 @@ def run_fresh_auxiliary_outputs(
                     SEED,
                     8,
                     300.0,
+                    deadline=deadline,
                 )
                 output["teacher_forced"].append({"system": system, "model": spec["spec"], "summary": document})
             except Exception as error:  # noqa: BLE001 - preserve completed paid generation artifacts
@@ -2506,8 +2541,9 @@ def run_fresh_auxiliary_outputs(
                     temperature=1.0,
                     top_p=1.0,
                     memory_bonus=1.5,
+                    deadline=deadline,
                 )
-                document = run_memory_privacy(memory_testset, target, generator, list(REPEAT_SEEDS))
+                document = run_memory_privacy(memory_testset, target, generator, list(REPEAT_SEEDS), deadline=deadline)
                 document["system"] = system
                 document["model"] = spec["spec"]
                 write_json(target / "memory-privacy-summary.json", document)
@@ -2515,8 +2551,7 @@ def run_fresh_auxiliary_outputs(
             except Exception as error:  # noqa: BLE001 - preserve completed paid generation artifacts
                 traceback.print_exc()
                 output["errors"].append({"kind": "memory_privacy", "system": system, "error": repr(error)})
-    write_json(grid_root / "auxiliary" / "fresh-auxiliary-status.json", output)
-    return output
+    return finalize_fresh_auxiliary_output(output, grid_root)
 
 
 def beam_runtime_options(options: EvaluationOptions) -> BeamOptions:
@@ -3030,10 +3065,13 @@ def write_grid_run_outputs(
     start: float,
     hard_cap_minutes: float = 0.0,
     stopped: dict[str, Any] | None = None,
+    auxiliary: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     entry_times.sort(key=lambda entry: int(entry["position"]))
     billed = math.ceil(time.time() - start)
     failed = [entry["tag"] for entry in entry_times if "error" in entry]
+    auxiliary_failed = bool(auxiliary and auxiliary.get("enabled") and not auxiliary.get("ok"))
+    exit_code = 2 if stopped is not None else 1 if failed or auxiliary_failed else 0
     document: dict[str, Any] = {
         "schema": 1,
         "kind": "evaluation-grid",
@@ -3044,7 +3082,15 @@ def write_grid_run_outputs(
         "failed_entries": failed,
         "stage_times": stage_times,
         "billed_seconds": billed,
+        "exit_code": exit_code,
+        "status": "stopped" if stopped is not None else "failed" if exit_code else "ok",
     }
+    if auxiliary is not None and auxiliary.get("enabled"):
+        document["auxiliary"] = {
+            "ok": bool(auxiliary.get("ok")),
+            "problems": list(auxiliary.get("problems", [])),
+            "errors": list(auxiliary.get("errors", [])),
+        }
     if hard_cap_minutes:
         document["hard_cap_minutes"] = hard_cap_minutes
     if stopped is not None:
@@ -3064,7 +3110,7 @@ def write_grid_run_outputs(
             "failed_entries": failed,
             "hard_cap_minutes": hard_cap_minutes,
             "stopped": stopped,
-            "returncode": 2 if stopped is not None else 1 if failed else 0,
+            "returncode": exit_code,
         },
     )
     return document
@@ -3360,6 +3406,7 @@ def evaluate_grid(
     )
     stage_times: dict[str, float] = {}
     entry_times: list[dict[str, Any]] = []
+    auxiliary: dict[str, Any] = {"enabled": False}
     stopped = None
     try:
         try:
@@ -3428,16 +3475,9 @@ def evaluate_grid(
             start,
             hard_cap_minutes=hard_cap_minutes,
             stopped=stopped,
+            auxiliary=auxiliary,
         )
         print(f"modal_billed_seconds={document['billed_seconds']}", flush=True)
-        failed = list(document["failed_entries"])
-        if stopped is not None:
-            raise RuntimeError(
-                f"grid hard time cap fired after {stopped['elapsed_seconds']:.1f} seconds; "
-                "completed entries and grid-stopped.json were written"
-            )
-        if failed:
-            raise RuntimeError(f"{len(failed)} grid entries failed; the others finished: {', '.join(failed)}")
         return document
     finally:
         volume.commit()
@@ -3798,13 +3838,24 @@ def print_pick_summary(document: dict[str, Any]) -> None:
     print(f"best={best['checkpoint']} step={best['step']} {metric}={best[metric]['rate']:.4f}")
 
 
+def grid_document_exit_code(document: dict[str, Any] | None) -> int:
+    if document is None:
+        return 0
+    if "exit_code" in document:
+        return int(document["exit_code"])
+    if document.get("stopped") is not None:
+        return 2
+    return 1 if document.get("failed_entries") else 0
+
+
 def wait_for_detached_call(call: Any, label: str, attempts: int = 60, poll_seconds: float = 3600.0) -> Any:
     """Wait for a spawned long job without letting a dropped client connection cancel it.
 
     `modal run --detach` keeps a spawned call running after the local entrypoint returns, but an
     exception raised locally stops the app and cancels the call (11 Dec: a client-side
-    `ConnectionError: Deadline exceeded` cancelled a training job near its end). Every local error is
-    caught; the entrypoint returns normally and the summary on the volume is the result.
+    `ConnectionError: Deadline exceeded` cancelled a training job near its end). Client-side polling
+    errors are swallowed so they cannot cancel the remote job; a terminal remote failure is re-raised
+    so the local entrypoint exits nonzero.
     """
     print(f"{label} function_call_id={call.object_id}", flush=True)
     for attempt in range(1, attempts + 1):
@@ -3812,6 +3863,9 @@ def wait_for_detached_call(call: Any, label: str, attempts: int = 60, poll_secon
             return call.get(timeout=poll_seconds)
         except TimeoutError:
             print(f"{label} job still running after wait {attempt}", flush=True)
+        except modal.exception.RemoteError:
+            print(f"{label} remote job failed", flush=True)
+            raise
         except Exception as error:  # noqa: BLE001 - a local client error must never cancel the remote job
             print(
                 f"{label} local wait {attempt} failed ({type(error).__name__}: {error}); the job keeps running",
@@ -3890,6 +3944,9 @@ def main(
         document = wait_for_detached_call(call, "grid")
         if document is not None:
             print_grid_summary(document)
+        exit_code = grid_document_exit_code(document)
+        if exit_code:
+            raise SystemExit(exit_code)
         return
     if mode == "frozen-public":
         call = spawn_capped_function(

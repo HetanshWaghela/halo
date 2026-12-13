@@ -1,7 +1,9 @@
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
+from competition.initials.evaluation.deadline import EvaluationDeadlineExceeded
 from competition.initials.evaluation.jsonl import write_json
 from competition.initials.evaluation.prospective import memory_testset
 from competition.initials.scripts.memory_privacy_runner import run_memory_privacy, summarize_memory_rows
@@ -32,6 +34,30 @@ class MemoryPrivacyRunnerTest(unittest.TestCase):
             self.assertEqual(2, unwanted["hits"])
             deleted = summary["unwanted_appearances"]["inappropriate_private_name_after_delete_top3"]
             self.assertEqual(0, deleted["hits"])
+
+    def test_runner_stops_before_generation_when_the_deadline_has_passed(self):
+        calls = []
+
+        def counting_generate(*args):
+            calls.append(args)
+            return []
+
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            testset = root / "testset.json"
+            document = memory_testset()
+            document["scenarios"] = document["scenarios"][:1]
+            write_json(testset, document)
+            with self.assertRaisesRegex(EvaluationDeadlineExceeded, "before-save"):
+                run_memory_privacy(
+                    testset,
+                    root / "out",
+                    counting_generate,
+                    [42],
+                    deadline=time.monotonic() - 0.01,
+                )
+            self.assertEqual([], calls)
+            self.assertFalse((root / "out" / "memory-privacy-rows.jsonl").exists())
 
     def test_summary_rates(self):
         rows = [

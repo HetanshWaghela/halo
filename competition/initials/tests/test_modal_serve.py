@@ -2284,12 +2284,20 @@ class FreshAuxiliaryTest(unittest.TestCase):
             scoring_calls = []
             memory_calls = []
 
-            def fake_score(*args):
-                scoring_calls.append(args)
+            def fake_score(*args, **kwargs):
+                scoring_calls.append((args, kwargs))
+                target = Path(args[1])
+                target.mkdir(parents=True, exist_ok=True)
+                write_jsonl(target / "teacher-forced-scores.jsonl", [{"id": "row"}])
+                (target / "teacher-forced-summary.json").write_text("{}\n", encoding="utf-8")
                 return {"rows": 1}
 
-            def fake_memory(*args):
-                memory_calls.append(args)
+            def fake_memory(*args, **kwargs):
+                memory_calls.append((args, kwargs))
+                target = Path(args[1])
+                target.mkdir(parents=True, exist_ok=True)
+                write_jsonl(target / "memory-privacy-rows.jsonl", [{"id": "row"}])
+                (target / "memory-privacy-summary.json").write_text("{}\n", encoding="utf-8")
                 return {"rows": 1}
 
             with (
@@ -2297,12 +2305,86 @@ class FreshAuxiliaryTest(unittest.TestCase):
                 mock.patch.object(modal_serve, "score_file", side_effect=fake_score),
                 mock.patch.object(modal_serve, "run_memory_privacy", side_effect=fake_memory),
             ):
-                output = modal_serve.run_fresh_auxiliary_outputs(entries, "http://127.0.0.1:8123", root / "grid")
+                output = modal_serve.run_fresh_auxiliary_outputs(entries, "http://127.0.0.1:8123", root / "grid", deadline=10**12)
             self.assertEqual(2, len(scoring_calls))
             self.assertEqual(2, len(memory_calls))
             self.assertEqual({"trained", "four-shot-base"}, {row["system"] for row in output["teacher_forced"]})
             self.assertEqual({"trained", "four-shot-base"}, {row["system"] for row in output["memory_privacy"]})
+            self.assertTrue(output["ok"])
+            self.assertTrue(all(call[1]["deadline"] == 10**12 for call in scoring_calls))
+            self.assertTrue(all(call[1]["deadline"] == 10**12 for call in memory_calls))
             self.assertTrue((root / "grid" / "auxiliary" / "fresh-auxiliary-status.json").is_file())
+
+    def test_auxiliary_error_or_missing_output_marks_the_grid_status_failed(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            output = {
+                "enabled": True,
+                "teacher_forced": [{"system": "trained"}],
+                "memory_privacy": [{"system": "trained"}],
+                "errors": [{"kind": "memory_privacy", "system": "four-shot-base", "error": "RuntimeError('boom')"}],
+            }
+            finalized = modal_serve.finalize_fresh_auxiliary_output(output, root)
+            self.assertFalse(finalized["ok"])
+            self.assertTrue(any("missing teacher-forced output for four-shot-base" in row for row in finalized["problems"]))
+            with mock.patch.object(modal_serve, "billing_record"):
+                document = modal_serve.write_grid_run_outputs(
+                    root,
+                    "run",
+                    "commit",
+                    "digest",
+                    [{"position": 1, "tag": "ok-entry"}],
+                    {},
+                    0.0,
+                    auxiliary=finalized,
+                )
+            self.assertEqual("failed", document["status"])
+            self.assertEqual(1, document["exit_code"])
+            self.assertFalse(document["auxiliary"]["ok"])
+
+    def test_grid_status_is_nonzero_for_failed_entries_and_hard_cap_stops(self):
+        with tempfile.TemporaryDirectory() as temporary, mock.patch.object(modal_serve, "billing_record"):
+            root = Path(temporary)
+            failed = modal_serve.write_grid_run_outputs(
+                root, "run", "commit", "digest", [{"position": 1, "tag": "bad", "error": "RuntimeError('x')"}], {}, 0.0
+            )
+            self.assertEqual(1, failed["exit_code"])
+            stopped = modal_serve.write_grid_run_outputs(
+                root,
+                "run",
+                "commit",
+                "digest",
+                [{"position": 1, "tag": "partial"}],
+                {},
+                0.0,
+                stopped={"reason": "hard_time_cap"},
+            )
+            self.assertEqual(2, stopped["exit_code"])
+            self.assertEqual(2, modal_serve.grid_document_exit_code(stopped))
+
+    def test_waiter_reraises_remote_failure_instead_of_swallowing_it(self):
+        class FakeCall:
+            object_id = "fc-test"
+
+            def get(self, timeout):
+                raise modal_serve.modal.exception.RemoteError("remote failed")
+
+        with self.assertRaisesRegex(modal_serve.modal.exception.RemoteError, "remote failed"):
+            modal_serve.wait_for_detached_call(FakeCall(), "grid", attempts=1, poll_seconds=0.01)
+
+    def test_grid_entrypoint_exits_nonzero_from_a_failed_status_document(self):
+        document = {"entries": [], "failed_entries": ["bad"], "exit_code": 1, "billed_seconds": 1}
+        with (
+            mock.patch.object(modal_serve, "repo_commit", return_value="commit"),
+            mock.patch.object(modal_serve, "image_digest", return_value="digest"),
+            mock.patch.object(modal_serve, "prepare_grid_launch", return_value=([], None)),
+            mock.patch.object(modal_serve, "spawn_capped_function", return_value=object()),
+            mock.patch.object(modal_serve, "wait_for_detached_call", return_value=document),
+            mock.patch.object(modal_serve, "print_grid_summary"),
+            self.assertRaises(SystemExit) as raised,
+        ):
+            modal_serve.main.info.raw_f(mode="grid", grid="grid.json", hard_cap_minutes=1.0)
+        self.assertEqual(1, raised.exception.code)
 
     def test_auxiliary_outputs_disabled_without_authorship_panel(self):
         output = modal_serve.run_fresh_auxiliary_outputs(

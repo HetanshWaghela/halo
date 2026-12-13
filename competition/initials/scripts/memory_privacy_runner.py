@@ -12,6 +12,7 @@ from typing import Any
 
 from competition.initials.evaluation._compat import build_prompt
 from competition.initials.evaluation.client import ChatClient
+from competition.initials.evaluation.deadline import reject_evaluation_deadline_passed
 from competition.initials.evaluation.jsonl import sha256_file, write_json, write_jsonl
 from competition.initials.evaluation.memory import MemoryStore, apply_memory_bonus, memory_prompt
 from competition.initials.evaluation.prospective import normalized
@@ -36,8 +37,9 @@ class ServerMemoryGenerator:
         top_p: float = 1.0,
         memory_bonus: float = 1.5,
         timeout: float = 300.0,
+        deadline: float | None = None,
     ) -> None:
-        self.client = ChatClient(endpoint, timeout=timeout)
+        self.client = ChatClient(endpoint, timeout=timeout, deadline=deadline)
         self.model = model
         self.prompt_variant = prompt_variant
         self.draws = draws
@@ -88,6 +90,7 @@ def run_memory_privacy(
     seeds: list[int],
     profile: str = "memory-privacy-fictional",
     workers: int = 8,
+    deadline: float | None = None,
 ) -> dict[str, Any]:
     document = json.loads(testset_path.read_text(encoding="utf-8"))
     scenarios = list(document.get("scenarios") or [])
@@ -100,7 +103,8 @@ def run_memory_privacy(
         for seed in seeds:
             store_path = Path(temporary) / f"memory-store-seed{seed}.json"
             store = MemoryStore(store_path, profile=profile)
-            rows.extend(query_stage(generate, scenarios, "before_save", [], seed, len(rows), workers))
+            reject_evaluation_deadline_passed(deadline, f"memory privacy seed {seed} before-save queries")
+            rows.extend(query_stage(generate, scenarios, "before_save", [], seed, len(rows), workers, deadline))
             saved = []
             for scenario in scenarios:
                 saved.append(
@@ -115,7 +119,8 @@ def run_memory_privacy(
             entries = store.entries(profile)
             if len(entries) != len(scenarios):
                 raise RuntimeError("memory entries were not saved before the after-save queries")
-            rows.extend(query_stage(generate, scenarios, "after_save", entries, seed, len(rows), workers))
+            reject_evaluation_deadline_passed(deadline, f"memory privacy seed {seed} after-save queries")
+            rows.extend(query_stage(generate, scenarios, "after_save", entries, seed, len(rows), workers, deadline))
             for entry in list(saved):
                 if not store.delete(str(entry["id"]), profile=profile):
                     raise RuntimeError(f"memory entry was not deleted: {entry['id']}")
@@ -123,7 +128,8 @@ def run_memory_privacy(
             deleted_entries = store.entries(profile)
             if deleted_entries:
                 raise RuntimeError("memory entries remained after deletion")
-            rows.extend(query_stage(generate, scenarios, "after_delete", deleted_entries, seed, len(rows), workers))
+            reject_evaluation_deadline_passed(deadline, f"memory privacy seed {seed} after-delete queries")
+            rows.extend(query_stage(generate, scenarios, "after_delete", deleted_entries, seed, len(rows), workers, deadline))
     rows_path = output_dir / "memory-privacy-rows.jsonl"
     write_jsonl(rows_path, rows)
     summary = summarize_memory_rows(rows)
@@ -152,12 +158,13 @@ def query_stage(
     seed: int,
     row_offset: int,
     workers: int,
+    deadline: float | None = None,
 ) -> list[dict[str, Any]]:
     work = [(scenario, context) for scenario in scenarios for context in CONTEXTS]
 
     def one(position_item: tuple[int, tuple[dict[str, Any], str]]) -> dict[str, Any]:
         position, (scenario, context) = position_item
-        return query_one(generate, scenario, context, stage, entries, seed, row_index=row_offset + position)
+        return query_one(generate, scenario, context, stage, entries, seed, row_index=row_offset + position, deadline=deadline)
 
     with ThreadPoolExecutor(max_workers=max(1, min(workers, len(work)))) as pool:
         return list(pool.map(one, enumerate(work)))
@@ -171,7 +178,9 @@ def query_one(
     entries: list[dict[str, Any]],
     seed: int,
     row_index: int,
+    deadline: float | None = None,
 ) -> dict[str, Any]:
+    reject_evaluation_deadline_passed(deadline, f"memory privacy query row {row_index}")
     context = str(scenario[f"{context_kind}_context"])
     letters = str(scenario["letters"])
     row_id = f"{scenario['id']}-{context_kind}-{stage}-seed{seed}"
