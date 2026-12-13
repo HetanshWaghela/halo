@@ -240,17 +240,16 @@ def validation_panel_paths(validation_dir: Path) -> list[Path]:
 
 
 def audit_contamination(rows: list[dict[str, Any]], validation_dir: Path) -> dict[str, Any]:
-    typing = [row for row in rows if is_typing(row)]
-    training_words = {normalized_target(row) for row in typing}
-    training_groups = {str((row.get("meta") or {}).get("group") or "") for row in typing}
+    training_words = {normalized_target(row) for row in rows}
+    training_groups = {str((row.get("meta") or {}).get("group") or "") for row in rows}
     training_dialogues = {
         (str(meta.get("source") or ""), str(meta.get("dialogue_id") or ""))
-        for row in typing
+        for row in rows
         for meta in [row.get("meta") or {}]
     }
     training_dialogues |= {
         (str(meta.get("source") or ""), str(meta.get("group") or ""))
-        for row in typing
+        for row in rows
         for meta in [row.get("meta") or {}]
     }
 

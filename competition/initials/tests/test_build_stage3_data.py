@@ -127,6 +127,13 @@ class BuildStage3DataTest(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "exact wording overlaps"):
                 audit_contamination(built, validation)
 
+            write_jsonl(
+                validation / "val-toy.jsonl",
+                [typing_row("validation-1", built[14]["messages"][-1]["content"], group="validation-group")],
+            )
+            with self.assertRaisesRegex(ValueError, "exact wording overlaps"):
+                audit_contamination(built, validation)
+
     def test_reference_input_hash_constants_are_the_pinned_values(self):
         self.assertEqual("3c452f1465c157af3e05cd3dfa924e33524f021b7565f9d7b1a7b6ba27666d61", CONTROL_SHA256)
         self.assertEqual("cf82ed9b80b9c53e9235dd9b55013e2e0b133e19e1d5d29890488bc57cc7bf73", TAIL_SHA256)
