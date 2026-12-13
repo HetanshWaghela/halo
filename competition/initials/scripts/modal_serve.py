@@ -44,6 +44,11 @@ from competition.initials.evaluation.panels import (  # noqa: E402
     training_texts_from_files,
 )
 from competition.initials.evaluation.paper_noise import apply_paper_noise  # noqa: E402
+from competition.initials.evaluation.prospective import (  # noqa: E402
+    eval_panel_hashes,
+    verify_eval_manifest,
+    verify_seal,
+)
 from competition.initials.evaluation.rerank import (  # noqa: E402
     DEFAULT_MIX_WEIGHT,
     parse_rank_mode,
@@ -1353,8 +1358,56 @@ def validation_panel_file(panel: str) -> tuple[Path, dict[str, Any]]:
     return path, info
 
 
+def grid_has_fresh_panels(entries: list[dict[str, Any]]) -> bool:
+    return any(panel in CUSTOM_PANEL_INPUTS for entry in entries for panel in entry.get("panels", []))
+
+
+def _git_output(root: Path, *args: str) -> str:
+    result = subprocess.run(
+        ["git", "-C", str(root), *args],
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    if result.returncode != 0:
+        raise RuntimeError(f"git {' '.join(args)} failed: {result.stderr.strip()}")
+    return result.stdout
+
+
+def verify_fresh_tree_tracked_clean(root: Path) -> None:
+    fresh_root = root / "submission" / "fresh"
+    if not fresh_root.is_dir():
+        raise FileNotFoundError(f"fresh submission directory is missing: {fresh_root}")
+    status = _git_output(root, "status", "--porcelain=v1", "-z", "--", "submission/fresh")
+    if status:
+        raise RuntimeError("submission/fresh must be clean and committed before a fresh evaluation launch")
+    tracked_text = _git_output(root, "ls-files", "-z", "--", "submission/fresh")
+    tracked = {value for value in tracked_text.split("\0") if value}
+    disk = {path.relative_to(root).as_posix() for path in fresh_root.rglob("*") if path.is_file()}
+    untracked = sorted(disk - tracked)
+    if untracked:
+        raise RuntimeError(f"untracked files under submission/fresh: {', '.join(untracked)}")
+
+
+def verify_fresh_launch_preconditions(root: Path) -> dict[str, Any]:
+    verify_seal(root / "submission" / "fresh" / "SEAL.json")
+    manifest = verify_eval_manifest(root)
+    verify_fresh_tree_tracked_clean(root)
+    return manifest
+
+
+def prepare_grid_launch(grid_path: Path, root: Path) -> tuple[list[dict[str, Any]], dict[str, Any] | None]:
+    entries = load_grid(grid_path)
+    fresh_manifest = verify_fresh_launch_preconditions(root) if grid_has_fresh_panels(entries) else None
+    return entries, fresh_manifest
+
+
 def panel_input(
-    panel: str, processed_dir: Path = PROCESSED_DIR, cache_dir: Path = DATA_CACHE, data_version: str = "v1"
+    panel: str,
+    processed_dir: Path = PROCESSED_DIR,
+    cache_dir: Path = DATA_CACHE,
+    data_version: str = "v1",
+    fresh_manifest: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     if panel not in PANEL_KEYS:
         raise ValueError(f"unknown panel {panel!r}")
@@ -1370,15 +1423,25 @@ def panel_input(
                 + ", ".join(missing)
                 + "; run python -m competition.initials.scripts.prepare_prospective_inputs after sealing and commit the outputs"
             )
+        input_sha256 = sha256_file(path)
+        answers_sha256 = sha256_file(answers_path)
         with open(path, encoding="utf-8") as handle:
             row_count = sum(1 for _ in handle)
+        if fresh_manifest is not None:
+            expected = eval_panel_hashes(fresh_manifest, panel)
+            if input_sha256 != expected["input_sha256"]:
+                raise ValueError(f"{panel} input hash does not match the sealed eval manifest")
+            if answers_sha256 != expected["answers_sha256"]:
+                raise ValueError(f"{panel} hidden-answer hash does not match the sealed eval manifest")
+            if row_count != int(expected["rows"]):
+                raise ValueError(f"{panel} row count does not match the sealed eval manifest")
         return {
             "panel": panel,
             "path": path,
-            "sha256": sha256_file(path),
+            "sha256": input_sha256,
             "rows": row_count,
             "answers_path": answers_path,
-            "answers_sha256": sha256_file(answers_path),
+            "answers_sha256": answers_sha256,
         }
     if panel in REPO_VALIDATION_PANELS:
         path, info = validation_panel_file(panel)
@@ -1851,13 +1914,16 @@ def run_evaluation_panels(
     processed_dir: Path,
     data_version: str = "v1",
     deadline: float | None = None,
+    fresh_manifest: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     panel_results: dict[str, Any] = {}
     training_selection = training_file_selection(spec, processed_dir)
     data_info = processed_data_info(processed_dir, data_version)
     for panel_name in panels:
         reject_evaluation_deadline_passed(deadline, f"{panel_name} panel evaluation")
-        panel = panel_input(panel_name, processed_dir=processed_dir, data_version=data_version)
+        panel = panel_input(
+            panel_name, processed_dir=processed_dir, data_version=data_version, fresh_manifest=fresh_manifest
+        )
         panel_dir = output_dir / panel_name
         result = run_logged(
             evaluation_command(
@@ -1907,6 +1973,7 @@ def run_evaluation_entry(
     data_version: str = "v1",
     general_input: str = "all",
     deadline: float | None = None,
+    fresh_manifest: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     data_info = processed_data_info(processed_dir, data_version)
     panels_result = run_evaluation_panels(
@@ -1918,6 +1985,7 @@ def run_evaluation_entry(
         seed,
         processed_dir,
         data_version=data_version,
+        fresh_manifest=fresh_manifest,
         **deadline_kwargs(deadline),
     )
     if general:
@@ -2074,6 +2142,7 @@ def run_grid_entries(
     commit: str,
     digest: str,
     deadline: float | None = None,
+    fresh_manifest: dict[str, Any] | None = None,
 ) -> list[dict[str, Any]]:
     entry_times: list[dict[str, Any]] = []
     for entry in expanded:
@@ -2102,6 +2171,7 @@ def run_grid_entries(
                 general=entry["general"],
                 data_version=data_version,
                 general_input=entry.get("general_input", "all"),
+                fresh_manifest=fresh_manifest,
                 **deadline_kwargs(deadline),
             )
         except EvaluationDeadlineExceeded:
@@ -2254,13 +2324,16 @@ def run_beam_evaluation_entry(
     processed_dir: Path,
     data_version: str = "v1",
     deadline: float | None = None,
+    fresh_manifest: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     panel_results: dict[str, Any] = {}
     training_selection = training_file_selection(spec, processed_dir)
     data_info = processed_data_info(processed_dir, data_version)
     beam_options = beam_runtime_options(options)
     for panel_name in panels:
-        panel = panel_input(panel_name, processed_dir=processed_dir, data_version=data_version)
+        panel = panel_input(
+            panel_name, processed_dir=processed_dir, data_version=data_version, fresh_manifest=fresh_manifest
+        )
         panel_dir = output_dir / panel_name
         evaluate_beam_panel(
             panel,
@@ -2494,6 +2567,7 @@ def run_beam_grid_entries(
     commit: str,
     digest: str,
     deadline: float | None = None,
+    fresh_manifest: dict[str, Any] | None = None,
 ) -> list[dict[str, Any]]:
     entry_times: list[dict[str, Any]] = []
     by_model: dict[str, list[dict[str, Any]]] = {}
@@ -2542,6 +2616,7 @@ def run_beam_grid_entries(
                         entry["seed"],
                         processed_dirs[data_version],
                         data_version=data_version,
+                        fresh_manifest=fresh_manifest,
                         **deadline_kwargs(deadline),
                     )
                 except EvaluationDeadlineExceeded:
@@ -3030,7 +3105,12 @@ def beam_smoke(
 
 @app.function(image=image, gpu="H100", volumes={"/mnt/halo": volume}, timeout=MODAL_TIMEOUT_MARGIN_SECONDS)
 def evaluate_grid(
-    entries: list[dict[str, Any]], run_name: str, commit: str, digest: str, hard_cap_minutes: float = 0.0
+    entries: list[dict[str, Any]],
+    run_name: str,
+    commit: str,
+    digest: str,
+    hard_cap_minutes: float = 0.0,
+    fresh_manifest: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     start = time.time()
     monotonic_start = time.monotonic()
@@ -3065,7 +3145,9 @@ def evaluate_grid(
             if beam_entries:
                 beam_start = time.monotonic()
                 entry_times.extend(
-                    run_beam_grid_entries(beam_entries, grid_root, processed_dirs, run_name, commit, digest, deadline)
+                    run_beam_grid_entries(
+                            beam_entries, grid_root, processed_dirs, run_name, commit, digest, deadline, fresh_manifest
+                        )
                 )
                 stage_times["beam_entries"] = time.monotonic() - beam_start
             if server_entries:
@@ -3076,7 +3158,15 @@ def evaluate_grid(
                     stage_times["vllm_ready"] = print_timing("vllm-ready", server_start)
                     entry_times.extend(
                         run_grid_entries(
-                            server_entries, endpoint, grid_root, processed_dirs, run_name, commit, digest, deadline
+                            server_entries,
+                            endpoint,
+                            grid_root,
+                            processed_dirs,
+                            run_name,
+                            commit,
+                            digest,
+                            deadline,
+                            fresh_manifest=fresh_manifest,
                         )
                     )
                     auxiliary_start = time.monotonic()
@@ -3556,9 +3646,17 @@ def main(
     if mode == "grid":
         if not grid:
             raise ValueError("--grid is required in grid mode")
-        entries = load_grid(Path(grid))
+        entries, fresh_manifest = prepare_grid_launch(Path(grid), REPO_ROOT)
         call = spawn_capped_function(
-            evaluate_grid, "grid", hard_cap_minutes, entries, run_name, commit, digest, hard_cap_minutes=hard_cap_minutes
+            evaluate_grid,
+            "grid",
+            hard_cap_minutes,
+            entries,
+            run_name,
+            commit,
+            digest,
+            hard_cap_minutes=hard_cap_minutes,
+            fresh_manifest=fresh_manifest,
         )
         document = wait_for_detached_call(call, "grid")
         if document is not None:

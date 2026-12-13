@@ -107,6 +107,7 @@ def load_rows(input_path: Path, answers_path: Path | None = None) -> list[dict[s
                 "target": target,
                 "letters": letters,
                 "group": str(meta.get("group", row_id)),
+                "pair": str(meta.get("pair", "")),
                 "source": str(meta.get("source", "unknown")),
                 "split": str(meta.get("split", "unknown")),
                 "noise": str(meta.get("noise", "unknown")),
@@ -557,6 +558,7 @@ def _generate_one(
     repair_max_steps: int = 0,
 ) -> dict[str, Any]:
     min_p = float(sampler.get("min_p", 0.0))
+    generation_start = time.monotonic()
     result = _request_and_rank(
         row,
         row["prompt"],
@@ -583,6 +585,7 @@ def _generate_one(
         "system": model_label,
         "seed": seed,
         "group": row["group"],
+        "pair": row.get("pair", ""),
         "source": row["source"],
         "split": row["split"],
         "noise": row["noise"],
@@ -604,6 +607,7 @@ def _generate_one(
         "rank": result["rank"],
         "agreement": result["agreement"],
         "draw_request": result["request"],
+        "wall_seconds": time.monotonic() - generation_start,
     }
     if repair_sim == "strategy1":
         _add_strategy1_repair_sim(

@@ -98,7 +98,7 @@ def verify_seal(seal_path: Path) -> dict[str, Any]:
     if seal.get("fresh_model_output_preexisting") is not False:
         raise ValueError(f"{seal_path}: fresh model output existed before sealing")
     root = seal_path.parents[2]
-    for key in ("entries", "dialogs", "context_diagnostic", "conversion_manifest"):
+    for key in ("entries", "dialogs", "context_diagnostic", "context_pairs_file", "conversion_manifest"):
         info = seal.get(key)
         if not isinstance(info, dict) or not info.get("path") or not info.get("sha256"):
             raise ValueError(f"{seal_path}: missing {key} path or hash")
@@ -111,6 +111,68 @@ def verify_seal(seal_path: Path) -> dict[str, Any]:
         if actual != info["sha256"]:
             raise ValueError(f"{seal_path}: {path} hash changed after sealing")
     return seal
+
+
+def _manifest_relative(root: Path, path: Path) -> str:
+    return path.relative_to(root).as_posix()
+
+
+def _manifest_file(root: Path, info: dict[str, Any], label: str) -> Path:
+    value = str(info.get("path") or "")
+    path = Path(value)
+    if path.is_absolute() or ".." in path.parts:
+        raise ValueError(f"eval manifest {label} path must stay repository-relative: {value!r}")
+    return root / path
+
+
+def eval_panel_hashes(manifest: dict[str, Any], panel: str) -> dict[str, str]:
+    section_name = MAIN_PANEL.removeprefix("fresh-") if panel == MAIN_PANEL else AUTHORSHIP_PANEL.removeprefix("fresh-") if panel == AUTHORSHIP_PANEL else ""
+    if not section_name:
+        raise ValueError(f"panel {panel!r} is not a fresh prospective panel")
+    section = manifest.get(section_name)
+    if not isinstance(section, dict):
+        raise ValueError(f"eval manifest has no {section_name} section")
+    try:
+        return {
+            "input_sha256": str(section["model_input"]["sha256"]),
+            "answers_sha256": str(section["hidden_answers"]["sha256"]),
+            "rows": str(section["rows"]),
+        }
+    except (KeyError, TypeError) as error:
+        raise ValueError(f"eval manifest {section_name} section is incomplete") from error
+
+
+def verify_eval_manifest(root: Path) -> dict[str, Any]:
+    manifest_path = root / "submission" / "fresh" / "eval" / "manifest.json"
+    if not manifest_path.is_file():
+        raise FileNotFoundError(f"fresh eval manifest is missing: {manifest_path}")
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    if int(manifest.get("schema", 0)) != 1:
+        raise ValueError(f"{manifest_path}: unsupported eval manifest schema")
+    seal_info = manifest.get("seal")
+    if not isinstance(seal_info, dict) or not seal_info.get("sha256"):
+        raise ValueError(f"{manifest_path}: missing seal hash")
+    seal_path = root / "submission" / "fresh" / "SEAL.json"
+    if sha256_file(seal_path) != seal_info["sha256"]:
+        raise ValueError(f"{manifest_path}: SEAL.json hash does not match the eval manifest")
+    files = [
+        ("main.model_input", manifest["main"]["model_input"]),
+        ("main.hidden_answers", manifest["main"]["hidden_answers"]),
+        ("authorship.model_input", manifest["authorship"]["model_input"]),
+        ("authorship.hidden_answers", manifest["authorship"]["hidden_answers"]),
+        ("authorship.scoring_input", manifest["authorship"]["scoring_input"]),
+        ("memory_privacy", manifest["memory_privacy"]),
+    ]
+    for label, info in files:
+        if not isinstance(info, dict) or not info.get("sha256"):
+            raise ValueError(f"{manifest_path}: missing {label} hash")
+        path = _manifest_file(root, info, label)
+        if not path.is_file():
+            raise FileNotFoundError(f"{manifest_path}: {label} file is missing: {path}")
+        actual = sha256_file(path)
+        if actual != info["sha256"]:
+            raise ValueError(f"{manifest_path}: {label} hash mismatch for {path}")
+    return manifest
 
 
 def read_context_pairs(diagnostic_path: Path, pairs_path: Path) -> list[dict[str, Any]]:
@@ -302,19 +364,40 @@ def build_prospective_inputs(root: Path, seed: int = DEFAULT_FRESH_SEED) -> dict
         "schema": 1,
         "kind": "sealed-fresh-prospective-inputs",
         "seed": seed,
-        "seal": {"path": str(fresh_dir / "SEAL.json"), "sha256": sha256_file(fresh_dir / "SEAL.json"), "git_commit": seal["git_commit"]},
+        "seal": {
+            "path": _manifest_relative(root, fresh_dir / "SEAL.json"),
+            "sha256": sha256_file(fresh_dir / "SEAL.json"),
+            "git_commit": seal["git_commit"],
+        },
         "main": {
             "rows": int(seal["rows"]),
-            "model_input": {"path": str(output / "main" / "model-input.jsonl"), "sha256": main_hashes["model_input"]},
-            "hidden_answers": {"path": str(output / "main" / "hidden-answers.jsonl"), "sha256": main_hashes["hidden_answers"]},
+            "model_input": {
+                "path": _manifest_relative(root, output / "main" / "model-input.jsonl"),
+                "sha256": main_hashes["model_input"],
+            },
+            "hidden_answers": {
+                "path": _manifest_relative(root, output / "main" / "hidden-answers.jsonl"),
+                "sha256": main_hashes["hidden_answers"],
+            },
         },
         "authorship": {
             "pairs": len(pairs),
             "rows": len(authorship),
-            **authorship_hashes,
-            "scoring_input": {"path": str(scoring_path), "sha256": sha256_file(scoring_path)},
+            "model_input": {
+                "path": _manifest_relative(root, output / "authorship" / "model-input.jsonl"),
+                "sha256": authorship_hashes["model_input"]["sha256"],
+            },
+            "hidden_answers": {
+                "path": _manifest_relative(root, output / "authorship" / "hidden-answers.jsonl"),
+                "sha256": authorship_hashes["hidden_answers"]["sha256"],
+            },
+            "scoring_input": {"path": _manifest_relative(root, scoring_path), "sha256": sha256_file(scoring_path)},
         },
-        "memory_privacy": {"path": str(memory_path), "sha256": sha256_file(memory_path), "scenarios": len(MEMORY_SCENARIOS)},
+        "memory_privacy": {
+            "path": _manifest_relative(root, memory_path),
+            "sha256": sha256_file(memory_path),
+            "scenarios": len(MEMORY_SCENARIOS),
+        },
     }
     write_json(output / "manifest.json", manifest)
     return manifest
@@ -430,7 +513,15 @@ def replication_metrics(items: list[dict[str, Any]], answers: dict[str, str]) ->
         if row_id not in answers:
             raise ValueError(f"scored row {row_id!r} has no hidden answer")
         metrics = row_metrics(item, answers[row_id])
-        rows.append({"id": row_id, "group": str(item.get("group") or row_id), "strict": True, **metrics})
+        rows.append(
+            {
+                "id": row_id,
+                "group": str(item.get("group") or row_id),
+                "pair": str(item.get("pair") or ""),
+                "strict": True,
+                **metrics,
+            }
+        )
     output = {}
     for metric in ("first_raw", "first3_raw", "top3_final", "pool_valid", "pool_any"):
         hits = sum(bool(row[metric]) for row in rows)

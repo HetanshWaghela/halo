@@ -11,6 +11,7 @@ from competition.initials.evaluation.prospective import (
     AUTHORSHIP_PANEL,
     MAIN_PANEL,
     authorship_generation_metrics,
+    eval_panel_hashes,
     load_answer_map,
     paired_bootstrap_difference,
     replication_metrics,
@@ -68,6 +69,8 @@ def discover_scored_runs(root: Path) -> dict[tuple[str, int, str], dict[str, Any
             "prompt_variant": prompt_variant,
             "decode": decode,
             "items": list(iter_jsonl(path)),
+            "input_sha256": str((summary.get("input") or {}).get("sha256") or ""),
+            "answers_sha256": str((summary.get("answers") or {}).get("sha256") or ""),
         }
     return found
 
@@ -254,8 +257,22 @@ def auxiliary_completeness(document: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def check_manifest_hashes(
+    runs: dict[tuple[str, int, str], dict[str, Any]], manifest: dict[str, Any]
+) -> list[str]:
+    problems = []
+    for key, run in sorted(runs.items()):
+        expected = eval_panel_hashes(manifest, run["panel"])
+        for field in ("input_sha256", "answers_sha256"):
+            if run.get(field) != expected[field]:
+                problems.append(f"{key}: {field} does not match the eval manifest")
+    return problems
+
+
 def analyze(root: Path, fresh_eval_dir: Path, output_path: Path) -> dict[str, Any]:
     runs = discover_scored_runs(root)
+    manifest = json.loads((fresh_eval_dir / "manifest.json").read_text(encoding="utf-8"))
+    manifest_problems = check_manifest_hashes(runs, manifest)
     main_answers = load_answer_map(fresh_eval_dir / "main" / "hidden-answers.jsonl")
     authorship_answers = load_answer_map(fresh_eval_dir / "authorship" / "hidden-answers.jsonl")
     scoring_specs = {
@@ -266,6 +283,8 @@ def analyze(root: Path, fresh_eval_dir: Path, output_path: Path) -> dict[str, An
         "kind": "sealed-fresh-prospective-analysis",
         "artifact_root": {"path": str(root), "note": "local copy of immutable post-seal run artifacts"},
         "fresh_eval_dir": str(fresh_eval_dir),
+        "manifest_hash_problems": manifest_problems,
+        "manifest_hashes_match": not manifest_problems,
         "replication": analyze_replication(runs, main_answers),
         "authorship_generation": analyze_authorship(runs, authorship_answers, scoring_specs),
         "authorship_teacher_forced": discover_teacher_scores(root),
@@ -274,6 +293,8 @@ def analyze(root: Path, fresh_eval_dir: Path, output_path: Path) -> dict[str, An
     document["auxiliary_completeness"] = auxiliary_completeness(document)
     output_path.parent.mkdir(parents=True, exist_ok=True)
     write_json(output_path, document)
+    if manifest_problems:
+        raise ValueError("run input or answer hashes do not match the eval manifest")
     return document
 
 

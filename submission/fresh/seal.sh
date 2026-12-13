@@ -80,6 +80,7 @@ value = {
         "path": str(build / "context-diagnostic.jsonl"),
         "sha256": sha256(build / "context-diagnostic.jsonl"),
     },
+    "context_pairs_file": {"path": str(build / "context-pairs.json"), "sha256": sha256(build / "context-pairs.json")},
     "conversion_manifest": {"path": str(manifest_path), "sha256": sha256(manifest_path)},
     "rows": int(manifest["rows"]),
     "context_rows": int(manifest["context_rows"]),

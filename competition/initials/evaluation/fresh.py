@@ -48,7 +48,10 @@ def load_new_dialogs(path: Path) -> list[dict[str, Any]]:
         seen.add(row_id)
         history = _history(source_row.get("history"), row_id)
         letters = letters_for(sentence)
-        rows.append({"id": row_id, "history": history, "sentence": sentence, "letters": letters})
+        row = {"id": row_id, "history": history, "sentence": sentence, "letters": letters}
+        if source_row.get("pair"):
+            row["pair"] = str(source_row["pair"])
+        rows.append(row)
     if not rows:
         raise ValueError(f"{path} has no rows")
     return rows
@@ -64,12 +67,14 @@ def build_files(dialogs_path: Path, output_dir: Path, seed: int) -> dict[str, st
         meta = {
             "source": "fresh",
             "license": "private-input",
-            "group": row["id"],
+            "group": str(row.get("pair") or row["id"]),
             "split": "fresh",
             "letters": row["letters"],
             "noise": "clean",
             "wording": "new",
         }
+        if row.get("pair"):
+            meta["pair"] = row["pair"]
         model_rows.append({"id": row["id"], "messages": [{"role": "user", "content": prompt}], "meta": meta})
         answer_rows.append({"id": row["id"], "answer": row["sentence"], "answer_sha256": sha256_text(row["sentence"])})
     output_dir.mkdir(parents=True, exist_ok=True)

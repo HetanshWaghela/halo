@@ -2,6 +2,7 @@ import json
 import os
 import shlex
 import signal
+import subprocess
 import sys
 import tempfile
 import threading
@@ -2044,6 +2045,77 @@ class FreshCustomPanelTest(unittest.TestCase):
             command = modal_serve.evaluation_command(panel, "adapter", "http://127.0.0.1:8123", Path("/out/fresh"))
             self.assertEqual(str(answers_path), command[command.index("--answers") + 1])
             self.assertEqual(sha256_file(answers_path), command[command.index("--answers-sha256") + 1])
+
+    def test_fresh_panel_input_compares_the_eval_manifest(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            input_path = root / "submission/fresh/eval/main/model-input.jsonl"
+            answers_path = root / "submission/fresh/eval/main/hidden-answers.jsonl"
+            input_path.parent.mkdir(parents=True)
+            write_jsonl(input_path, [{"id": "row", "messages": []}])
+            write_jsonl(answers_path, [{"id": "row", "answer": "hello"}])
+            manifest = {
+                "main": {
+                    "rows": 1,
+                    "model_input": {"sha256": sha256_file(input_path)},
+                    "hidden_answers": {"sha256": sha256_file(answers_path)},
+                }
+            }
+            with mock.patch.object(modal_serve, "workspace_root", return_value=root):
+                panel = modal_serve.panel_input("fresh-main", fresh_manifest=manifest)
+                self.assertEqual(1, panel["rows"])
+                bad = json.loads(json.dumps(manifest))
+                bad["main"]["model_input"]["sha256"] = "0" * 64
+                with self.assertRaisesRegex(ValueError, "input hash does not match"):
+                    modal_serve.panel_input("fresh-main", fresh_manifest=bad)
+                bad = json.loads(json.dumps(manifest))
+                bad["main"]["rows"] = 2
+                with self.assertRaisesRegex(ValueError, "row count does not match"):
+                    modal_serve.panel_input("fresh-main", fresh_manifest=bad)
+
+    def test_prepare_grid_launch_verifies_fresh_preconditions_before_returning_entries(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            grid_path = root / "grid.json"
+            grid_path.write_text(
+                json.dumps({"schema": 1, "runs": [{"model": "base", "panels": ["fresh-main"], "general": False}]}),
+                encoding="utf-8",
+            )
+            with (
+                mock.patch.object(modal_serve, "verify_fresh_launch_preconditions", return_value={"main": {}}) as verify,
+            ):
+                entries, manifest = modal_serve.prepare_grid_launch(grid_path, root)
+            self.assertEqual(["fresh-main"], entries[0]["panels"])
+            self.assertEqual({"main": {}}, manifest)
+            verify.assert_called_once_with(root)
+
+            def reject(_root):
+                raise RuntimeError("seal mismatch")
+
+            with (
+                mock.patch.object(modal_serve, "verify_fresh_launch_preconditions", side_effect=reject),
+                self.assertRaisesRegex(RuntimeError, "seal mismatch"),
+            ):
+                modal_serve.prepare_grid_launch(grid_path, root)
+
+    def test_fresh_tree_verification_rejects_untracked_files(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            fresh = root / "submission" / "fresh"
+            fresh.mkdir(parents=True)
+            (fresh / "SEAL.json").write_text("{}\n", encoding="utf-8")
+            subprocess.run(["git", "init"], cwd=root, check=True, capture_output=True)
+            subprocess.run(["git", "add", "submission/fresh/SEAL.json"], cwd=root, check=True, capture_output=True)
+            subprocess.run(
+                ["git", "-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-m", "fixture"],
+                cwd=root,
+                check=True,
+                capture_output=True,
+            )
+            modal_serve.verify_fresh_tree_tracked_clean(root)
+            (fresh / "untracked.json").write_text("{}\n", encoding="utf-8")
+            with self.assertRaisesRegex(RuntimeError, "clean and committed"):
+                modal_serve.verify_fresh_tree_tracked_clean(root)
 
     def test_missing_fresh_input_explains_preparation(self):
         with (
