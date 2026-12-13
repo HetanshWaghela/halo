@@ -128,8 +128,8 @@ class CleanRerunTest(unittest.TestCase):
         submission = yaml.safe_load((ROOT / "competition" / "submission.yaml").read_text(encoding="utf-8"))
         self.assertEqual("ft-nemotron", submission["track"])
         self.assertEqual("exact_words@3 equal-weighted across the six frozen panels", submission["result"]["metric"])
-        self.assertEqual(59.15, submission["result"]["value"])
-        self.assertEqual(0.78, submission["result"]["baseline"])
+        self.assertEqual(59.15142514199475, submission["result"]["value"])
+        self.assertEqual(0.7841520453166038, submission["result"]["baseline"])
         self.assertEqual("nvidia/NVIDIA-Nemotron-3.5-Bolt-E2B-BF16", submission["extra"]["model"])
         tail_recipe = "competition/initials/recipes/initials-v3-instruction-tail.yaml"
         self.assertEqual(tail_recipe, submission["finetune"]["recipe"])
@@ -176,7 +176,9 @@ class CleanRerunTest(unittest.TestCase):
         self.assertIn("decoder_extra_letter_feature", submission["extra"])
         self.assertIn("not shipped; saved-pool replay only", submission["extra"]["decoder_extra_letter_feature"])
         self.assertNotIn("Round-19", submission["extra"]["decoder_extra_letter_feature"])
-        self.assertIn("[PENDING_TRAINING_RESULT: final artifact selection", submission["notes"])
+        self.assertNotIn("[PENDING_TRAINING_RESULT", submission["notes"])
+        self.assertIn("submission/final-artifact.conf", submission["notes"])
+        self.assertIn("missed its pre-registered ship gate", submission["notes"])
 
 
 if __name__ == "__main__":
