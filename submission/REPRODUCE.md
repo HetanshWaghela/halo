@@ -243,36 +243,26 @@ The study was preregistered before any score. Its first registered latest launch
 
 The mechanism run used commit `2f0d9eaba8f65bf4c33a105ad0e8f8c5dda70ff8`, image digest `sha256:aaeab65bf047504335f83964f88e41575e0d7d4b7e3562392b68f297701425c5`, base revision `a72c56a64fbff24246ca8ffb44e7e445c1d08631` and one H100. The committed inputs are `competition/initials/data/mech_r50/pair49-test-rows.jsonl` with SHA-256 `987b776754b53a8d99fd2f479b33e26a54e806630678f3e4775170d56e892533`, `pair49-test-audit.jsonl` with SHA-256 `7906d8870347a0387b6091898228458bafe53ef4edd059ec185ba67041038002`, and `testmask49.json` with SHA-256 `d5f062443b8c5a01ffc2c7f8ccccb6ecf1c74b23be385fb80a28578564baa2d2`.
 
-The detached launch command recorded in the launch log was:
+The run was launched from a clean checkout of that commit, from the repository root:
 
 ```bash
-cd /Users/Hetansh/halo-comp/research-r10/mech-amend/repo || exit 1
-LOG=/Users/Hetansh/halo-comp/research-r10/mech-amend/r50-2f0d9eab-modal.log
-PYTHONPATH=. /Users/Hetansh/halo-comp/bin/modal_guarded.sh "$LOG" \
-  run --detach competition/initials/scripts/mech_probe.py \
+test "$(git rev-parse HEAD)" = 2f0d9eaba8f65bf4c33a105ad0e8f8c5dda70ff8
+test -z "$(git status --porcelain)"
+PYTHONPATH=. modal run --detach competition/initials/scripts/mech_probe.py \
   --mode mech-r50 \
   --output-dir /mnt/halo/mech-probe/results/r50-amend1-2f0d9eab
 ```
 
-The separate wall-clock watchdog started at the same time was:
+The launch went through a local wrapper that records the commit and stops an app whose containers crash at start-up more than twice. A separate wall-clock watchdog started at the same moment. It would have stopped the app 30 minutes after launch and accepted the stop only once the app list showed a recorded stop time for that app; neither stop was needed.
+
+The remote job wrote eight receipt files under `/mnt/halo/mech-probe/results/r50-amend1-2f0d9eab` on the Modal volume. It stopped by itself after 897.351 seconds of wall time and 899 billed seconds. The external watchdog confirmed the stop. The receipts and their SHA-256 list are published with the evidence under `mechanism/`.
+
+The registered analysis command, run from the repository root on the downloaded receipts, was:
 
 ```bash
-/Users/Hetansh/halo-comp/bin/modal_watchdog.sh \
-  /Users/Hetansh/halo-comp/research-r10/mech-amend/r50-2f0d9eab-modal.log \
-  1800 \
-  1797204480
-```
-
-The remote job wrote eight receipt files under `/mnt/halo/mech-probe/results/r50-amend1-2f0d9eab`. It stopped by itself after 897.351 seconds of wall time and 899 billed seconds. The external watchdog confirmed the stop.
-
-The registered analysis command was:
-
-```bash
-cd /Users/Hetansh/halo-comp/research-r10/mech-amend/repo || exit 1
-PYTHONPATH=. /Users/Hetansh/halo-comp/research-r10/fsa-merge/.venv/bin/python \
-  competition/initials/scripts/analyze_mech_reader.py \
-  /Users/Hetansh/halo-comp/research-r10/mech-amend/out/r50-amend1-2f0d9eab/r50-core.json \
-  --output /Users/Hetansh/halo-comp/research-r10/mech-amend/out/r50-analysis.json
+PYTHONPATH=. python competition/initials/scripts/analyze_mech_reader.py \
+  mechanism/r50-core.json \
+  --output mechanism/r50-analysis.json
 ```
 
 The analyzer validates the pinned inputs, commit, image digest, adapter hashes and score-reading and control checks before computing the pre-registered statistics. It uses 20,000 dialogue resamples with seed 5001.
