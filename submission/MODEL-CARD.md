@@ -15,6 +15,8 @@ This model is for the White Circle Halo Competition and was trained with Halo.
 
 A laptop-sized 2B model using this adapter recovers the intended sentence in three suggestions 59.15% of the time on the frozen panels, where even perfect selection from the valid 128-guess pool of the four-shot base model could recover only 8.27%.
 
+Exact@3 means that at least one of the first three displayed sentences exactly matches the intended words after the evaluation normalization.
+
 | Measurement | Plain base | Four-shot base | Shipped adapter |
 |---|---:|---:|---:|
 | Raw samples satisfying the initials | 2.37% | 9.62% | 74.68% |
@@ -26,7 +28,7 @@ Release status: this card documents the shipped instruction-repair checkpoint 1,
 
 ## What the model does
 
-The adapter is a LoRA adapter for first-letter typing. The user enters the first letters of the words they mean, one or more letters at a time, and the system ranks likely continuations. The target users are people who use augmentative and alternative communication, where every key action has a cost. The adapter is trained to propose useful continuations while retaining enough general instruction following for corrective prompts such as replacing a wrong word.
+The artifact is a Low-Rank Adaptation (LoRA) adapter for first-letter typing. The user enters the first letters of the words they mean, one or more letters at a time, and the system ranks likely continuations. The target users are people who use augmentative and alternative communication (AAC), where every key action has a cost. The adapter is trained to propose useful continuations while retaining enough general instruction following for corrective prompts such as replacing a wrong word.
 
 The model is not a communication aid by itself. It is the text-prediction component behind a keyboard or scanning interface. The host interface must keep the typed letters authoritative and must not silently replace user text. A constrained decoder is required when the interface needs a hard guarantee that every displayed sentence matches the typed letters.
 
@@ -65,9 +67,64 @@ A diagnostic showed that the first dropped word of a sentence vanished from inde
 
 Plain continuation's +1.50 points is a side finding only. It was selected after all three arms had been seen and had no general-skills check at the decision point.
 
+## Further training-candidate negative result
+
+Two further training candidates passed the first seed-42 selection test but failed the pre-registered confirmation on seeds 17 and 73, so this adapter is unchanged. The full-replacement candidate replaced all 2,124 typing rows whose letters did not match their targets with new service and AAC rows. The half-replacement candidate repaired those letters but substituted 1,062 of the rows with service and AAC rows.
+
+The confirmation rule required a positive corrected lower bound, a positive mean gain on seeds 17 and 73, no panel worse by more than 2.5 points, long-panel pool recall no worse than -1 point and a three-seed gain of at least 1.50 exact@3 points. The corrected lower bound is the registered conservative lower end of the gain interval. Pool recall is the share of turns with the intended sentence anywhere in the saved samples.
+
+| Candidate | Seed-42 selection-test gain | Three-seed gain | Corrected lower bound | Mean gain on seeds 17 and 73 | Long-panel pool change |
+|---|---:|---:|---:|---:|---:|
+| Full replacement | +0.519 | +0.484 | -0.631 | +0.466 | -0.382 |
+| Half replacement | +0.669 | +0.547 | -0.587 | +0.487 | -1.399 |
+
+Both candidates missed the +1.50-point threshold and the positive lower bound. The half-replacement candidate also missed the pool-recall floor. The three panels are development data, each candidate was trained once, and the intervals do not measure variation across independent training runs. Neither replaced the shipped adapter. Using the repeated seed-42 reference run instead of the original, or averaging the two reference passes, gives three-seed gains of +0.357 and +0.420 for full replacement and +0.421 and +0.484 for half replacement. The candidates fail under all three reference treatments.
+
+On long turns, the full-replacement candidate added 6.66 letter-valid guesses per 128 [5.95, 7.41], while its correct count changed by only +0.016 [-0.296, +0.325]. Its valid-but-wrong count therefore rose by 6.65 [5.93, 7.39]. Letter compliance rose without recovery.
+
+With the same prompts, sampling settings and seed 42, re-running the shipped adapter changed 27 of 3,024 exact@3 outcomes (19 gains, 8 losses) and raised the equal-panel score by 0.380 points, while our reported intervals measure item variation conditional on the saved draws. One repeated sampling pass does not estimate a noise distribution, so 0.380 is not subtracted from other gains and is not a tolerance.
+
+## Mechanism evidence
+
+This section reports single-step next-token score interventions only. The 126 held-out dialogues were chosen because two word positions shared one first letter: 84 had conflicting second letters and 42 had compatible ones. One position was the intended next word's slot and the other was a decoy. **Gold** means the intended next word. **Rival** means a plausible alternative with the same first letter. The margin is the model score for gold minus the model score for rival at the first token where those words differ. A nat is one unit of natural-log score difference, so a positive margin favors gold. Brackets are paired 95% intervals that resample whole dialogues.
+
+A key is the stored address a later attention read uses to choose a position, and a value is the stored content read there. Blocks are numbered from zero. Full attention means a read that can inspect every earlier position. In the tested architecture, block 14 writes the shared full-attention entries and blocks 19, 24, 29 and 34 are the four later reading blocks tested.
+
+The registered claim caption is verbatim:
+
+> Swapping two cues changed the gold-versus-rival margin. In separate single-cue tests, replacing the stored key and value at four later reads reduced position sensitivity.
+
+### Simultaneous two-cue exchange
+
+The first experiment moved the true and rival second-letter cues between the intended and decoy positions while preserving the exact set of prompt tokens. It did not alter any stored internal values. The exchange changed the margin by a median of 6.78 nats [6.13, 7.25], positive in 126 of 126 dialogues. The preferred token reversed in 79 of 126 dialogues.
+
+### Separate single-cue late-read replacement
+
+The second experiment tested one cue at a time. Position sensitivity means the advantage of the true cue over the rival cue at the intended position, minus that same advantage at the decoy position. That sensitivity was 7.06 nats [6.30, 7.48], positive in 126 of 126 dialogues. Replacing the stored key and value at the four later reads with their unhinted versions reduced it by 6.06 nats [5.63, 6.81], also positive in 126 of 126 dialogues. Restoring the hinted entries while the position's internal representation entering block 14 stayed unhinted recovered 6.00 nats [5.56, 6.88].
+
+Control checks that repeated the clean run, replaced a position with itself or tested one block after the shared write were exactly zero. The direct check that recomputed the full next-token distribution also matched exactly.
+
+At least one of the four single-cue preferences reversed in 61 of 126 dialogues after the late-read replacement. The separate counts were 27 of 126 for the true cue at the intended position, 32 of 126 for the rival cue at the intended position, 3 of 126 for the true cue at the decoy position and 1 of 126 for the rival cue at the decoy position. No dialogue reversed in all four single-cue tests.
+
+With the adapter disabled, the same late-read drop was 0.06 nats [0.00, 0.13]. The paired adapter-minus-disabled difference was 5.84 nats [5.23, 6.33], positive in 126 of 126 dialogues. This comparison used the plain prompt, where the base model is off-task. It shows that the adapter adds this late-read dependence on that prompt. It does not show that a base model prompted with four examples lacks the dependence.
+
+The two experiments are separate. They do not show that the late reads explain the simultaneous exchange. A smaller roughly 0.8-nat path before block 14 remains when the four later reads are replaced, and a 0.25-nat decoy-position effect remains outside those reads.
+
+### Exploratory mechanism analyses
+
+The following analyses were registered as exploratory. They cannot revise the confirmatory results.
+
+- The analysis separating the two input routes split the cue between the initial token representation and the repeated token input entering blocks 0 through 13. The repeated input had the larger late-read loss, 3.75 nats against 0.31 for the initial representation, and their interaction added 1.84 nats.
+- The historical replication used 253 older dialogues as a separate receipt. A transplant copies the edited position's internal representation into the clean run at a specified block. The margin after the true-cue transplant was a median 6.25 nats higher than after the rival-cue transplant just before the shared full-attention write, while the same comparison one block later was exactly zero in this design.
+- The analysis that replaced one read at a time, using intended-position cues, found the largest single-read reductions at blocks 24 and 29, with medians of 4.59 and 1.84 nats. Blocks 19 and 34 were near zero. Replacing only values across the four reads caused a 6.33-nat reduction, against 1.65 nats for keys alone. One comparison varies the block and the other varies the stored part, so these data do not isolate the value at block 24 alone.
+
+### Registration, timing and cost
+
+The study was preregistered before any score. Its first registered latest launch time, 03:00 IST, was missed. Before any result, the window was extended to a 04:30 IST latest launch and a 05:02 IST hard end. The run launched at 03:54 IST, within the extended window, ran once and cost about $1.07. One earlier mechanism run was invalid because its check that internal scores were read out correctly reached an error of 0.125, against a tolerance of 0.05; no claim here uses that run. Two independent reviews recomputed the pre-registered gates and cleared publication with the limits stated above. The study had no role in model selection.
+
 ## Frozen typing results
 
-The metric is exact words@3: at least one of the first three displayed sentences exactly matches the intended words after the evaluation normalization. Every row uses the same six committed frozen panels, 128 draws, temperature 1.0, top-p 1.0, constraint filtering and sequence-probability ranking. The four-shot base row receives four examples in its prompt; the plain base row and adapter row use plain prompts. Panel values are means over seeds 42, 17 and 73.
+The metric is exact words@3, as defined above. Every row uses the same six committed frozen panels, 128 draws, temperature 1.0, top-p 1.0, constraint filtering and sequence-probability ranking. The four-shot base row receives four examples in its prompt; the plain base row and adapter row use plain prompts. Panel values are means over seeds 42, 17 and 73.
 
 | Frozen panel | Plain base | Four-shot base | Shipped adapter |
 |---|---:|---:|---:|
@@ -136,16 +193,30 @@ Use seeds 42, 17 and 73 for the frozen comparison. Passing the base model identi
 
 Modal ran the shipped chain on H100 capacity. The first-stage training run billed 10,603 seconds and the instruction-repair run 952 seconds, for 11,555 training seconds. The principal evaluation and decision runs billed 6,315 seconds for the 26-run candidate grid, 1,149 for checkpoint screens, 1,346 for three-seed repair confirmation, 4,023 for the frozen six-panel test, 4,375 for the plain and four-shot base comparison, and 593 for the paired decoder check. The run log records hard caps, spend-limit recovery and the registered stop decisions; the writeup gives the full showcase and experiment graph.
 
+## Pending measurements
+
+### Fresh held-out evaluation
+
+PENDING-RESULT: fresh-held-out-evaluation
+
+### From-scratch reproduction
+
+PENDING-RESULT: from-scratch-reproduction
+
+### Offline laptop test
+
+PENDING-RESULT: offline-laptop-test
+
 ## Limitations
 
-- The frozen comparison is measured on the six committed panels. The sealed fresh-item evaluation has not been run.
+- The frozen comparison is measured on the six committed panels. The sealed fresh-item evaluation is still pending.
 - The first-stage training mixture was decontaminated by exact normalized-target rules, but short formulaic exact overlaps remain. Near duplication is not fully measured, so the frozen score is not the only generalization evidence needed.
 - One general-check seed, seed 42, is marginally above the evaluation runner's separate 2.0-point instruction warning level even though the pre-registered three-seed gate passes.
 - Memory evidence uses 100 synthetic name rows and 50 intrusion controls. It does not prove safe personalization in a deployed product.
 - Correction evidence uses small panels and a simulated user. It does not measure real motor impairment, scanning interfaces or user error recovery.
 - The motor-action figures are simulations, not user-study timings. The predictive keyboard remains better on strict long turns.
 - The two-stage exact-search decoder does not improve accuracy under the paired validation check. It is a latency and interaction design, not an accuracy claim.
-- The offline laptop path has no final batch-one latency measurement on this adapter.
+- The offline laptop path is still pending and has no final batch-one latency measurement on this adapter.
 - The First Lost Word continuation experiment missed its registered ship gate and is not part of this artifact.
 - First-letter prediction can suggest the wrong sentence. The host interface must make correction easy, keep the user's typed letters authoritative and avoid treating a prediction as user intent.
 - The model is a research adapter. It has not been clinically evaluated, and it is not a medical device.

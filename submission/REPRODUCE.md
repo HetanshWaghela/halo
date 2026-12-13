@@ -2,11 +2,25 @@
 
 ## Status
 
-This reproduction plan covers one artifact, checkpoint 1,024 from the instruction-repair stage. The data preparation path has been checked on CPU with the exact staged input bytes. The full one-H100 first-stage plus repair-stage training chain has not yet been re-run from a clean public checkout.
+This reproduction plan covers one artifact, checkpoint 1,024 from the instruction-repair stage. The data preparation path has been checked on CPU with the exact staged input bytes. The full one-H100 first-stage plus repair-stage training chain is still being re-run from a clean public checkout.
 
-The complete training dataset is staged locally, including the 200,000-row first-stage `train.jsonl`, but it has not been uploaded. The immutable public dataset revision therefore remains the explicit publication substitution value `__PUBLIC_DATASET_REVISION__` until `submission/pin_publication.sh` fills it.
+The complete training dataset is staged locally, including the 200,000-row first-stage `train.jsonl`. The immutable public dataset revision remains the explicit publication substitution value `__PUBLIC_DATASET_REVISION__` in this branch until `submission/pin_publication.sh` fills it.
 
-The First Lost Word experiment missed its pre-registered ship gate, so checkpoint 1,024 remains the measured artifact. Its identity and hashes are centralized in `submission/final-artifact.conf`. If the approved overnight hill climb replaces the artifact, update that block, this document, the result evidence and the model card in the same commit.
+The First Lost Word experiment missed its pre-registered ship gate, and the two later training candidates failed confirmation, so checkpoint 1,024 remains the measured artifact. Its identity and hashes are centralized in `submission/final-artifact.conf`.
+
+## Pending measurements
+
+### Fresh held-out evaluation
+
+PENDING-RESULT: fresh-held-out-evaluation
+
+### From-scratch reproduction
+
+PENDING-RESULT: from-scratch-reproduction
+
+### Offline laptop test
+
+PENDING-RESULT: offline-laptop-test
 
 ## One command
 
@@ -19,6 +33,8 @@ bash submission/reproduce.sh
 The script's default `__PUBLIC_DATASET_REVISION__` placeholder must be replaced with the immutable public dataset commit before publication.
 
 `INITIALS_REPRODUCE_ROOT` chooses the work directory. The default is `/tmp/initials-reproduce-checkpoint-1024`. Outputs stay outside the repository. The command needs no private token after the dataset and base model files are public. `INITIALS_DATA_REVISION`, `INITIALS_TAIL_ARTIFACT_DIR` and `INITIALS_PARENT_DATA_DIR` are audit overrides only; the final script must not depend on them.
+
+In file and variable names, `tail` means the instruction-repair stage that produced checkpoint 1,024.
 
 ## What the script does
 
@@ -164,6 +180,99 @@ On 900 paired calibration rows at seed 42, two-stage exact search tied 128-draw 
 
 A separate saved-pool replay diagnostic measured extra-letter value without running a product decoder. Exact@3 rose from 56.59 percent with no extra letters to 59.63 percent with one model-chosen extra letter, 61.18 percent with two, 61.76 percent with three and 62.86 percent with every word spelled. On rows selected for deep search, one model-chosen letter gained +1.69 points [+1.19, +2.24] at 0.275 extra letters per row. It does not measure a decoded feature, and no extra-letter feature is shipped in the measured artifact.
 
-On 100 synthetic name rows, exact@3 rose from 7 percent without memory text to 54 percent with user-provided memory text under the 32-draw constrained sampled decoder. On 50 control rows that need no remembered name, top-three success went from 26 to 29 when memory was added: 4 controls gained and 1 lost its correct answer (row tm2d-000008-t05-clean), so memory can displace a correct guess. With at most two correction searches, final success was 44 of 50 AAC dialogue rows after a 36-of-50 first screen and 40 of 50 development rows after a 22-of-50 first screen. The measured correction runs had zero regressions, zero locked-word violations and zero typed-letter violations. The correction user is simulated.
+On 100 synthetic name rows, exact@3 rose from 7 percent without memory text to 54 percent with user-provided memory text under the 32-draw constrained sampled decoder. On 50 control rows that need no remembered name, top-three success went from 26 to 29 when memory was added: 4 controls gained and 1 lost its correct answer (row tm2d-000008-t05-clean), so memory can displace a correct guess. With at most two correction searches, final success was 44 of 50 augmentative and alternative communication (AAC) dialogue rows after a 36-of-50 first screen and 40 of 50 development rows after a 22-of-50 first screen. The measured correction runs had zero regressions, zero locked-word violations and zero typed-letter violations. The correction user is simulated.
 
-The sealed fresh-item evaluation of the final artifact has not been run. Do not train on or select against the sealed fresh-item set.
+The sealed fresh-item evaluation of the final artifact is still pending. Do not train on or select against the sealed fresh-item set.
+
+## Additional measured training-candidate results
+
+Two further training candidates passed the first seed-42 selection test but failed the pre-registered confirmation on seeds 17 and 73, so checkpoint 1,024 remains the shipped adapter. The full-replacement candidate replaced all 2,124 typing rows whose letters did not match their targets with new service and AAC rows. The half-replacement candidate repaired those letters but substituted 1,062 of the rows with service and AAC rows.
+
+The confirmation rule required a positive corrected lower bound, a positive mean gain on seeds 17 and 73, no panel worse by more than 2.5 points, long-panel pool recall no worse than -1 point and a three-seed gain of at least 1.50 exact@3 points. The corrected lower bound is the registered conservative lower end of the gain interval. Pool recall is the share of turns with the intended sentence anywhere in the saved samples.
+
+| Candidate | Seed-42 selection-test gain | Three-seed gain | Corrected lower bound | Mean gain on seeds 17 and 73 | Long-panel pool change |
+|---|---:|---:|---:|---:|---:|
+| Full replacement | +0.519 | +0.484 | -0.631 | +0.466 | -0.382 |
+| Half replacement | +0.669 | +0.547 | -0.587 | +0.487 | -1.399 |
+
+Both candidates missed the +1.50-point threshold and the positive lower bound. The half-replacement candidate also missed the pool-recall floor. The three panels are development data, each candidate was trained once, and the intervals do not measure variation across independent training runs. Neither replaced the shipped adapter. Using the repeated seed-42 reference run instead of the original, or averaging the two reference passes, gives three-seed gains of +0.357 and +0.420 for full replacement and +0.421 and +0.484 for half replacement. The candidates fail under all three reference treatments.
+
+On long turns, the full-replacement candidate added 6.66 letter-valid guesses per 128 [5.95, 7.41], while its correct count changed by only +0.016 [-0.296, +0.325]. Its valid-but-wrong count therefore rose by 6.65 [5.93, 7.39]. Letter compliance rose without recovery.
+
+With the same prompts, sampling settings and seed 42, re-running the shipped adapter changed 27 of 3,024 exact@3 outcomes (19 gains, 8 losses) and raised the equal-panel score by 0.380 points, while our reported intervals measure item variation conditional on the saved draws. One repeated sampling pass does not estimate a noise distribution, so 0.380 is not subtracted from other gains and is not a tolerance.
+
+## Mechanism study
+
+This section reports single-step next-token score interventions only. The 126 held-out dialogues were chosen because two word positions shared one first letter: 84 had conflicting second letters and 42 had compatible ones. One position was the intended next word's slot and the other was a decoy. **Gold** means the intended next word. **Rival** means a plausible alternative with the same first letter. The margin is the model score for gold minus the model score for rival at the first token where those words differ. A nat is one unit of natural-log score difference, so a positive margin favors gold. Brackets are paired 95% intervals that resample whole dialogues.
+
+A key is the stored address a later attention read uses to choose a position, and a value is the stored content read there. Blocks are numbered from zero. Full attention means a read that can inspect every earlier position. In the tested architecture, block 14 writes the shared full-attention entries and blocks 19, 24, 29 and 34 are the four later reading blocks tested.
+
+The registered claim caption is verbatim:
+
+> Swapping two cues changed the gold-versus-rival margin. In separate single-cue tests, replacing the stored key and value at four later reads reduced position sensitivity.
+
+### Simultaneous two-cue exchange
+
+The first experiment moved the true and rival second-letter cues between the intended and decoy positions while preserving the exact set of prompt tokens. It did not alter any stored internal values. The exchange changed the margin by a median of 6.78 nats [6.13, 7.25], positive in 126 of 126 dialogues. The preferred token reversed in 79 of 126 dialogues.
+
+### Separate single-cue late-read replacement
+
+The second experiment tested one cue at a time. Position sensitivity means the advantage of the true cue over the rival cue at the intended position, minus that same advantage at the decoy position. That sensitivity was 7.06 nats [6.30, 7.48], positive in 126 of 126 dialogues. Replacing the stored key and value at the four later reads with their unhinted versions reduced it by 6.06 nats [5.63, 6.81], also positive in 126 of 126 dialogues. Restoring the hinted entries while the position's internal representation entering block 14 stayed unhinted recovered 6.00 nats [5.56, 6.88].
+
+Control checks that repeated the clean run, replaced a position with itself or tested one block after the shared write were exactly zero. The direct check that recomputed the full next-token distribution also matched exactly.
+
+At least one of the four single-cue preferences reversed in 61 of 126 dialogues after the late-read replacement. The separate counts were 27 of 126 for the true cue at the intended position, 32 of 126 for the rival cue at the intended position, 3 of 126 for the true cue at the decoy position and 1 of 126 for the rival cue at the decoy position. No dialogue reversed in all four single-cue tests.
+
+With the adapter disabled, the same late-read drop was 0.06 nats [0.00, 0.13]. The paired adapter-minus-disabled difference was 5.84 nats [5.23, 6.33], positive in 126 of 126 dialogues. This comparison used the plain prompt, where the base model is off-task. It shows that the adapter adds this late-read dependence on that prompt. It does not show that a base model prompted with four examples lacks the dependence.
+
+The two experiments are separate. They do not show that the late reads explain the simultaneous exchange. A smaller roughly 0.8-nat path before block 14 remains when the four later reads are replaced, and a 0.25-nat decoy-position effect remains outside those reads.
+
+### Exploratory mechanism analyses
+
+The following analyses were registered as exploratory. They cannot revise the confirmatory results.
+
+- The analysis separating the two input routes split the cue between the initial token representation and the repeated token input entering blocks 0 through 13. The repeated input had the larger late-read loss, 3.75 nats against 0.31 for the initial representation, and their interaction added 1.84 nats.
+- The historical replication used 253 older dialogues as a separate receipt. A transplant copies the edited position's internal representation into the clean run at a specified block. The margin after the true-cue transplant was a median 6.25 nats higher than after the rival-cue transplant just before the shared full-attention write, while the same comparison one block later was exactly zero in this design.
+- The analysis that replaced one read at a time, using intended-position cues, found the largest single-read reductions at blocks 24 and 29, with medians of 4.59 and 1.84 nats. Blocks 19 and 34 were near zero. Replacing only values across the four reads caused a 6.33-nat reduction, against 1.65 nats for keys alone. One comparison varies the block and the other varies the stored part, so these data do not isolate the value at block 24 alone.
+
+### Registration, timing and cost
+
+The study was preregistered before any score. Its first registered latest launch time, 03:00 IST, was missed. Before any result, the window was extended to a 04:30 IST latest launch and a 05:02 IST hard end. The run launched at 03:54 IST, within the extended window, ran once and cost about $1.07. One earlier mechanism run was invalid because its check that internal scores were read out correctly reached an error of 0.125, against a tolerance of 0.05; no claim here uses that run. Two independent reviews recomputed the pre-registered gates and cleared publication with the limits stated above. The study had no role in model selection.
+
+### Launch and analysis commands
+
+The mechanism run used commit `2f0d9eaba8f65bf4c33a105ad0e8f8c5dda70ff8`, image digest `sha256:aaeab65bf047504335f83964f88e41575e0d7d4b7e3562392b68f297701425c5`, base revision `a72c56a64fbff24246ca8ffb44e7e445c1d08631` and one H100. The committed inputs are `competition/initials/data/mech_r50/pair49-test-rows.jsonl` with SHA-256 `987b776754b53a8d99fd2f479b33e26a54e806630678f3e4775170d56e892533`, `pair49-test-audit.jsonl` with SHA-256 `7906d8870347a0387b6091898228458bafe53ef4edd059ec185ba67041038002`, and `testmask49.json` with SHA-256 `d5f062443b8c5a01ffc2c7f8ccccb6ecf1c74b23be385fb80a28578564baa2d2`.
+
+The detached launch command recorded in the launch log was:
+
+```bash
+cd /Users/Hetansh/halo-comp/research-r10/mech-amend/repo || exit 1
+LOG=/Users/Hetansh/halo-comp/research-r10/mech-amend/r50-2f0d9eab-modal.log
+PYTHONPATH=. /Users/Hetansh/halo-comp/bin/modal_guarded.sh "$LOG" \
+  run --detach competition/initials/scripts/mech_probe.py \
+  --mode mech-r50 \
+  --output-dir /mnt/halo/mech-probe/results/r50-amend1-2f0d9eab
+```
+
+The separate wall-clock watchdog started at the same time was:
+
+```bash
+/Users/Hetansh/halo-comp/bin/modal_watchdog.sh \
+  /Users/Hetansh/halo-comp/research-r10/mech-amend/r50-2f0d9eab-modal.log \
+  1800 \
+  1797204480
+```
+
+The remote job wrote eight receipt files under `/mnt/halo/mech-probe/results/r50-amend1-2f0d9eab`. It stopped by itself after 897.351 seconds of wall time and 899 billed seconds. The external watchdog confirmed the stop.
+
+The registered analysis command was:
+
+```bash
+cd /Users/Hetansh/halo-comp/research-r10/mech-amend/repo || exit 1
+PYTHONPATH=. /Users/Hetansh/halo-comp/research-r10/fsa-merge/.venv/bin/python \
+  competition/initials/scripts/analyze_mech_reader.py \
+  /Users/Hetansh/halo-comp/research-r10/mech-amend/out/r50-amend1-2f0d9eab/r50-core.json \
+  --output /Users/Hetansh/halo-comp/research-r10/mech-amend/out/r50-analysis.json
+```
+
+The analyzer validates the pinned inputs, commit, image digest, adapter hashes and score-reading and control checks before computing the pre-registered statistics. It uses 20,000 dialogue resamples with seed 5001.
