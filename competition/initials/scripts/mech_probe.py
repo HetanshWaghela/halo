@@ -32,6 +32,7 @@ from competition.initials.scripts.mech_causal import (
     CORE_TRANSPLANT_LAYERS,
     DONOR_BRANCHES,
     EARLY_TRANSPLANT_LAYERS,
+    CausalDeadlineExceeded,
     attach_source_letters,
     attention_setter,
     build_letter_masks,
@@ -854,20 +855,24 @@ def run_historical_replication(
     results = {}
     for adapter in ("tail", "base"):
         with checked_adapter_context(model, adapter, expected_targets=expected_targets):
-            result = run_causal_adapter(
-                model,
-                text_model,
-                rows,
-                adapter,
-                pad_token_id,
-                device,
-                norm,
-                lm_head,
-                softcap,
-                1,
-                deadline_exceeded=deadline_exceeded,
-                store_donors=False,
-            )
+            try:
+                result = run_causal_adapter(
+                    model,
+                    text_model,
+                    rows,
+                    adapter,
+                    pad_token_id,
+                    device,
+                    norm,
+                    lm_head,
+                    softcap,
+                    1,
+                    deadline_exceeded=deadline_exceeded,
+                    forward_deadline_exceeded=deadline_exceeded,
+                    store_donors=False,
+                )
+            except CausalDeadlineExceeded as exc:
+                raise ProbeDeadlineExceeded(str(exc)) from exc
         if result["incomplete"]:
             raise ProbeDeadlineExceeded(result["incomplete_reason"])
         result = {key: value for key, value in result.items() if key not in {"donors", "batches"}}
@@ -944,6 +949,8 @@ def probe_r50_documents(
                 softcap,
                 deadline_exceeded=deadline_exceeded,
             )
+    if deadline_exceeded():
+        raise ProbeDeadlineExceeded("internal stop reached after the final preflight forward")
     preflight_wall = time.monotonic() - preflight_started
     preflight_forwards = sum(int(result["example_forwards"]) for result in preflight.values())
     preflight_fp32_seconds = sum(float(result.get("fp32_seconds", 0.0)) for result in preflight.values())
@@ -988,6 +995,8 @@ def probe_r50_documents(
                 softcap,
                 deadline_exceeded=deadline_exceeded,
             )
+    if deadline_exceeded():
+        raise ProbeDeadlineExceeded("internal stop reached after the final test-row parity forward")
     parity_wall = time.monotonic() - parity_started
     parity_forwards = sum(int(result["example_forwards"]) for result in test_parity.values())
     parity_rate = parity_wall / max(1, parity_forwards)
@@ -1042,6 +1051,8 @@ def probe_r50_documents(
         core_results[adapter] = result["rows"]
         packed_states[adapter] = result["states"]
         core_forwards += int(result["example_forwards"])
+    if deadline_exceeded():
+        raise ProbeDeadlineExceeded("internal stop reached after the final core forward")
     core_wall = time.monotonic() - core_started
     core_rate = core_wall / max(1, core_forwards)
     core_runtime = {

@@ -47,6 +47,10 @@ class HookCallError(RuntimeError):
     """A decoder-input hook did not fire exactly once."""
 
 
+class CausalDeadlineExceeded(RuntimeError):
+    """The internal stop fired before a causal forward."""
+
+
 def read_jsonl_lf(path: str | Path) -> list[dict[str, Any]]:
     """Read a JSONL artifact by LF bytes only, never by Unicode line boundaries."""
     data = Path(path).read_bytes()
@@ -569,11 +573,17 @@ def run_causal_batch(
     softcap: float,
     capture_layers: tuple[int, ...] = ALL_TRANSPLANT_LAYERS,
     transplant_layers: tuple[int, ...] = CORE_TRANSPLANT_LAYERS,
+    deadline_exceeded: Any = None,
 ) -> dict[str, Any]:
+    def checked_single_forward(*args: Any, **kwargs: Any) -> dict[str, Any]:
+        if callable(deadline_exceeded) and bool(deadline_exceeded()):
+            raise CausalDeadlineExceeded("internal time budget reached before a causal forward")
+        return run_single_forward(*args, **kwargs)
+
     width = max(len(row["x"]) for row in rows)
     final_layer = len(text_model.layers) - 1
     outputs: dict[str, dict[str, Any]] = {}
-    outputs["clean"] = run_single_forward(
+    outputs["clean"] = checked_single_forward(
         model,
         text_model,
         rows,
@@ -584,9 +594,9 @@ def run_causal_batch(
         capture_layers=(14,),
         capture_output_layer=final_layer,
     )
-    outputs["repeat"] = run_single_forward(model, text_model, rows, "clean", pad_token_id, device, width)
+    outputs["repeat"] = checked_single_forward(model, text_model, rows, "clean", pad_token_id, device, width)
     for branch in DONOR_BRANCHES:
-        outputs[branch] = run_single_forward(
+        outputs[branch] = checked_single_forward(
             model,
             text_model,
             rows,
@@ -596,12 +606,12 @@ def run_causal_batch(
             width,
             capture_layers=capture_layers,
         )
-    outputs["sham"] = run_single_forward(model, text_model, rows, "sham", pad_token_id, device, width)
+    outputs["sham"] = checked_single_forward(model, text_model, rows, "sham", pad_token_id, device, width)
 
     for layer in transplant_layers:
         for donor_branch in DONOR_BRANCHES:
             key = f"p{layer}_{donor_branch}"
-            outputs[key] = run_single_forward(
+            outputs[key] = checked_single_forward(
                 model,
                 text_model,
                 rows,
@@ -612,7 +622,7 @@ def run_causal_batch(
                 patch_layer=layer,
                 patch_donors=outputs[donor_branch]["captures"][layer],
             )
-    outputs["identity"] = run_single_forward(
+    outputs["identity"] = checked_single_forward(
         model,
         text_model,
         rows,
@@ -778,6 +788,7 @@ def run_causal_adapter(
     transplant_layers: tuple[int, ...] = CORE_TRANSPLANT_LAYERS,
     deadline_exceeded: Any = None,
     store_donors: bool = True,
+    forward_deadline_exceeded: Any = None,
 ) -> dict[str, Any]:
     adapter_started = time.monotonic()
     batches = make_length_sorted_batches(rows, batch_size)
@@ -853,6 +864,7 @@ def run_causal_adapter(
                 softcap,
                 capture_layers=capture_layers,
                 transplant_layers=transplant_layers,
+                deadline_exceeded=forward_deadline_exceeded,
             )
             outputs = result["outputs"]
             _append_condition_rows(records, batch_rows, outputs)

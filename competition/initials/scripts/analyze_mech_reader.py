@@ -259,8 +259,8 @@ def validate_receipt_document(document: dict[str, Any], validate_pinned_inputs: 
     strict(isinstance(results, dict) and set(results) == {"base", "tail"}, "receipt must contain base and tail results")
     validated: dict[str, list[dict[str, Any]]] = {}
     if validate_pinned_inputs:
-        strict(isinstance(results, dict) and "tail" in results, "receipt must contain tail results")
-        validate_rows_against_pinned_inputs(results["tail"], str(document.get("item")))
+        for adapter in ("base", "tail"):
+            validate_rows_against_pinned_inputs(results[adapter], str(document.get("item")))
     for adapter in ("base", "tail"):
         rows = results[adapter]
         strict(isinstance(rows, list) and len(rows) == expected_rows, f"{adapter}: wrong result row count")
