@@ -232,8 +232,14 @@ def causal_document(
     for adapter in adapter_order:
         entry = rules["per_adapter"][adapter]
         entry["statistical_steering_classification"] = entry["steering_classification"]
+        entry["statistical_strong_steering"] = entry["strong_steering"]
+        entry["statistical_weak_steering"] = entry["weak_steering"]
+        entry["statistical_inconclusive_steering"] = entry["inconclusive_steering"]
         if not validity[adapter]["probe_checks_passed"]:
             entry["steering_classification"] = "invalid"
+            entry["strong_steering"] = False
+            entry["weak_steering"] = False
+            entry["inconclusive_steering"] = False
             entry["causal_one_letter_fires"] = False
             entry["block14_route_fires"] = False
             entry["voided_by_failed_validity"] = True

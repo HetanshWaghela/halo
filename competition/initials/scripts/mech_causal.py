@@ -1024,7 +1024,7 @@ def primary_routing_decision(
         bool(validity[adapter].get("probe_checks_passed")) for adapter in primary_adapters
     )
     tail = rules["per_adapter"].get("tail", {})
-    statistical = str(tail.get("steering_classification", "inconclusive"))
+    statistical = str(tail.get("statistical_steering_classification", tail.get("steering_classification", "inconclusive")))
     classification = "invalid" if not checks_passed else statistical
     strong = bool(checks_passed and classification == "strong")
     weak = bool(checks_passed and classification == "weak")
