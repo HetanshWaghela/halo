@@ -815,10 +815,22 @@ def run_causal_adapter(
     }
     donor_store: dict[tuple[int, str], torch.Tensor] = {}
     with adapter_context(model, adapter):
-        padding_audit = audit_left_padding(model, rows, pad_token_id, device)
+        if batch_size == 1:
+            padding_audit = {
+                "row_ids": [],
+                "lengths": [],
+                "max_abs_logit_diff": 0.0,
+                "row_max_abs_logit_diff": [],
+                "tolerance_bf16": BF16_PARITY_TOLERANCE,
+                "passed": True,
+                "example_forwards": 0,
+                "skipped": "batch size one has no padding",
+            }
+        else:
+            padding_audit = audit_left_padding(model, rows, pad_token_id, device)
         aggregate["padding_audit"] = padding_audit
         aggregate["example_forwards"] += int(padding_audit["example_forwards"])
-        aggregate["batch_forwards"] += 3
+        aggregate["batch_forwards"] += 0 if batch_size == 1 else 3
         effective_batch_size = batch_size
         if not padding_audit["passed"]:
             effective_batch_size = 1

@@ -1,26 +1,41 @@
 """CPU fixtures for the round-50 same-initial reader study."""
 
+import copy
+import json
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 import torch
-from peft import LoraConfig, get_peft_model
+from peft import LoraConfig, get_peft_model, get_peft_model_state_dict
+from safetensors.torch import save_file
 from torch import nn
 from transformers.models.gemma4 import Gemma4Config, Gemma4ForConditionalGeneration, Gemma4TextConfig
 
+from competition.initials.scripts import mech_reader
+from competition.initials.scripts.mech_causal import readout_modules
 from competition.initials.scripts.mech_probe import (
     AdapterContextError,
     checked_adapter_context,
+    fp32_readout_difference,
     load_locked_pairs,
+    run_reader_split_probe,
     verify_r50_adapter_anchor,
     verify_r50_adapter_machine,
+    verify_r50_adapter_tensors,
 )
 from competition.initials.scripts.mech_reader import (
     ALL_CONDITIONS,
     CORE_CONDITIONS,
     FULL_ATTENTION,
     INTERVENTION_STATE_NAMES,
+    PAIR49_INPUT_SHA256,
+    READER_SPLIT_CONDITIONS,
+    READER_SPLIT_MEASUREMENT_PLAN,
+    ReaderParityError,
+    calculate_position_stats,
+    check_tensor,
+    measure_pair_readout_parity,
     pack_intervention_state,
     run_position_match,
     unpack_intervention_state,
@@ -186,7 +201,7 @@ class FakeReaderModel(nn.Module):
 
 def fake_stats(mode):
     model = FakeReaderModel(mode).eval()
-    return run_position_match(model, model.model, ROW, AUDIT, include_input_factorial=False)["stats"]
+    return run_position_match(model, model.model, ROW, AUDIT, include_input_factorial=False, audit_hinted_parity=False)["stats"]
 
 
 def test_hand_computable_fake_models_recover_registered_contrasts():
@@ -343,16 +358,16 @@ def test_mutation_fixture_catches_all_sixteen_faults():
         namespace = load_mutated_reader(replacement)
         outcomes[name] = run_mutation(namespace, model, correct)
     key_only_source = (
-        "private[FULL_ATTENTION] = tuple(\n"
-        "                replace_position(tensor, 2, position, donor)\n"
-        "                for tensor, donor in zip(source, read[\"kv\", position], strict=True)\n"
-        "            )"
+        "                if part in active_parts:\n"
+        "                    replaced_parts.append(replace_position(tensor, 2, position, donor))\n"
+        "                else:\n"
+        "                    replaced_parts.append(tensor)"
     )
     key_only_new = (
-        "private[FULL_ATTENTION] = (\n"
-        "                replace_position(source[0], 2, position, read[\"kv\", position][0]),\n"
-        "                source[1],\n"
-        "            )"
+        "                if component == 0:\n"
+        "                    replaced_parts.append(replace_position(tensor, 2, position, donor))\n"
+        "                else:\n"
+        "                    replaced_parts.append(tensor)"
     )
     namespace = load_mutated_reader((key_only_source, key_only_new))
     outcomes["key only"] = run_mutation(namespace, model, correct)
@@ -470,4 +485,127 @@ def test_checked_adapter_context_and_positive_anchor_on_tiny_peft():
         assert all(module.disable_adapters for module in model.modules() if hasattr(module, "lora_A"))
     assert not any(module.disable_adapters for module in model.modules() if hasattr(module, "lora_A"))
     with checked_adapter_context(model, "tail", expected_targets=35):
-        assert all("tail" in module.active_adapters for module in model.modules() if hasattr(module, "lora_A"))
+        assert all(module.active_adapters == ["tail"] for module in model.modules() if hasattr(module, "lora_A"))
+
+
+def test_k_and_dk_are_independent_nonzero_statistics():
+    conditions = {name: {"m": 0.0} for name in CORE_CONDITIONS}
+    for name, value in {
+        "jt": 5.0,
+        "jr": 2.0,
+        "kt": 1.0,
+        "kr": -1.0,
+        "jt10": 4.0,
+        "jr10": 3.0,
+        "kt10": 0.5,
+    }.items():
+        conditions[name]["m"] = value
+    stats = calculate_position_stats(conditions, include_input_factorial=False)
+    assert stats["J"] == pytest.approx(3.0)
+    assert stats["K"] == pytest.approx(2.0)
+    assert stats["S"] == pytest.approx(1.0)
+    assert stats["DJ"] == pytest.approx(2.0)
+    assert stats["DK"] == pytest.approx(1.5)
+    assert stats["D"] == pytest.approx(stats["DJ"] - stats["DK"])
+
+
+def test_ported_reader_function_identity_is_explicit_after_setup():
+    assert run_position_match is mech_reader.run_position_match
+    assert calculate_position_stats is mech_reader.calculate_position_stats
+
+
+def test_testmask_pin_is_exact():
+    assert PAIR49_INPUT_SHA256["test_no_near_mask"] == "d5f062443b8c5a01ffc2c7f8ccccb6ecf1c74b23be385fb80a28578564baa2d2"
+
+
+def test_clean_and_hinted_readout_parity_cover_a_329_token_row():
+    row = copy.deepcopy(ROW)
+    row["x"] = (ROW["x"] * 20)[:329]
+    model = tiny_reader_model()
+    text = model.model.language_model
+    norm, lm_head = readout_modules(model)
+    measured = measure_pair_readout_parity(model, text, row, AUDIT, norm, lm_head, 30.0)
+    assert measured["length"] == 329
+    assert set(measured["prompts"]) == {"clean", "jt"}
+    assert all(result["passed"] for result in measured["prompts"].values())
+    assert all(result["full_vs_native_max_abs"] <= 0.0001 for result in measured["prompts"].values())
+    assert all(not module._forward_pre_hooks and not module._forward_hooks for module in model.modules())
+
+
+def test_reader_split_probe_runs_per_reader_and_part_measurements_on_tail_rows():
+    model = tiny_reader_model()
+    text = model.model.language_model
+    debug = {}
+    core = run_position_match(model, text, ROW, AUDIT, include_input_factorial=False, debug=debug)
+    packed = {name: pack_intervention_state(debug[name], include_vector=name != "clean") for name in INTERVENTION_STATE_NAMES}
+    debug.clear()
+    result = run_reader_split_probe(model, text, [(ROW, AUDIT)], [core], [packed])
+    assert result["example_forwards"] == len(READER_SPLIT_MEASUREMENT_PLAN) == 12
+    row = result["rows"][0]
+    assert set(row["conditions"]) == set(READER_SPLIT_CONDITIONS)
+    assert len(row["conditions"]) == 12
+    for layer in (19, 24, 29, 34):
+        assert f"J_reader{layer}" in row["stats"]
+        assert f"reader{layer}_loss" in row["stats"]
+    for part in ("k", "v"):
+        assert f"J_{part}_only_clean" in row["stats"]
+        assert f"{part}_only_loss" in row["stats"]
+    assert row["stats"]["DJ_all_readers_clean"] == pytest.approx(core["stats"]["DJ"])
+    assert all(not module._forward_pre_hooks and not module._forward_hooks for module in model.modules())
+
+
+def make_pinned_shape_adapter_model():
+    pattern = r".*language_model\.layers\.(1[0-4]|[0-9])\..*\.(k_proj|v_proj)$|.*\.(q_proj|o_proj|gate_proj|up_proj|down_proj)$"
+    model = get_peft_model(
+        tiny_reader_model(),
+        LoraConfig(r=16, lora_alpha=32, target_modules=pattern, init_lora_weights=True, bias="none"),
+        adapter_name="tail",
+    )
+    for module in model.modules():
+        if hasattr(module, "lora_A"):
+            torch.nn.init.normal_(module.lora_A["tail"].weight, std=0.02)
+            torch.nn.init.normal_(module.lora_B["tail"].weight, std=0.02)
+    return model
+
+
+def write_adapter_artifact(model, directory):
+    directory.mkdir(parents=True)
+    save_file(get_peft_model_state_dict(model, adapter_name="tail"), str(directory / "adapter_model.safetensors"))
+    (directory / "adapter_config.json").write_text(json.dumps({"r": 16, "lora_alpha": 32, "bias": "none"}), encoding="utf-8")
+    return directory
+
+
+def test_adapter_tensor_verification_compares_every_factor_and_rejects_mutations(tmp_path):
+    model = make_pinned_shape_adapter_model()
+    adapter_dir = write_adapter_artifact(model, tmp_path / "adapter")
+    verified = verify_r50_adapter_tensors(model, adapter_dir)
+    assert verified["compared_factors"] == 410
+    assert verified["projection_counts"]["q_proj"] == 35
+    assert verified["projection_counts"]["k_proj"] == 15
+
+    target = next(module for module in model.modules() if hasattr(module, "lora_A"))
+    del target.lora_A["tail"]
+    with pytest.raises(AdapterContextError, match="missing or extra LoRA factor pair"):
+        verify_r50_adapter_tensors(model, adapter_dir)
+
+    model = make_pinned_shape_adapter_model()
+    target = next(module for module in model.modules() if hasattr(module, "lora_A"))
+    target.scaling["tail"] = 0.0
+    with pytest.raises(AdapterContextError, match="scaling mismatch"):
+        verify_r50_adapter_tensors(model, adapter_dir)
+
+
+def test_nonfinite_hidden_state_fails_independent_fp32_readout():
+    model = tiny_reader_model()
+    norm, lm_head = readout_modules(model)
+    hidden = torch.zeros(1, len(ROW["x"]), 8)
+    hidden[0, 0, 0] = float("nan")
+    with pytest.raises(ReaderParityError, match="nonfinite hidden"):
+        fp32_readout_difference(hidden, norm, lm_head, 30.0)
+
+
+def test_tensor_identity_rejects_signed_zero_and_nonfinite_values():
+    with pytest.raises(RuntimeError, match="byte identity"):
+        check_tensor(torch.tensor([0.0]), torch.tensor([-0.0]), "byte identity")
+    with pytest.raises(RuntimeError, match="byte identity"):
+        check_tensor(torch.tensor([float("nan")]), torch.tensor([float("nan")]), "byte identity")

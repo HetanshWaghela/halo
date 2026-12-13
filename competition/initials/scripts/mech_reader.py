@@ -14,6 +14,7 @@ from competition.initials.scripts.mech_causal import (
     full_shape_softcap_readout,
     readout_modules,
     readout_shape_difference,
+    sliced_softcap_readout,
 )
 
 READER_LAYERS = (19, 24, 29, 34)
@@ -79,6 +80,10 @@ class ReaderParityError(RuntimeError):
     """The full-shape readout does not reproduce native logits."""
 
 
+class ReaderDeadlineExceeded(RuntimeError):
+    """The internal stop fired before a reader forward."""
+
+
 def require(condition: bool, message: str) -> None:
     if not condition:
         raise ReaderValidationError(message)
@@ -94,7 +99,9 @@ def check_tensor(actual: torch.Tensor, expected: torch.Tensor, label: str) -> No
         actual.shape == expected.shape
         and actual.dtype == expected.dtype
         and actual.device == expected.device
-        and torch.equal(actual, expected),
+        and bool(torch.isfinite(actual).all())
+        and bool(torch.isfinite(expected).all())
+        and torch.equal(actual.contiguous().view(torch.uint8), expected.contiguous().view(torch.uint8)),
         label,
     )
 
@@ -213,11 +220,17 @@ def calculate_position_stats(conditions: dict[str, dict[str, Any]], include_inpu
     s01 = slot_contrast(conditions, "01")
     j11 = float(conditions["jt"]["m"] - conditions["jr"]["m"])
     j10 = float(conditions["jt10"]["m"] - conditions["jr10"]["m"])
+    k11 = float(conditions["kt"]["m"] - conditions["kr"]["m"])
+    k10 = float(conditions["kt10"]["m"] - conditions["kr10"]["m"])
+    dj = j11 - j10
+    dk = k11 - k10
     stats = {
         "J": j11,
-        "DJ": j11 - j10,
+        "DJ": dj,
+        "K": k11,
+        "DK": dk,
         "S": s11,
-        "D": s11 - s10,
+        "D": dj - dk,
         "exchange": float(conditions["tr"]["m"] - conditions["rt"]["m"]),
         "immediate": s10 - s00,
         "late_only": s01 - s00,
@@ -244,6 +257,47 @@ def calculate_position_stats(conditions: dict[str, dict[str, Any]], include_inpu
 
 
 INTERVENTION_STATE_NAMES = ("clean", "jt", "jr", "kt", "kr")
+READER_PARTS = ("k", "v")
+READER_SPLIT_MEASUREMENT_PLAN = tuple(
+    {
+        "name": f"{cue}10r{reader}",
+        "cue": cue,
+        "readers": (reader,),
+        "parts": READER_PARTS,
+    }
+    for reader in READER_LAYERS
+    for cue in ("jt", "jr")
+) + tuple(
+    {
+        "name": f"{cue}10{part}",
+        "cue": cue,
+        "readers": READER_LAYERS,
+        "parts": (part,),
+    }
+    for part in READER_PARTS
+    for cue in ("jt", "jr")
+)
+READER_SPLIT_CONDITIONS = tuple(spec["name"] for spec in READER_SPLIT_MEASUREMENT_PLAN)
+
+
+def validate_reader_selection(readers: tuple[int, ...] | list[int]) -> tuple[int, ...]:
+    try:
+        selected = tuple(int(reader) for reader in readers)
+    except (TypeError, ValueError) as error:
+        raise ReaderValidationError("reader selection must contain integer layer indices") from error
+    require(bool(selected) and len(set(selected)) == len(selected), "reader selection must be nonempty and unique")
+    require(all(reader in READER_LAYERS for reader in selected), "reader selection is outside the registered late readers")
+    return selected
+
+
+def validate_reader_parts(parts: tuple[str, ...] | list[str]) -> tuple[str, ...]:
+    try:
+        selected = tuple(str(part) for part in parts)
+    except (TypeError, ValueError) as error:
+        raise ReaderValidationError("reader parts must be key, value or both") from error
+    require(bool(selected) and len(set(selected)) == len(selected), "reader parts must be nonempty and unique")
+    require(all(part in READER_PARTS for part in selected), "reader parts must be drawn from key and value")
+    return selected
 
 
 def _tensor_tree_cpu(value: Any) -> Any:
@@ -268,7 +322,7 @@ def pack_intervention_state(state: dict[Any, Any], include_vector: bool = True) 
         wanted = isinstance(key, tuple) and (
             (len(key) == 3 and key[0] in {"r", "p"}) or (len(key) == 2 and key[0] == "kv")
         )
-        if include_vector and key == "v":
+        if key == "writer" or (include_vector and key == "v"):
             wanted = True
         if wanted:
             packed[key] = _tensor_tree_cpu(value)
@@ -277,6 +331,97 @@ def pack_intervention_state(state: dict[Any, Any], include_vector: bool = True) 
 
 def unpack_intervention_state(state: dict[Any, Any], device: torch.device) -> dict[Any, Any]:
     return {key: _tensor_tree_to_device(value, device) for key, value in state.items()}
+
+
+@torch.inference_mode()
+def measure_readout_parity(
+    model: Any,
+    text: Any,
+    tokens: torch.Tensor,
+    norm: Any,
+    lm_head: Any,
+    softcap: float,
+    deadline_exceeded: Any = None,
+) -> dict[str, Any]:
+    """Measure numerical readout parity on one prompt without scoring any outcome."""
+    validate_reader_topology(model, text)
+    require(tokens.ndim == 2 and tokens.shape[0] == 1 and tokens.shape[1] >= 3, "parity prompt must be one sequence")
+    width = int(tokens.shape[1])
+    captured = []
+    handle = None
+
+    def capture_last(module: Any, args: tuple[Any, ...], output: Any) -> None:
+        del module, args
+        tensor = output if isinstance(output, torch.Tensor) else output[0]
+        captured.append(tensor.clone())
+
+    try:
+        handle = text.layers[-1].register_forward_hook(capture_last)
+        if callable(deadline_exceeded) and bool(deadline_exceeded()):
+            raise ReaderDeadlineExceeded("internal stop reached before a readout-parity forward")
+        output = model(
+            input_ids=tokens,
+            attention_mask=torch.ones_like(tokens),
+            use_cache=False,
+            logits_to_keep=0,
+            output_attentions=False,
+            output_hidden_states=False,
+        )
+    finally:
+        if handle is not None:
+            handle.remove()
+    require_hook(len(captured) == 1, "parity capture hook did not fire exactly once")
+    logits = output.logits
+    require_hook(logits.shape[:2] == (1, width), "native parity logits do not cover the full sequence")
+    hidden = captured[0]
+    positions = [width - 1]
+    full = full_shape_softcap_readout(hidden, positions, norm, lm_head, softcap)[0].float()
+    sliced = sliced_softcap_readout(hidden, positions, norm, lm_head, softcap)[0].float()
+    native = logits[0, -1].float().clone()
+    require_hook(
+        bool(torch.isfinite(native).all()) and native.numel() == int(text.config.vocab_size),
+        "native parity logits are not finite over the expected vocabulary",
+    )
+    full_vs_native = float((full - native).abs().max().detach().cpu().item())
+    sliced_vs_full = float((sliced - full).abs().max().detach().cpu().item())
+    require_hook(math.isfinite(full_vs_native) and math.isfinite(sliced_vs_full), "nonfinite readout parity difference")
+    tolerance = BF16_PARITY_TOLERANCE if hidden.dtype == torch.bfloat16 else FP32_PARITY_TOLERANCE
+    return {
+        "full_vs_native_max_abs": full_vs_native,
+        "sliced_vs_full_max_abs": sliced_vs_full,
+        "dtype": str(hidden.dtype).removeprefix("torch."),
+        "tolerance": tolerance,
+        "passed": bool(full_vs_native <= tolerance),
+    }
+
+
+@torch.inference_mode()
+def measure_pair_readout_parity(
+    model: Any,
+    text: Any,
+    row: dict[str, Any],
+    audit: dict[str, Any],
+    norm: Any,
+    lm_head: Any,
+    softcap: float,
+    deadline_exceeded: Any = None,
+) -> dict[str, Any]:
+    """Measure clean and true-cue readout parity for one locked row, with no outcome metrics."""
+    j, _decoy, true_token, _rival_token, _gold_id, _rival_id = validate_pair_row(row, audit)
+    device = text.embed_tokens.weight.device
+    clean_tokens = torch.tensor([row["x"]], device=device, dtype=torch.long)
+    hinted_tokens = clean_tokens.clone()
+    hinted_tokens[0, j] = true_token
+    return {
+        "id": str(row["id"]),
+        "group": str(row["group"]),
+        "length": int(clean_tokens.shape[1]),
+        "row_sha256": token_sequence_sha256(row["x"]),
+        "prompts": {
+            "clean": measure_readout_parity(model, text, clean_tokens, norm, lm_head, softcap, deadline_exceeded),
+            "jt": measure_readout_parity(model, text, hinted_tokens, norm, lm_head, softcap, deadline_exceeded),
+        },
+    }
 
 
 @torch.inference_mode()
@@ -289,10 +434,19 @@ def run_position_match(
     debug: dict[str, Any] | None = None,
     prior_result: dict[str, Any] | None = None,
     captured_states: dict[str, dict[Any, Any]] | None = None,
+    measurement_plan: tuple[dict[str, Any], ...] | list[dict[str, Any]] | None = None,
+    audit_hinted_parity: bool = True,
+    deadline_exceeded: Any = None,
 ) -> dict[str, Any]:
-    """Run one locked dialogue through the registered exchange design."""
+    """Run one locked dialogue through the registered exchange design or a checked measurement plan."""
     j, decoy, true_token, rival_token, gold_id, rival_id = validate_pair_row(row, audit)
     validate_reader_topology(model, text)
+    measurement_mode = measurement_plan is not None
+    if measurement_mode:
+        require(not include_input_factorial and prior_result is None, "reader-split measurements cannot mix registered passes")
+        require(isinstance(measurement_plan, tuple | list) and bool(measurement_plan), "reader-split measurement plan is empty")
+        require(captured_states is not None, "reader-split measurements require captured states")
+        require(set(captured_states) == set(INTERVENTION_STATE_NAMES), "reader-split captured states are incomplete")
     if prior_result is not None:
         require(include_input_factorial and captured_states is not None, "input-only continuation requires captured states")
         require(prior_result.get("id") == row.get("id"), "input-only continuation row mismatch")
@@ -321,7 +475,11 @@ def run_position_match(
         writer_ref: dict[str, Any] | None = None,
         kv_ref: dict[str, Any] | None = None,
         audit_head: bool = False,
+        readers: tuple[int, ...] | list[int] = READER_LAYERS,
+        parts: tuple[str, ...] | list[str] = READER_PARTS,
     ) -> dict[str, Any]:
+        active_readers = validate_reader_selection(readers)
+        active_parts = validate_reader_parts(parts)
         state: dict[Any, Any] = {}
         handles = []
         count: Counter[int | str] = Counter()
@@ -404,13 +562,18 @@ def run_position_match(
                     state["kv", source_position] = pair
                 for actual, expected in zip(pair, state["kv", source_position], strict=True):
                     check_tensor(actual, expected, "shared key-value tape changed between readers")
-            if read is None:
+            replace_here = read is not None and layer_index in active_readers
+            if not replace_here:
                 return None
             private = type(sharing)(sharing)
-            private[FULL_ATTENTION] = tuple(
-                replace_position(tensor, 2, position, donor)
-                for tensor, donor in zip(source, read["kv", position], strict=True)
-            )
+            replaced_parts = []
+            for component, (tensor, donor) in enumerate(zip(source, read["kv", position], strict=True)):
+                part = "k" if component == 0 else "v"
+                if part in active_parts:
+                    replaced_parts.append(replace_position(tensor, 2, position, donor))
+                else:
+                    replaced_parts.append(tensor)
+            private[FULL_ATTENTION] = tuple(replaced_parts)
             require_hook(
                 private[SLIDING_ATTENTION] is sharing[SLIDING_ATTENTION],
                 "reader replacement altered the sliding-store reference",
@@ -433,10 +596,14 @@ def run_position_match(
                 and sharing[SLIDING_ATTENTION] is replaced[SLIDING_ATTENTION],
                 "observing hook found a shared-store alias",
             )
-            for actual, original, donor in zip(replaced[FULL_ATTENTION], source, read["kv", position], strict=True):
-                check_tensor(actual[:, :, position], donor, "reader destination vector is wrong")
-                check_tensor(actual[:, :, :position], original[:, :, :position], "reader changed a left neighbor")
-                check_tensor(actual[:, :, position + 1 :], original[:, :, position + 1 :], "reader changed a right neighbor")
+            for component, (actual, original, donor) in enumerate(zip(replaced[FULL_ATTENTION], source, read["kv", position], strict=True)):
+                part = "k" if component == 0 else "v"
+                if part in active_parts:
+                    check_tensor(actual[:, :, position], donor, "reader destination vector is wrong")
+                    check_tensor(actual[:, :, :position], original[:, :, :position], "reader changed a left neighbor")
+                    check_tensor(actual[:, :, position + 1 :], original[:, :, position + 1 :], "reader changed a right neighbor")
+                else:
+                    check_tensor(actual, original, "inactive reader key or value changed")
             count[200 + layer_index] += 1
 
         def capture_last(module: Any, args: tuple[Any, ...], output: Any) -> None:
@@ -461,10 +628,12 @@ def run_position_match(
             for layer_index in READER_LAYERS:
                 handles.append(text.layers[layer_index].self_attn.register_forward_pre_hook(reader_hook, with_kwargs=True))
             if read is not None:
-                for layer_index in READER_LAYERS:
+                for layer_index in active_readers:
                     handles.append(text.layers[layer_index].self_attn.register_forward_pre_hook(observing_hook, with_kwargs=True))
             if audit_head:
                 handles.append(text.layers[-1].register_forward_hook(capture_last))
+            if callable(deadline_exceeded) and bool(deadline_exceeded()):
+                raise ReaderDeadlineExceeded("internal stop reached before a reader forward")
             output = model(
                 input_ids=tokens,
                 attention_mask=torch.ones_like(tokens),
@@ -479,7 +648,7 @@ def run_position_match(
                 + list(use)
                 + [100 + layer_index for layer_index in READER_LAYERS]
                 + (["out"] if audit_head else [])
-                + ([200 + layer_index for layer_index in READER_LAYERS] if read is not None else [])
+                + ([200 + layer_index for layer_index in active_readers] if read is not None else [])
             )
             require_hook(count == expected, f"hook coverage mismatch: expected {expected}, got {count}")
             require_hook(logits.shape[:2] == (1, width), "native logits do not cover the full sequence")
@@ -496,6 +665,8 @@ def run_position_match(
                 controls[name + "-parity"] = parity_error
                 controls[name + "-shape-diff"] = shape_difference
                 tolerance = BF16_PARITY_TOLERANCE if state["last"].dtype == torch.bfloat16 else FP32_PARITY_TOLERANCE
+                if not math.isfinite(parity_error) or not math.isfinite(shape_difference):
+                    raise ReaderParityError("nonfinite full-shape readout or sliced-shape diagnostic")
                 if parity_error > tolerance:
                     raise ReaderParityError(f"full-shape readout error {parity_error} exceeds {tolerance}")
             if writer_ref is not None:
@@ -522,12 +693,35 @@ def run_position_match(
                 handle.remove()
 
     intervention_states: dict[str, dict[Any, Any]] = {}
-    if prior_result is None:
+    sham_position, sham_token = row["sham"]
+    if measurement_mode:
+        intervention_states = captured_states or {}
+        clean = intervention_states["clean"]
+        for spec in measurement_plan:
+            require(isinstance(spec, dict), "reader-split measurement entries must be objects")
+            name = str(spec.get("name", ""))
+            cue = str(spec.get("cue", ""))
+            require(bool(name) and len(cue) == 2 and cue[0] in {"j", "k"} and cue[1] in {"t", "r"}, "invalid reader-split measurement")
+            position = j if cue[0] == "j" else decoy
+            token = true_token if cue[1] == "t" else rival_token
+            edited = sequence.clone()
+            edited[0, position] = token
+            donor = intervention_states[cue]
+            call(
+                name,
+                edited,
+                position,
+                read=clean,
+                writer_ref=donor,
+                kv_ref=donor,
+                readers=spec.get("readers", READER_LAYERS),
+                parts=spec.get("parts", READER_PARTS),
+            )
+    elif prior_result is None:
         clean = call("clean", sequence, j, keep=True, audit_head=True)
         intervention_states["clean"] = clean
         call("repeat", sequence, j, ref=clean)
         call("identity", sequence, j, write=clean, stage=0, mixed=clean, read=clean, ref=clean, writer_ref=clean, kv_ref=clean)
-        sham_position, sham_token = row["sham"]
         sham_tokens = sequence.clone()
         sham_tokens[0, sham_position] = sham_token
         call("sham", sham_tokens, j)
@@ -537,7 +731,7 @@ def run_position_match(
                 name = location + letter
                 edited = sequence.clone()
                 edited[0, position] = token
-                donor = call(name, edited, position, keep=True)
+                donor = call(name, edited, position, keep=True, audit_head=name == "jt" and audit_hinted_parity)
                 intervention_states[name] = donor
                 call(name + "10", edited, position, read=clean, writer_ref=donor, kv_ref=donor)
                 zero = call(name + "00", edited, position, write=clean, stage=WRITER_LAYER, kv_ref=clean)
@@ -562,7 +756,7 @@ def run_position_match(
         intervention_states = captured_states
         clean = intervention_states["clean"]
 
-    if include_input_factorial:
+    if include_input_factorial and not measurement_mode:
         for location, position in (("j", j), ("k", decoy)):
             for letter in ("t", "r"):
                 name = location + letter
@@ -573,9 +767,14 @@ def run_position_match(
                 call(name + "P10", sequence, position, mixed=donor, read=clean, writer_ref=per_layer, kv_ref=per_layer)
                 call(name + "RP", sequence, position, write=donor, stage=0, mixed=donor, ref=donor, kv_ref=donor)
 
-    expected_conditions = set(ALL_CONDITIONS if include_input_factorial else CORE_CONDITIONS)
-    require(set(conditions) == expected_conditions, "condition count or names do not match the registered design")
-    stats = calculate_position_stats(conditions, include_input_factorial=include_input_factorial)
+    if measurement_mode:
+        expected_conditions = {str(spec["name"]) for spec in measurement_plan}
+        require(set(conditions) == expected_conditions, "reader-split condition count or names do not match the measurement plan")
+        stats = {}
+    else:
+        expected_conditions = set(ALL_CONDITIONS if include_input_factorial else CORE_CONDITIONS)
+        require(set(conditions) == expected_conditions, "condition count or names do not match the registered design")
+        stats = calculate_position_stats(conditions, include_input_factorial=include_input_factorial)
     return {
         "id": str(row["id"]),
         "group": str(row["group"]),
@@ -587,6 +786,8 @@ def run_position_match(
         "length": width,
         "true_position": j,
         "decoy_position": decoy,
+        "sham_position": int(sham_position),
+        "sham_decoy_collision": bool(int(sham_position) == decoy),
         "row_sha256": token_sequence_sha256(row["x"]),
         "conditions": conditions,
         "controls": controls,
