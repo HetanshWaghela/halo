@@ -559,6 +559,18 @@ class TrainChainTest(unittest.TestCase):
             with self.assertRaisesRegex(ChainError, "no --expected-commit"):
                 verify_code_checkout(Path(directory), None, allow_dirty=False)
 
+    def test_checkout_without_git_metadata_can_use_the_launcher_commit_environment(self):
+        with temporary_directory() as directory:
+            with patch.dict("os.environ", {"INITIALS_EXPECTED_COMMIT": "e" * 40}):
+                result = verify_code_checkout(Path(directory), None, allow_dirty=False)
+            self.assertEqual("e" * 40, result["commit"])
+            self.assertEqual("absent; commit supplied by the launcher", result["git_metadata"])
+            with (
+                patch.dict("os.environ", {"INITIALS_EXPECTED_COMMIT": "main"}),
+                self.assertRaisesRegex(ChainError, "40 lowercase hex"),
+            ):
+                verify_code_checkout(Path(directory), None, allow_dirty=False)
+
     def test_v3_ordered_manifest_pin_matches_its_recipe_order(self):
         recipes = ROOT / "competition" / "initials" / "recipes"
         hashes = json.loads((recipes / "initials-v3.data-sha256.json").read_text(encoding="utf-8"))

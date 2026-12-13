@@ -228,6 +228,93 @@ class ModalServeTest(unittest.TestCase):
             self.assertEqual({"http://127.0.0.1:9999"}, {call[1]["VLLM_SERVER_URL"] for call in calls})
             self.assertTrue((root / "results" / "frozen-local-test" / "frozen-public-summary.json").is_file())
 
+
+    def test_frozen_public_adapter_command_uses_the_judges_script_plain_only(self):
+        adapter = "/mnt/halo/reproduce/run-1/shipped-checkpoint-1024"
+        self.assertEqual(
+            ["bash", "submission/eval_public.sh", adapter, "42"],
+            modal_serve.eval_public_command("plain", 42, adapter),
+        )
+        self.assertEqual(
+            [("plain", 42), ("plain", 17), ("plain", 73)],
+            modal_serve.frozen_public_invocations(adapter),
+        )
+        with self.assertRaisesRegex(ValueError, "plain prompt"):
+            modal_serve.eval_public_command("instructed", 42, adapter)
+
+    def test_frozen_public_adapter_path_requires_a_complete_volume_adapter(self):
+        with tempfile.TemporaryDirectory() as directory:
+            volume = Path(directory)
+            adapter = volume / "reproduce" / "run-1" / "shipped-checkpoint-1024"
+            adapter.mkdir(parents=True)
+            (adapter / "adapter_config.json").write_text(json.dumps({"r": 16}), encoding="utf-8")
+            with mock.patch.object(modal_serve, "VOLUME_ROOT", volume):
+                with self.assertRaisesRegex(FileNotFoundError, "adapter weights"):
+                    modal_serve.frozen_public_adapter_path(str(adapter))
+                (adapter / "adapter_model.safetensors").write_bytes(b"weights")
+                self.assertEqual(adapter, modal_serve.frozen_public_adapter_path(str(adapter)))
+
+    def test_frozen_public_adapter_orchestration_registers_the_initials_alias(self):
+        @contextmanager
+        def fake_server(adapters, log_path, max_lora_rank=64, deadline=None):
+            fake_server.seen.append((list(adapters), max_lora_rank))
+            log_path.parent.mkdir(parents=True, exist_ok=True)
+            log_path.write_text("server\n", encoding="utf-8")
+            yield "http://127.0.0.1:9999"
+
+        fake_server.seen = []
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            adapter = root / "reproduce" / "run-1" / "shipped-checkpoint-1024"
+            adapter.mkdir(parents=True)
+            (adapter / "adapter_config.json").write_text(json.dumps({"r": 16}), encoding="utf-8")
+            (adapter / "adapter_model.safetensors").write_bytes(b"weights")
+            calls = []
+
+            def fake_run(command, log_path, env, cwd="/workspace", timeout=None):
+                calls.append((list(command), dict(env), timeout))
+                seed = int(command[3])
+                output_root = Path(env["INITIALS_EVAL_ROOT"]).parent
+                work_dir = modal_serve.frozen_public_work_dir(output_root, "plain", seed, str(adapter))
+                work_dir.mkdir(parents=True)
+                aggregate = {
+                    "seed": seed,
+                    "prompt_variant": "plain",
+                    "panel_suite": "frozen",
+                    "model_arg": str(adapter),
+                    "served_model": "initials",
+                    "totals": {"all": {"micro_rate": 0.5, "equal_weight_rate": 0.6, "hits": 5, "items": 10}},
+                }
+                (work_dir / "aggregate-summary.json").write_text(json.dumps(aggregate), encoding="utf-8")
+                log_path.write_text("ok\n", encoding="utf-8")
+                return 0
+
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore", UserWarning)
+                with (
+                    mock.patch.object(modal_serve, "RESULTS_ROOT", root / "results"),
+                    mock.patch.object(modal_serve, "VOLUME_ROOT", root),
+                    mock.patch.object(modal_serve, "volume", SimpleNamespace(commit=lambda: None)),
+                    mock.patch.object(modal_serve.os, "chdir", lambda path: None),
+                    mock.patch.object(modal_serve, "vllm_server", fake_server),
+                    mock.patch.object(modal_serve, "run_process_group_logged", fake_run),
+                    mock.patch.object(modal_serve, "billing_record", lambda *args: None),
+                ):
+                    document = modal_serve.evaluate_frozen_public.local(
+                        "frozen-adapter-test", "c" * 40, "sha256:image", hard_cap_minutes=10, adapter=str(adapter)
+                    )
+            self.assertEqual([([("initials", adapter)], 16)], [(row[0], row[1]) for row in fake_server.seen])
+            self.assertEqual(3, len(document["invocations"]))
+            self.assertEqual(
+                ["bash", "submission/eval_public.sh", str(adapter), "42"],
+                calls[0][0],
+            )
+            self.assertEqual([("plain", 42), ("plain", 17), ("plain", 73)], [
+                (row["prompt_variant"], row["seed"]) for row in document["invocations"]
+            ])
+            self.assertEqual(str(adapter), document["model"])
+            self.assertEqual("initials", document["served_model"])
+
     def test_adapter_server_command_keeps_required_lora_order(self):
         adapter = Path("/mnt/halo/checkpoints/abc123/initials-pilot-a/checkpoint-75")
         command = modal_serve.vllm_launch_command(8123, [("adapter", adapter)])
