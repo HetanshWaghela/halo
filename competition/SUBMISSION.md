@@ -30,7 +30,7 @@ The measurement conditions are seeds 42, 17 and 73; 128 draws; temperature 1.0; 
 bash submission/reproduce.sh
 ```
 
-The command trains on one H100. Its complete data download is pinned through `submission/reproduce.sh`; the immutable public dataset revision remains `__PUBLIC_DATASET_REVISION__` until the dataset repository exists and `submission/pin_publication.sh` fills it. The manifest leaves the run-time field empty because no clean chained re-run has been measured.
+The command trains on one H100. It downloads the complete public dataset through `submission/reproduce.sh` at the immutable revision recorded there after publication. The manifest leaves the run-time field empty because no clean chained re-run has been measured.
 
 The evaluation command is:
 

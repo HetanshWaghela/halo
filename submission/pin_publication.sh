@@ -7,12 +7,16 @@ usage: bash submission/pin_publication.sh \
   --dataset-repo OWNER/NAME --dataset-revision HEX40 \
   --adapter-repo OWNER/NAME --adapter-revision HEX40 \
   --evidence-repo OWNER/NAME --evidence-revision HEX40 \
-  [--writeup-url URL] [--post-url URL] [--trajectory-url URL] [--final-review]
+  [--writeup-url URL] [--post-url URL] [--trajectory-url URL]
+  [--ack-handle HANDLE] [--ack-date YYYY-MM-DD] [--agents-inline YAML]
+  [--final-review]
 
 Fill the immutable publication values in submission/reproduce.sh,
-submission/eval_public.sh and competition/submission.yaml after the public
-Hugging Face repositories exist. The script edits files in place and never
-uploads or pushes anything. --root is accepted for tests.
+submission/eval_public.sh, competition/submission.yaml and the acknowledgment
+line in competition/SUBMISSION.md after the public Hugging Face repositories
+exist. The script edits files in place and never uploads or pushes anything.
+--root is accepted for tests. --final-review refuses to run while any
+publication or participant substitution token remains.
 USAGE
 }
 
@@ -26,6 +30,9 @@ EVIDENCE_REVISION=""
 WRITEUP_URL=""
 POST_URL=""
 TRAJECTORY_URL=""
+ACK_HANDLE=""
+ACK_DATE=""
+AGENTS_INLINE=""
 FINAL_REVIEW=0
 
 while [ "$#" -gt 0 ]; do
@@ -40,6 +47,9 @@ while [ "$#" -gt 0 ]; do
     --writeup-url) WRITEUP_URL=$2; shift 2 ;;
     --post-url) POST_URL=$2; shift 2 ;;
     --trajectory-url) TRAJECTORY_URL=$2; shift 2 ;;
+    --ack-handle) ACK_HANDLE=$2; shift 2 ;;
+    --ack-date) ACK_DATE=$2; shift 2 ;;
+    --agents-inline) AGENTS_INLINE=$2; shift 2 ;;
     --final-review) FINAL_REVIEW=1; shift ;;
     -h|--help) usage; exit 0 ;;
     *) echo "unknown argument: $1" >&2; usage; exit 2 ;;
@@ -56,6 +66,9 @@ export PIN_EVIDENCE_REVISION=$EVIDENCE_REVISION
 export PIN_WRITEUP_URL=$WRITEUP_URL
 export PIN_POST_URL=$POST_URL
 export PIN_TRAJECTORY_URL=$TRAJECTORY_URL
+export PIN_ACK_HANDLE=$ACK_HANDLE
+export PIN_ACK_DATE=$ACK_DATE
+export PIN_AGENTS_INLINE=$AGENTS_INLINE
 export PIN_FINAL_REVIEW=$FINAL_REVIEW
 
 python3 - <<'PY'
@@ -103,6 +116,7 @@ paths = {
     "reproduce": root / "submission" / "reproduce.sh",
     "eval_public": root / "submission" / "eval_public.sh",
     "manifest": root / "competition" / "submission.yaml",
+    "description": root / "competition" / "SUBMISSION.md",
 }
 for label, path in paths.items():
     if not path.is_file():
@@ -148,7 +162,34 @@ for label, pairs in replacements.items():
         text = text.replace(old, new)
     texts[label] = text
 
+ack_handle = os.environ["PIN_ACK_HANDLE"]
+ack_date = os.environ["PIN_ACK_DATE"]
+if ack_handle or ack_date:
+    if not ack_handle or not ack_date:
+        raise SystemExit("--ack-handle and --ack-date must be supplied together")
+    if not re.fullmatch(r"20[0-9]{2}-[01][0-9]-[0-3][0-9]", ack_date):
+        raise SystemExit("--ack-date must use YYYY-MM-DD")
+    for token, value in (("__ENTRANT_ACK_HANDLE__", ack_handle), ("__ENTRANT_ACK_DATE__", ack_date)):
+        if token not in texts["description"]:
+            raise SystemExit(f"competition/SUBMISSION.md does not contain {token}")
+        texts["description"] = texts["description"].replace(token, value)
+
+agents_inline = os.environ["PIN_AGENTS_INLINE"]
+if agents_inline:
+    if "\n" in agents_inline or not agents_inline.strip().startswith("{"):
+        raise SystemExit("--agents-inline must be one line of inline YAML entries beginning with '{'")
+    marker = 'agents: [{name: "__PARTICIPANT_AGENT_NAME__", model: "__PARTICIPANT_AGENT_MODEL__"}]'
+    if marker not in texts["manifest"]:
+        raise SystemExit("competition/submission.yaml does not contain the participant agent substitution entry")
+    texts["manifest"] = texts["manifest"].replace(marker, "agents: [" + agents_inline + "]", 1)
+
 if os.environ["PIN_FINAL_REVIEW"] == "1":
+    unresolved = []
+    for label in ("manifest", "description"):
+        for token in re.findall(r"__(?:PUBLIC|PUBLICATION|ENTRANT|PARTICIPANT)_[A-Z0-9_]+__", texts[label]):
+            unresolved.append(f"{label}:{token}")
+    if unresolved:
+        raise SystemExit("final_review requires every substitution token to be filled: " + ", ".join(sorted(set(unresolved))))
     marker = "final_review: false"
     if marker not in texts["manifest"]:
         raise SystemExit("final_review is not false; refusing to guess its state")
