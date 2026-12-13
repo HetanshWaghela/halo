@@ -51,10 +51,15 @@ from competition.initials.evaluation.panels import (  # noqa: E402
 )
 from competition.initials.evaluation.paper_noise import apply_paper_noise  # noqa: E402
 from competition.initials.evaluation.prospective import (  # noqa: E402
+    AUTHORSHIP_PANEL,
+    EXPECTED_FRESH_SEAL_SHA256,
+    MAIN_PANEL,
     eval_panel_hashes,
     manifest_file,
     verify_eval_manifest,
+    verify_fresh_eval_content,
     verify_seal,
+    verify_seal_pin,
 )
 from competition.initials.evaluation.rerank import (  # noqa: E402
     DEFAULT_MIX_WEIGHT,
@@ -174,6 +179,8 @@ PINNED_FRESH_TRAINING_EXPOSURE_SHA256 = {
     "general-sd.jsonl": PINNED_ROUND10_TRAINING_STAGE_SHA256["replay"],
     "tail.jsonl": PINNED_ROUND10_TRAINING_STAGE_SHA256["tail"],
 }
+NO_NOMINEE_EXPOSURE_STAGES = ("parent", "replay", "tail")
+STAGE3_NO_NOMINEE_EXCLUSION = "stage 3 is excluded because it is not in the shipped weights"
 FRESH_SMOKE_MIN_VALID_DRAWS = 32
 H100_HOURLY_COST_USD = 4.29
 BEAM_SMOKE_BUDGET_USD = 4.0
@@ -1667,6 +1674,93 @@ def validate_fresh_adapter_pin(entries: list[dict[str, Any]]) -> None:
             candidate_training_data_binding(identity, "fresh candidate evaluation", required=True)
 
 
+def fresh_no_nominee_reporting_metadata() -> dict[str, Any]:
+    return {
+        "nominee": None,
+        "promotion_endpoint": "not_applicable",
+        "reporting_mode": "no_nominee",
+        "exposure_union": {
+            "stages": list(NO_NOMINEE_EXPOSURE_STAGES),
+            "excluded": [{"stage": "stage3", "reason": STAGE3_NO_NOMINEE_EXCLUSION}],
+        },
+    }
+
+
+def _fresh_entry_role(entry: dict[str, Any]) -> str:
+    options = EvaluationOptions(**entry["options"])
+    return fresh_generation_system(resolve_grid_model(entry), options)
+
+
+def validate_no_nominee_fresh_grid(entries: list[dict[str, Any]]) -> None:
+    if not grid_has_fresh_panels(entries):
+        raise ValueError("--no-nominee requires the pinned fresh grid panels")
+    if len(entries) != 3:
+        raise ValueError(f"--no-nominee requires exactly three grid entries, got {len(entries)}")
+    if any(entry.get("model") == CANDIDATE_GRID_MODEL or "candidate_identity" in entry for entry in entries):
+        raise ValueError("a candidate is not allowed in --no-nominee mode")
+    expected = {
+        "tail": {"decode": "filter", "rank": "seqlogprob", "prompt_variant": "plain", "adapter": True},
+        "four-shot-base": {"decode": "filter", "rank": "seqlogprob", "prompt_variant": "instructed", "adapter": False},
+        "constrained-base": {"decode": "regex", "rank": "freq", "prompt_variant": "instructed", "adapter": False},
+    }
+    seen = set()
+    for index, entry in enumerate(entries, 1):
+        role = _fresh_entry_role(entry)
+        if role not in expected:
+            raise ValueError(f"--no-nominee grid entry {index} is an extra or dummy system: {role}")
+        if role in seen:
+            raise ValueError(f"--no-nominee grid duplicates the {role} system")
+        seen.add(role)
+        options = EvaluationOptions(**entry["options"])
+        spec = resolve_grid_model(entry)
+        required = expected[role]
+        if (
+            options.decode != required["decode"]
+            or options.rank != required["rank"]
+            or options.prompt_variant != required["prompt_variant"]
+            or (spec.get("adapter") is not None) != required["adapter"]
+        ):
+            raise ValueError(f"--no-nominee grid entry {index} does not match the pinned {role} system")
+        if role == "tail" and Path(spec["adapter"]) != PINNED_FRESH_ADAPTER:
+            raise ValueError("--no-nominee grid tail entry does not use the pinned adapter")
+        if entry.get("panels") != ["fresh-main", "fresh-authorship"]:
+            raise ValueError("--no-nominee grid entries must run fresh-main and fresh-authorship in that order")
+        if entry.get("general") is not False or int(entry.get("repeats", 0)) != 3:
+            raise ValueError("--no-nominee grid entries must disable general evaluation and use three repeats")
+        if str(entry.get("data_version")) != "v3":
+            raise ValueError("--no-nominee grid entries must pin data-version v3")
+        pinned_values = {
+            "draws": 128,
+            "temperature": 1.0,
+            "top_p": 1.0,
+            "top_k": 0,
+            "min_p": 0.0,
+            "row_limit": None,
+            "wording": "",
+            "repair_words": 0,
+            "repair_sim": "none",
+            "repair_max_steps": 0,
+            "mix_weight": 1.0,
+            "score_base": False,
+            "score_candidates": False,
+        }
+        for field, wanted in pinned_values.items():
+            if getattr(options, field) != wanted:
+                raise ValueError(f"--no-nominee grid entry {index} changes pinned {field}")
+    missing = sorted(set(expected) - seen)
+    if missing:
+        raise ValueError(f"--no-nominee grid is missing systems: {', '.join(missing)}")
+
+
+def validate_fresh_seal_argument(value: str) -> str:
+    pin = str(value or "").lower()
+    if not re.fullmatch(r"[0-9a-f]{64}", pin):
+        raise ValueError("--fresh-seal-sha256 must be 64 hexadecimal characters")
+    if pin != EXPECTED_FRESH_SEAL_SHA256:
+        raise ValueError("--fresh-seal-sha256 does not match the pinned reporting seal")
+    return pin
+
+
 def verify_pinned_fresh_adapter_files() -> dict[str, Any]:
     verified = {}
     for name, expected in PINNED_FRESH_ADAPTER_SHA256.items():
@@ -1720,20 +1814,49 @@ def verify_fresh_tree_tracked_clean(root: Path) -> None:
         )
 
 
-def verify_fresh_launch_preconditions(root: Path) -> dict[str, Any]:
+def verify_fresh_launch_preconditions(root: Path, fresh_seal_sha256: str = "") -> dict[str, Any]:
     verify_launch_checkout_contains_required_fix(root)
-    verify_seal(root / "submission" / "fresh" / "SEAL.json")
+    seal_path = root / "submission" / "fresh" / "SEAL.json"
+    if fresh_seal_sha256:
+        verify_seal_pin(seal_path, validate_fresh_seal_argument(fresh_seal_sha256))
+    else:
+        verify_seal(seal_path)
     manifest = verify_eval_manifest(root)
+    if fresh_seal_sha256 and str((manifest.get("seal") or {}).get("sha256") or "").lower() != EXPECTED_FRESH_SEAL_SHA256:
+        raise ValueError("eval manifest seal hash does not match the pinned reporting seal")
+    if fresh_seal_sha256:
+        eval_root = root / "submission" / "fresh" / "eval"
+        verify_fresh_eval_content(
+            eval_root / "main" / "model-input.jsonl",
+            eval_root / "main" / "hidden-answers.jsonl",
+            eval_root / "authorship" / "model-input.jsonl",
+            eval_root / "authorship" / "hidden-answers.jsonl",
+            eval_root / "authorship" / "scoring-input.jsonl",
+            strict_sealed_shape=True,
+        )
     verify_fresh_tree_tracked_clean(root)
     return manifest
 
 
 def prepare_grid_launch(
-    grid_path: Path, root: Path, candidate: dict[str, str] | None = None
+    grid_path: Path,
+    root: Path,
+    candidate: dict[str, str] | None = None,
+    *,
+    no_nominee: bool = False,
+    fresh_seal_sha256: str = "",
 ) -> tuple[list[dict[str, Any]], dict[str, Any] | None]:
     entries = load_grid(grid_path, candidate=candidate)
     validate_fresh_adapter_pin(entries)
-    fresh_manifest = verify_fresh_launch_preconditions(root) if grid_has_fresh_panels(entries) else None
+    if no_nominee:
+        validate_no_nominee_fresh_grid(entries)
+    fresh_panels = grid_has_fresh_panels(entries)
+    if fresh_panels and no_nominee and not fresh_seal_sha256:
+        raise ValueError("--fresh-seal-sha256 is required for the no-nominee fresh run")
+    if fresh_panels and fresh_seal_sha256:
+        fresh_manifest = verify_fresh_launch_preconditions(root, fresh_seal_sha256=fresh_seal_sha256)
+    else:
+        fresh_manifest = verify_fresh_launch_preconditions(root) if fresh_panels else None
     return entries, fresh_manifest
 
 
@@ -1803,7 +1926,9 @@ def panel_input(
     return {"panel": panel, "path": path, "sha256": info["sha256"], "rows": info["rows"]}
 
 
-def verify_fresh_runtime_inputs(fresh_manifest: dict[str, Any] | None) -> dict[str, Any]:
+def verify_fresh_runtime_inputs(
+    fresh_manifest: dict[str, Any] | None, *, strict_sealed_shape: bool = False
+) -> dict[str, Any]:
     if fresh_manifest is None:
         raise ValueError("fresh evaluation requires the sealed eval manifest inside the remote job")
     verified: dict[str, Any] = {"schema": 1, "kind": "fresh-input-preflight", "panels": {}}
@@ -1840,13 +1965,31 @@ def verify_fresh_runtime_inputs(fresh_manifest: dict[str, Any] | None) -> dict[s
         "sha256": scoring_sha256,
         "rows": scoring_rows,
     }
+    input_rows = verify_fresh_eval_content(
+        workspace_root() / CUSTOM_PANEL_INPUTS[MAIN_PANEL][0],
+        workspace_root() / CUSTOM_PANEL_INPUTS[MAIN_PANEL][1],
+        workspace_root() / CUSTOM_PANEL_INPUTS[AUTHORSHIP_PANEL][0],
+        workspace_root() / CUSTOM_PANEL_INPUTS[AUTHORSHIP_PANEL][1],
+        scoring_path,
+        strict_sealed_shape=strict_sealed_shape,
+    )
+    verified["row_groups"] = input_rows
     return verified
 
 
 def verify_fresh_postsmoke_preflight(
-    fresh_manifest: dict[str, Any] | None, processed_dir: Path, candidate_pin: dict[str, Any] | None = None
+    fresh_manifest: dict[str, Any] | None,
+    processed_dir: Path,
+    candidate_pin: dict[str, Any] | None = None,
+    *,
+    strict_sealed_shape: bool = False,
 ) -> dict[str, Any]:
-    verified = verify_fresh_runtime_inputs(fresh_manifest)
+    verified = verify_fresh_runtime_inputs(fresh_manifest, strict_sealed_shape=strict_sealed_shape)
+    if strict_sealed_shape:
+        seal_path = workspace_root() / "submission" / "fresh" / "SEAL.json"
+        verify_seal_pin(seal_path, EXPECTED_FRESH_SEAL_SHA256)
+        if str((fresh_manifest.get("seal") or {}).get("sha256") or "").lower() != EXPECTED_FRESH_SEAL_SHA256:
+            raise ValueError("eval manifest seal hash does not match the pinned reporting seal")
     exposure = pinned_fresh_training_file_selection(processed_dir)
     exposure_verified = list(exposure["verified"])
     if candidate_pin is not None and isinstance(candidate_pin.get("training_data"), dict):
@@ -1859,6 +2002,8 @@ def verify_fresh_postsmoke_preflight(
             }
         )
     verified["training_exposure"] = exposure_verified
+    if candidate_pin is None:
+        verified["training_exposure_excluded"] = [{"stage": "stage3", "reason": STAGE3_NO_NOMINEE_EXCLUSION}]
     return verified
 
 
@@ -1890,6 +2035,7 @@ def evaluation_command(
     data_version: str = "v1",
     processed_manifest_sha256: str = "",
     record_row_times: bool = False,
+    fresh_overlap_policy: str = "abort",
 ) -> list[str]:
     validate_data_version(data_version)
     command = [
@@ -1971,6 +2117,8 @@ def evaluation_command(
     ]
     for training_file in training_files or []:
         command += ["--training-file", str(training_file)]
+    if fresh_overlap_policy != "abort":
+        command += ["--fresh-overlap-policy", fresh_overlap_policy]
     if training_recipe:
         command += ["--training-recipe", training_recipe]
     command += ["--data-version", data_version]
@@ -2331,6 +2479,34 @@ def evaluation_training_selection(
     return training_file_selection(spec, processed_dir)
 
 
+def fresh_grid_training_selection(entries: list[dict[str, Any]], processed_dir: Path, data_version: str) -> dict[str, Any] | None:
+    if not grid_has_fresh_panels(entries):
+        return None
+    if data_version != "v3":
+        raise ValueError(f"fresh evaluation requires v3 training exposure, got data version {data_version}")
+    selection = pinned_fresh_training_file_selection(processed_dir)
+    identities = [dict(entry["candidate_identity"]) for entry in entries if isinstance(entry.get("candidate_identity"), dict)]
+    if identities:
+        first = identities[0]
+        if any(identity != first for identity in identities[1:]):
+            raise ValueError("fresh grid entries carry inconsistent candidate training-data bindings")
+        training_data = candidate_training_data_binding(first, "candidate fresh exposure", required=True)
+        assert training_data is not None
+        data_path = volume_path(training_data["path"])
+        if not data_path.is_file():
+            raise FileNotFoundError(f"candidate stage-3 exposure file is missing: {data_path}")
+        data_sha256 = sha256_file(data_path)
+        if data_sha256 != training_data["sha256"]:
+            raise ValueError(f"candidate stage-3 exposure hash mismatch for {data_path}")
+        if data_path not in selection["files"]:
+            selection["files"].append(data_path)
+        selection["verified"].append({"stage": "stage3", "path": str(data_path), "sha256": data_sha256})
+        selection["candidate_stage3_data"] = {"path": str(data_path), "sha256": data_sha256}
+    else:
+        selection["excluded_stages"] = [{"stage": "stage3", "reason": STAGE3_NO_NOMINEE_EXCLUSION}]
+    return selection
+
+
 def processed_data_info(processed_dir: Path, data_version: str) -> dict[str, Any]:
     validate_data_version(data_version)
     manifest_path = processed_dir / "manifest.json"
@@ -2353,6 +2529,7 @@ def run_evaluation_panels(
     deadline: float | None = None,
     fresh_manifest: dict[str, Any] | None = None,
     training_selection: dict[str, Any] | None = None,
+    fresh_overlap_policy: str = "abort",
 ) -> dict[str, Any]:
     panel_results: dict[str, Any] = {}
     if training_selection is None:
@@ -2391,6 +2568,7 @@ def run_evaluation_panels(
                 training_recipe=training_selection["recipe"],
                 data_version=data_version,
                 processed_manifest_sha256=data_info["manifest_sha256"],
+                fresh_overlap_policy=fresh_overlap_policy,
             ),
             panel_dir / "run",
             **deadline_timeout_kwargs(deadline),
@@ -2415,9 +2593,12 @@ def run_evaluation_entry(
     general_input: str = "all",
     deadline: float | None = None,
     fresh_manifest: dict[str, Any] | None = None,
+    training_selection: dict[str, Any] | None = None,
+    fresh_overlap_policy: str = "abort",
 ) -> dict[str, Any]:
     data_info = processed_data_info(processed_dir, data_version)
-    training_selection = evaluation_training_selection(spec, processed_dir, panels, data_version)
+    if training_selection is None:
+        training_selection = evaluation_training_selection(spec, processed_dir, panels, data_version)
     panels_result = run_evaluation_panels(
         spec,
         panels,
@@ -2429,6 +2610,7 @@ def run_evaluation_entry(
         data_version=data_version,
         fresh_manifest=fresh_manifest,
         training_selection=training_selection,
+        fresh_overlap_policy=fresh_overlap_policy,
         **deadline_kwargs(deadline),
     )
     if general:
@@ -2581,11 +2763,20 @@ FRESH_SMOKE_SYSTEMS = (
     "base-filter-seqlogprob",
     "base-regex",
 )
+NO_NOMINEE_FRESH_SMOKE_SYSTEMS = (
+    "tail-filter-seqlogprob",
+    "base-filter-seqlogprob",
+    "base-regex",
+)
 FRESH_SMOKE_REGEX_CANARY_ROW_ID = "smoke-regex-canary"
 SEQLOGPROB_SMOKE_RANKS = ("seqlogprob", "seqlogprob-mix")
 
 
-def select_fresh_smoke_entries(expanded: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
+def fresh_smoke_systems(no_nominee: bool = False) -> tuple[str, ...]:
+    return NO_NOMINEE_FRESH_SMOKE_SYSTEMS if no_nominee else FRESH_SMOKE_SYSTEMS
+
+
+def select_fresh_smoke_entries(expanded: list[dict[str, Any]], no_nominee: bool = False) -> dict[str, dict[str, Any]]:
     if not grid_has_fresh_panels(expanded):
         return {}
     selected: dict[str, dict[str, Any]] = {}
@@ -2615,7 +2806,7 @@ def select_fresh_smoke_entries(expanded: list[dict[str, Any]]) -> dict[str, dict
             key = "base-regex"
         if key and key not in selected:
             selected[key] = entry
-    missing = [key for key in FRESH_SMOKE_SYSTEMS if key not in selected]
+    missing = [key for key in fresh_smoke_systems(no_nominee) if key not in selected]
     if missing:
         raise ValueError(f"fresh evaluation smoke gate cannot run; missing grid systems: {', '.join(missing)}")
     return selected
@@ -2862,21 +3053,27 @@ def validate_teacher_smoke(output_dir: Path) -> None:
 
 
 def run_fresh_smoke_gate(
-    expanded: list[dict[str, Any]], endpoint: str, smoke_dir: Path, deadline: float | None = None
+    expanded: list[dict[str, Any]],
+    endpoint: str,
+    smoke_dir: Path,
+    deadline: float | None = None,
+    *,
+    no_nominee: bool = False,
 ) -> dict[str, Any]:
-    selected = select_fresh_smoke_entries(expanded)
+    selected = select_fresh_smoke_entries(expanded, no_nominee=no_nominee)
     if not selected:
         return {"enabled": False}
     started = time.monotonic()
     smoke_dir.mkdir(parents=True, exist_ok=True)
     generation = []
-    for key in FRESH_SMOKE_SYSTEMS:
+    smoke_systems = fresh_smoke_systems(no_nominee)
+    for key in smoke_systems:
         reject_evaluation_deadline_passed(deadline, f"fresh smoke generation {key}")
         generation.append(run_fresh_smoke_generation(key, selected[key], endpoint, smoke_dir, deadline))
     teacher_input = smoke_dir / "teacher-forced-input.jsonl"
     write_teacher_smoke_input(teacher_input)
     teacher_forced = []
-    for key in tuple(key for key in FRESH_SMOKE_SYSTEMS if key.endswith("filter-seqlogprob")):
+    for key in tuple(key for key in smoke_systems if key.endswith("filter-seqlogprob")):
         reject_evaluation_deadline_passed(deadline, f"fresh smoke teacher-forced scoring {key}")
         entry = selected[key]
         spec = resolve_grid_model(entry)
@@ -2917,6 +3114,8 @@ def run_grid_entries(
     digest: str,
     deadline: float | None = None,
     fresh_manifest: dict[str, Any] | None = None,
+    fresh_training_selection: dict[str, Any] | None = None,
+    fresh_overlap_policy: str = "abort",
 ) -> list[dict[str, Any]]:
     entry_times: list[dict[str, Any]] = []
     for entry in expanded:
@@ -2946,6 +3145,8 @@ def run_grid_entries(
                 data_version=data_version,
                 general_input=entry.get("general_input", "all"),
                 fresh_manifest=fresh_manifest,
+                training_selection=fresh_training_selection,
+                fresh_overlap_policy=fresh_overlap_policy,
                 **deadline_kwargs(deadline),
             )
         except EvaluationDeadlineExceeded:
@@ -2993,14 +3194,16 @@ def run_grid_entries(
     return entry_times
 
 
-def fresh_auxiliary_output_problems(output: dict[str, Any], grid_root: Path) -> list[str]:
+def fresh_auxiliary_output_problems(output: dict[str, Any], grid_root: Path, no_nominee: bool = False) -> list[str]:
     if not output.get("enabled"):
         return []
     problems = [f"{error['kind']} for {error['system']}: {error['error']}" for error in output.get("errors", [])]
-    expected = {"tail", "candidate", "four-shot-base"}
+    expected = {"tail", "four-shot-base"} if no_nominee else {"tail", "candidate", "four-shot-base"}
     teacher_systems = {str(row.get("system")) for row in output.get("teacher_forced", [])}
     for system in sorted(expected - teacher_systems):
         problems.append(f"missing teacher-forced output for {system}")
+    for system in sorted(teacher_systems - expected):
+        problems.append(f"unexpected teacher-forced output for {system}")
     for system in sorted(expected & teacher_systems):
         target = grid_root / "auxiliary" / "teacher-forced" / system
         for name in ("teacher-forced-scores.jsonl", "teacher-forced-summary.json"):
@@ -3009,10 +3212,12 @@ def fresh_auxiliary_output_problems(output: dict[str, Any], grid_root: Path) -> 
     return problems
 
 
-def finalize_fresh_auxiliary_output(output: dict[str, Any], grid_root: Path) -> dict[str, Any]:
+def finalize_fresh_auxiliary_output(
+    output: dict[str, Any], grid_root: Path, no_nominee: bool = False
+) -> dict[str, Any]:
     if not output.get("enabled"):
         return output
-    problems = fresh_auxiliary_output_problems(output, grid_root)
+    problems = fresh_auxiliary_output_problems(output, grid_root, no_nominee=no_nominee)
     output["problems"] = problems
     output["ok"] = not problems
     write_json(grid_root / "auxiliary" / "fresh-auxiliary-status.json", output)
@@ -3020,7 +3225,12 @@ def finalize_fresh_auxiliary_output(output: dict[str, Any], grid_root: Path) -> 
 
 
 def run_fresh_auxiliary_outputs(
-    server_entries: list[dict[str, Any]], endpoint: str, grid_root: Path, deadline: float | None = None
+    server_entries: list[dict[str, Any]],
+    endpoint: str,
+    grid_root: Path,
+    deadline: float | None = None,
+    *,
+    no_nominee: bool = False,
 ) -> dict[str, Any]:
     """Run the small teacher-forced diagnostic on the already warm fresh-grid server."""
     if not any("fresh-authorship" in entry["panels"] for entry in server_entries):
@@ -3059,7 +3269,7 @@ def run_fresh_auxiliary_outputs(
             except Exception as error:  # noqa: BLE001 - preserve completed paid generation artifacts
                 traceback.print_exc()
                 output["errors"].append({"kind": "teacher_forced", "system": system, "error": repr(error)})
-    return finalize_fresh_auxiliary_output(output, grid_root)
+    return finalize_fresh_auxiliary_output(output, grid_root, no_nominee=no_nominee)
 
 
 def beam_runtime_options(options: EvaluationOptions) -> BeamOptions:
@@ -3576,6 +3786,7 @@ def write_grid_run_outputs(
     auxiliary: dict[str, Any] | None = None,
     adapter_pin: dict[str, Any] | None = None,
     failure: dict[str, Any] | None = None,
+    fresh_reporting: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     entry_times.sort(key=lambda entry: int(entry["position"]))
     billed = math.ceil(time.time() - start)
@@ -3603,6 +3814,8 @@ def write_grid_run_outputs(
         }
     if adapter_pin is not None:
         document["adapter_pin"] = adapter_pin
+    if fresh_reporting is not None:
+        document.update(fresh_reporting)
     if hard_cap_minutes:
         document["hard_cap_minutes"] = hard_cap_minutes
     if stopped is not None:
@@ -3643,6 +3856,7 @@ def write_fresh_smoke_only_outputs(
     smoke: dict[str, Any] | None = None,
     adapter_pin: dict[str, Any] | None = None,
     failure: dict[str, Any] | None = None,
+    fresh_reporting: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     billed = math.ceil(time.time() - start)
     exit_code = 1 if failure is not None else 0
@@ -3663,6 +3877,8 @@ def write_fresh_smoke_only_outputs(
         document["smoke"] = smoke
     if adapter_pin is not None:
         document["adapter_pin"] = adapter_pin
+    if fresh_reporting is not None:
+        document.update(fresh_reporting)
     if failure is not None:
         document["failure"] = failure
         write_json(grid_root / "smoke-only-failed.json", failure)
@@ -3950,6 +4166,8 @@ def evaluate_grid(
     digest: str,
     hard_cap_minutes: float = 0.0,
     fresh_manifest: dict[str, Any] | None = None,
+    no_nominee: bool = False,
+    fresh_seal_pin: bool = False,
 ) -> dict[str, Any]:
     start = time.time()
     monotonic_start = time.monotonic()
@@ -3961,6 +4179,9 @@ def evaluate_grid(
     run_name = clean_name(run_name, "run name")
     adapter_pin = None
     validate_fresh_adapter_pin(entries)
+    if no_nominee:
+        validate_no_nominee_fresh_grid(entries)
+    fresh_reporting = fresh_no_nominee_reporting_metadata() if no_nominee and grid_has_fresh_panels(entries) else None
     if grid_has_fresh_panels(entries):
         adapter_pin = verify_pinned_fresh_adapter_files()
         print(f"fresh_adapter_pin=verified path={adapter_pin['path']}", flush=True)
@@ -3987,6 +4208,7 @@ def evaluate_grid(
     entry_times: list[dict[str, Any]] = []
     auxiliary: dict[str, Any] = {"enabled": False}
     stopped = None
+    fresh_training_selection = None
     try:
         try:
             data_start = time.monotonic()
@@ -4008,17 +4230,26 @@ def evaluate_grid(
                 ) as endpoint:
                     stage_times["vllm_ready"] = print_timing("vllm-ready", server_start)
                     smoke_start = time.monotonic()
-                    preflight_stage = "fresh_smoke"
+                    preflight_stage = "fresh_input_preflight"
                     try:
-                        smoke = run_fresh_smoke_gate(server_entries, endpoint, grid_root / "smoke", deadline)
-                        if smoke.get("enabled"):
-                            stage_times["fresh_smoke"] = print_timing("fresh-smoke", smoke_start)
                         if grid_has_fresh_panels(server_entries):
-                            preflight_stage = "fresh_input_preflight"
                             if "v3" not in processed_dirs:
                                 raise ValueError("fresh evaluation requires v3 processed data")
-                            preflight = verify_fresh_postsmoke_preflight(fresh_manifest, processed_dirs["v3"], candidate_pin)
+                            strict_sealed_shape = no_nominee or fresh_seal_pin
+                            preflight = verify_fresh_postsmoke_preflight(
+                                fresh_manifest,
+                                processed_dirs["v3"],
+                                candidate_pin,
+                                strict_sealed_shape=strict_sealed_shape,
+                            )
+                            fresh_training_selection = fresh_grid_training_selection(entries, processed_dirs["v3"], "v3")
                             write_json(grid_root / "fresh-input-preflight.json", preflight)
+                        preflight_stage = "fresh_smoke"
+                        smoke = run_fresh_smoke_gate(
+                            server_entries, endpoint, grid_root / "smoke", deadline, no_nominee=no_nominee
+                        )
+                        if smoke.get("enabled"):
+                            stage_times["fresh_smoke"] = print_timing("fresh-smoke", smoke_start)
                     except EvaluationDeadlineExceeded:
                         raise
                     except Exception as error:  # noqa: BLE001 - write the terminal status before exiting the paid job
@@ -4049,6 +4280,7 @@ def evaluate_grid(
                             auxiliary=auxiliary,
                             adapter_pin=adapter_pin,
                             failure=failure,
+                            fresh_reporting=fresh_reporting,
                         )
                         print(f"modal_billed_seconds={document['billed_seconds']}", flush=True)
                         return document
@@ -4063,10 +4295,12 @@ def evaluate_grid(
                             digest,
                             deadline,
                             fresh_manifest=fresh_manifest,
+                            fresh_training_selection=fresh_training_selection,
+                            fresh_overlap_policy="report" if no_nominee else "abort",
                         )
                     )
                     auxiliary_start = time.monotonic()
-                    auxiliary = run_fresh_auxiliary_outputs(server_entries, endpoint, grid_root, deadline)
+                    auxiliary = run_fresh_auxiliary_outputs(server_entries, endpoint, grid_root, deadline, no_nominee=no_nominee)
                     if auxiliary.get("enabled"):
                         stage_times["fresh_auxiliary"] = print_timing("fresh-auxiliary", auxiliary_start)
             else:
@@ -4097,6 +4331,7 @@ def evaluate_grid(
             stopped=stopped,
             auxiliary=auxiliary,
             adapter_pin=adapter_pin,
+            fresh_reporting=fresh_reporting,
         )
         print(f"modal_billed_seconds={document['billed_seconds']}", flush=True)
         return document
@@ -4111,6 +4346,7 @@ def evaluate_fresh_smoke_only(
     commit: str,
     digest: str,
     hard_cap_minutes: float = 0.0,
+    no_nominee: bool = False,
 ) -> dict[str, Any]:
     start = time.time()
     monotonic_start = time.monotonic()
@@ -4125,8 +4361,12 @@ def evaluate_fresh_smoke_only(
     smoke = None
     adapter_pin = None
     failure = None
+    fresh_reporting = None
     try:
         validate_fresh_adapter_pin(entries)
+        if no_nominee:
+            validate_no_nominee_fresh_grid(entries)
+            fresh_reporting = fresh_no_nominee_reporting_metadata()
         adapter_pin = verify_pinned_fresh_adapter_files()
         candidate_pin = verify_candidate_adapter_file(entries)
         if candidate_pin is not None:
@@ -4143,7 +4383,7 @@ def evaluate_fresh_smoke_only(
         with vllm_server(adapters, grid_root / "vllm.server.log", max_lora_rank=max_rank, deadline=deadline) as endpoint:
             stage_times["vllm_ready"] = print_timing("vllm-ready", server_start)
             smoke_start = time.monotonic()
-            smoke = run_fresh_smoke_gate(server_entries, endpoint, grid_root / "smoke", deadline)
+            smoke = run_fresh_smoke_gate(server_entries, endpoint, grid_root / "smoke", deadline, no_nominee=no_nominee)
             stage_times["fresh_smoke"] = print_timing("fresh-smoke", smoke_start)
         reject_evaluation_deadline_passed(deadline, "fresh smoke-only completion")
     except Exception as error:  # noqa: BLE001 - a rehearsal failure must still leave a terminal status document
@@ -4169,6 +4409,7 @@ def evaluate_fresh_smoke_only(
             smoke=smoke,
             adapter_pin=adapter_pin,
             failure=failure,
+            fresh_reporting=fresh_reporting,
         )
     finally:
         volume.commit()
@@ -4629,9 +4870,28 @@ def main(
     candidate_standin: bool = False,
     candidate_data_path: str = "",
     candidate_data_sha256: str = "",
+    no_nominee: bool = False,
+    fresh_seal_sha256: str = "",
 ) -> None:
     commit = repo_commit()
     digest = image_digest()
+    candidate_values = any(
+        [
+            candidate_run_name,
+            candidate_adapter_path,
+            candidate_adapter_sha256,
+            candidate_adapter_config_sha256,
+            candidate_standin,
+            candidate_data_path,
+            candidate_data_sha256,
+        ]
+    )
+    if no_nominee and candidate_values:
+        raise ValueError("--no-nominee is exclusive with every candidate argument")
+    if no_nominee and mode not in {"grid", "smoke-only"}:
+        raise ValueError("--no-nominee is only valid for fresh grid or smoke-only mode")
+    if fresh_seal_sha256:
+        fresh_seal_sha256 = validate_fresh_seal_argument(fresh_seal_sha256)
     candidate = candidate_adapter_input(
         candidate_run_name,
         candidate_adapter_path,
@@ -4666,7 +4926,13 @@ def main(
     if mode == "grid":
         if not grid:
             raise ValueError("--grid is required in grid mode")
-        entries, fresh_manifest = prepare_grid_launch(Path(grid), REPO_ROOT, candidate=candidate)
+        entries, fresh_manifest = prepare_grid_launch(
+            Path(grid),
+            REPO_ROOT,
+            candidate=candidate,
+            no_nominee=no_nominee,
+            fresh_seal_sha256=fresh_seal_sha256,
+        )
         call = spawn_capped_function(
             evaluate_grid,
             "grid",
@@ -4677,6 +4943,8 @@ def main(
             digest,
             hard_cap_minutes=hard_cap_minutes,
             fresh_manifest=fresh_manifest,
+            no_nominee=no_nominee,
+            fresh_seal_pin=bool(fresh_seal_sha256),
         )
         document = require_detached_receipt(wait_for_detached_call(call, "grid"), call, "grid")
         print_grid_summary(document)
@@ -4691,6 +4959,8 @@ def main(
         verify_fresh_tree_tracked_clean(REPO_ROOT)
         entries = load_grid(Path(grid), candidate=candidate)
         validate_fresh_adapter_pin(entries)
+        if no_nominee:
+            validate_no_nominee_fresh_grid(entries)
         call = spawn_capped_function(
             evaluate_fresh_smoke_only,
             "fresh-smoke-only",
@@ -4700,6 +4970,7 @@ def main(
             commit,
             digest,
             hard_cap_minutes=hard_cap_minutes,
+            no_nominee=no_nominee,
         )
         document = require_detached_receipt(wait_for_detached_call(call, "fresh-smoke-only"), call, "fresh-smoke-only")
         print_fresh_smoke_only_summary(document)

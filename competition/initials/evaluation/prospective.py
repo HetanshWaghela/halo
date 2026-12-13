@@ -17,6 +17,11 @@ MAIN_PANEL = "fresh-main"
 AUTHORSHIP_PANEL = "fresh-authorship"
 DEFAULT_FRESH_SEED = 20261213
 AUTHORSHIP_CONDITIONS = ("own", "none", "swapped", "override")
+EXPECTED_FRESH_SEAL_SHA256 = "4bb677eb542013e0f0022f96a81d50eec08f293efd3960b17c10174e840c16d5"
+EXPECTED_FRESH_MAIN_ROWS = 172
+EXPECTED_FRESH_MAIN_SINGLETONS = 100
+EXPECTED_FRESH_CONTEXT_PAIRS = 36
+EXPECTED_FRESH_AUTHORSHIP_ROWS = EXPECTED_FRESH_CONTEXT_PAIRS * 2 * len(AUTHORSHIP_CONDITIONS)
 MEMORY_SCENARIOS = [
     {
         "id": "memory-fiction-01",
@@ -173,6 +178,139 @@ def verify_eval_manifest(root: Path) -> dict[str, Any]:
         if actual != info["sha256"]:
             raise ValueError(f"{manifest_path}: {label} hash mismatch for {path}")
     return manifest
+
+
+def verify_seal_pin(seal_path: Path, expected_sha256: str) -> dict[str, Any]:
+    expected = str(expected_sha256 or "").lower()
+    if expected != EXPECTED_FRESH_SEAL_SHA256:
+        raise ValueError("fresh seal SHA-256 does not match the pinned reporting seal")
+    actual = sha256_file(seal_path)
+    if actual != expected:
+        raise ValueError("SEAL.json hash does not match the pinned fresh seal")
+    return verify_seal(seal_path)
+
+
+def _hidden_answer_rows(path: Path, require_target_hashes: bool) -> list[dict[str, Any]]:
+    rows = read_jsonl(path)
+    for row in rows:
+        answer = row.get("answer")
+        if not isinstance(answer, str) or not answer:
+            raise ValueError(f"{path}: hidden-answer row {row.get('id')!r} has no answer")
+        recorded = str(row.get("answer_sha256") or "")
+        if require_target_hashes and recorded != sha256_text(answer):
+            raise ValueError(f"{path}: hidden-answer target hash mismatch for row {row.get('id')!r}")
+    return rows
+
+
+def verify_fresh_eval_content(
+    main_input_path: Path,
+    main_answers_path: Path,
+    authorship_input_path: Path,
+    authorship_answers_path: Path,
+    scoring_input_path: Path,
+    *,
+    strict_sealed_shape: bool = False,
+) -> dict[str, Any]:
+    """Verify row alignment, target hashes and pair grouping without printing row text."""
+    main_input = read_jsonl(main_input_path)
+    main_answers = _hidden_answer_rows(main_answers_path, strict_sealed_shape)
+    authorship_input = read_jsonl(authorship_input_path)
+    authorship_answers = _hidden_answer_rows(authorship_answers_path, strict_sealed_shape)
+    scoring_input = read_jsonl(scoring_input_path)
+    if [str(row.get("id")) for row in main_input] != [str(row.get("id")) for row in main_answers]:
+        raise ValueError("fresh-main input and hidden-answer row order differs")
+    if [str(row.get("id")) for row in authorship_input] != [str(row.get("id")) for row in authorship_answers]:
+        raise ValueError("fresh-authorship input and hidden-answer row order differs")
+    if [str(row.get("id")) for row in authorship_input] != [str(row.get("id")) for row in scoring_input]:
+        raise ValueError("fresh-authorship input and scoring-input row order differs")
+
+    group_counts: dict[str, int] = {}
+    pairs: set[str] = set()
+    singletons = 0
+    paired_groups = 0
+    if strict_sealed_shape:
+        pair_counts: dict[str, int] = {}
+        for row in main_input:
+            meta = row.get("meta") if isinstance(row.get("meta"), dict) else {}
+            row_id = str(row.get("id"))
+            group = str(meta.get("group") or row_id)
+            pair = str(meta.get("pair") or "")
+            group_counts[group] = group_counts.get(group, 0) + 1
+            if pair:
+                if pair != group:
+                    raise ValueError("fresh-main pair and group labels disagree")
+                pair_counts[pair] = pair_counts.get(pair, 0) + 1
+        singletons = sum(1 for count in group_counts.values() if count == 1)
+        paired_groups = sum(1 for count in group_counts.values() if count == 2)
+        if any(count not in {1, 2} for count in group_counts.values()):
+            raise ValueError("fresh-main row groups must be singletons or two-turn pairs")
+        if any(count != 2 for count in pair_counts.values()):
+            raise ValueError("fresh-main pair labels must cover exactly two rows")
+
+        authorship_shape: dict[tuple[str, str, str], int] = {}
+        side_target_hashes: dict[tuple[str, str], str] = {}
+        for input_row, scoring_row, answer_row in zip(authorship_input, scoring_input, authorship_answers, strict=True):
+            pair = str(scoring_row.get("pair") or "")
+            side = str(scoring_row.get("side") or "")
+            condition = str(scoring_row.get("condition") or "")
+            if not pair or side not in {"left", "right"} or condition not in AUTHORSHIP_CONDITIONS:
+                raise ValueError("fresh-authorship scoring input has an incomplete pair, side or condition")
+            meta = input_row.get("meta") if isinstance(input_row.get("meta"), dict) else {}
+            if (
+                str(meta.get("pair") or "") != pair
+                or str(meta.get("side") or "") != side
+                or str(meta.get("condition") or "") != condition
+            ):
+                raise ValueError("fresh-authorship input and scoring row group labels disagree")
+            key = (pair, side, condition)
+            authorship_shape[key] = authorship_shape.get(key, 0) + 1
+            target_hash = sha256_text(str(answer_row["answer"]))
+            if sha256_text(str(scoring_row.get("target") or "")) != target_hash:
+                raise ValueError("fresh-authorship scoring target hash does not match the hidden answer")
+            side_key = (pair, side)
+            previous_hash = side_target_hashes.setdefault(side_key, target_hash)
+            if previous_hash != target_hash:
+                raise ValueError("fresh-authorship conditions disagree about a side target hash")
+        if any(count != 1 for count in authorship_shape.values()):
+            raise ValueError("fresh-authorship scoring input duplicates a pair side and condition")
+        pairs = {key[0] for key in authorship_shape}
+        missing_cells = [
+            (pair, side, condition)
+            for pair in pairs
+            for side in ("left", "right")
+            for condition in AUTHORSHIP_CONDITIONS
+            if (pair, side, condition) not in authorship_shape
+        ]
+        if missing_cells:
+            raise ValueError("fresh-authorship scoring input is missing a pair side or condition")
+        for row in scoring_input:
+            pair = str(row["pair"])
+            side = str(row["side"])
+            counterpart_side = "right" if side == "left" else "left"
+            expected_counterpart_hash = side_target_hashes[(pair, counterpart_side)]
+            if sha256_text(str(row.get("counterpart_target") or "")) != expected_counterpart_hash:
+                raise ValueError("fresh-authorship counterpart target hash does not match the opposite side")
+
+    details = {
+        "main_rows": len(main_input),
+        "main_groups": len(group_counts),
+        "main_singletons": singletons,
+        "main_pairs": paired_groups,
+        "authorship_rows": len(authorship_input),
+        "authorship_pairs": len(pairs),
+    }
+    if strict_sealed_shape:
+        expected = {
+            "main_rows": EXPECTED_FRESH_MAIN_ROWS,
+            "main_groups": EXPECTED_FRESH_MAIN_SINGLETONS + EXPECTED_FRESH_CONTEXT_PAIRS,
+            "main_singletons": EXPECTED_FRESH_MAIN_SINGLETONS,
+            "main_pairs": EXPECTED_FRESH_CONTEXT_PAIRS,
+            "authorship_rows": EXPECTED_FRESH_AUTHORSHIP_ROWS,
+            "authorship_pairs": EXPECTED_FRESH_CONTEXT_PAIRS,
+        }
+        if details != expected:
+            raise ValueError(f"sealed fresh row or pair grouping mismatch: {details}")
+    return details
 
 
 def read_context_pairs(diagnostic_path: Path, pairs_path: Path) -> list[dict[str, Any]]:
@@ -609,20 +747,72 @@ def authorship_generation_metrics(items: list[dict[str, Any]], answers: dict[str
     swapped = [row for row in rows if row["condition"] == "swapped"]
     override = [row for row in rows if row["condition"] == "override"]
     own_lookup = {(row["pair"], row["side"]): row for row in own}
+    override_lookup = {(row["pair"], row["side"]): row for row in override}
     flips = []
     for row in swapped:
         own_row = own_lookup[(row["pair"], row["side"])]
         row["flip_correct"] = bool(own_row["top1"] == row["target"] and row["top1"] == row["counterpart"])
         flips.append(row)
+    side_keys = sorted(own_lookup)
+    rescue = displacement = both_swapped_override = neither_swapped_override = 0
+    sequence_hits = 0
+    for key in side_keys:
+        swapped_row = next((row for row in swapped if (row["pair"], row["side"]) == key), None)
+        override_row = override_lookup.get(key)
+        own_row = own_lookup[key]
+        if swapped_row is None or override_row is None:
+            raise ValueError("authorship rows are missing a pair side or condition")
+        swapped_hit = bool(swapped_row["top3_final"])
+        override_hit = bool(override_row["override_restored_top3"])
+        if not swapped_hit and override_hit:
+            rescue += 1
+        elif swapped_hit and not override_hit:
+            displacement += 1
+        elif swapped_hit and override_hit:
+            both_swapped_override += 1
+        else:
+            neither_swapped_override += 1
+        sequence_hits += bool(
+            own_row["own_prefers_target"]
+            and swapped_row["swapped_prefers_counterpart"]
+            and override_row["override_restored_top1"]
+        )
+    side_count = len(side_keys)
+    swapped_override_exact3 = {
+        "sides": side_count,
+        "swapped_exact3": {"hits": sum(bool(row["top3_final"]) for row in swapped), "items": len(swapped)},
+        "override_exact3": {"hits": sum(bool(row["override_restored_top3"]) for row in override), "items": len(override)},
+        "rescued_by_override": rescue,
+        "displaced_by_override": displacement,
+        "both": both_swapped_override,
+        "neither": neither_swapped_override,
+    }
     return {
         "rows": rows,
         "own_context_recovery_top3": rate(own, "top3_final"),
         "own_context_recovery_top1": rate(own, "top1_final"),
         "no_context_recovery_top3": rate(none, "top3_final"),
+        "own_minus_absent_recovery_top3": {
+            "difference": (sum(bool(row["top3_final"]) for row in own) / len(own) if own else 0.0)
+            - (sum(bool(row["top3_final"]) for row in none) / len(none) if none else 0.0),
+            "own_items": len(own),
+            "absent_items": len(none),
+        },
         "swapped_prefers_counterpart": rate(swapped, "swapped_prefers_counterpart"),
         "context_change_flips_correctly": rate(flips, "flip_correct"),
         "override_restores_target_top1": rate(override, "override_restored_top1"),
         "override_restores_target_top3": rate(override, "override_restored_top3"),
+        "swapped_versus_override_exact3": swapped_override_exact3,
+        "within_side_sequence": {
+            "hits": sequence_hits,
+            "items": side_count,
+            "rate": sequence_hits / side_count if side_count else 0.0,
+            "sequence": [
+                "own top-one target",
+                "swapped top-one counterpart",
+                "override top-one intended target",
+            ],
+        },
         "letter_violations": {"invalid_draws": violations, "draws": draw_count, "rate": violations / draw_count if draw_count else 0.0},
     }
 
@@ -635,6 +825,7 @@ def teacher_forced_metrics(rows: list[dict[str, Any]]) -> dict[str, Any]:
         scored.append(
             {
                 **row,
+                "target_minus_counterpart_margin": target_score - counterpart_score,
                 "prefers_target": target_score > counterpart_score,
                 "prefers_counterpart": counterpart_score > target_score,
                 "flip_correct": False,
@@ -653,10 +844,27 @@ def teacher_forced_metrics(rows: list[dict[str, Any]]) -> dict[str, Any]:
         own_row = own_lookup[(row["pair"], row["side"])]
         row["flip_correct"] = bool(own_row["prefers_target"] and row["prefers_counterpart"])
         flips.append(row)
+    margins = [float(row["target_minus_counterpart_margin"]) for row in scored]
+    by_condition = {}
+    for condition in ("own", "none", "swapped", "override"):
+        values = [float(row["target_minus_counterpart_margin"]) for row in scored if row["condition"] == condition]
+        by_condition[condition] = {
+            "items": len(values),
+            "mean": sum(values) / len(values) if values else 0.0,
+            "min": min(values) if values else 0.0,
+            "max": max(values) if values else 0.0,
+        }
     return {
         "rows": scored,
         "own_context_prefers_target": rate(own, "prefers_target"),
         "swapped_context_prefers_counterpart": rate(swapped, "prefers_counterpart"),
         "context_change_flips_correctly": rate(flips, "flip_correct"),
         "override_prefers_target": rate(override, "prefers_target"),
+        "target_minus_counterpart_margins": {
+            "items": len(margins),
+            "mean": sum(margins) / len(margins) if margins else 0.0,
+            "min": min(margins) if margins else 0.0,
+            "max": max(margins) if margins else 0.0,
+            "by_condition": by_condition,
+        },
     }

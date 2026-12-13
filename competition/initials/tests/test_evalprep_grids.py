@@ -3,7 +3,7 @@ import unittest
 from pathlib import Path
 
 from competition.initials.scripts.check_friday_grids import validation_panel_info
-from competition.initials.scripts.modal_serve import REQUIRED_FRESH_FIX_COMMIT, expand_grid_entries, load_grid
+from competition.initials.scripts.modal_serve import expand_grid_entries, load_grid
 
 GRID_DIR = Path(__file__).resolve().parents[1] / "evaluation" / "grids"
 TAIL_MODEL = "/mnt/halo/adapters/round10/friday-instruction-tail/checkpoint-1024"
@@ -89,94 +89,57 @@ class EvalPrepGridsTest(unittest.TestCase):
         self.assertLess(both["expected_cost_usd_range"][1], both["cap_cost_usd"])
 
     def test_fresh_prospective_grid_shape_and_cost_guards(self):
-        entries = expand_grid_entries(
-            load_grid(GRID_DIR / "fresh-prospective-replication-authorship.grid.json", candidate=CANDIDATE_INPUT)
-        )
-        self.assertEqual(12, len(entries))
+        entries = expand_grid_entries(load_grid(GRID_DIR / "fresh-prospective-replication-authorship.grid.json"))
+        self.assertEqual(9, len(entries))
         self.assertEqual(["fresh-main", "fresh-authorship"], entries[0]["panels"])
         self.assertEqual([42, 17, 73], [entry["seed"] for entry in entries[:3]])
         by_decode = {}
         for entry in entries:
             by_decode.setdefault(entry["options"]["decode"], []).append(entry)
         self.assertEqual({"filter", "regex"}, set(by_decode))
-        self.assertEqual(9, len(by_decode["filter"]))
+        self.assertEqual(6, len(by_decode["filter"]))
         self.assertEqual(3, len(by_decode["regex"]))
         self.assertTrue(all(entry["options"]["rank"] == "seqlogprob" for entry in by_decode["filter"]))
         self.assertTrue(all(entry["options"]["rank"] == "freq" for entry in by_decode["regex"]))
         self.assertTrue(all(entry["options"]["draws"] == 128 for entry in entries))
-        self.assertEqual(CANDIDATE_INPUT["adapter_path"], entries[3]["model"])
-        self.assertEqual(CANDIDATE_INPUT, entries[3]["candidate_identity"])
-        self.assertTrue(entries[3]["output_tag"].startswith("r10-winning-arm-v1-"))
+        self.assertFalse(any(entry["model"] == "candidate" or "candidate_identity" in entry for entry in entries))
         grid_text = (GRID_DIR / "fresh-prospective-replication-authorship.grid.json").read_text(encoding="utf-8")
-        self.assertIn('"model": "candidate"', grid_text)
-        self.assertNotIn("r10-stage3-ce-v1", grid_text)
-        cost_text = (GRID_DIR / "fresh-prospective-replication-authorship.cost.json").read_text(encoding="utf-8")
-        document = json.loads(cost_text)
+        self.assertNotIn('"model": "candidate"', grid_text)
+        document = json.loads((GRID_DIR / "fresh-prospective-replication-authorship.cost.json").read_text(encoding="utf-8"))
         self.assertEqual("prepared_not_launched", document["status"])
+        self.assertIsNone(document["nominee"])
+        self.assertEqual("not_applicable", document["promotion_endpoint"])
+        self.assertEqual(4140, document["rows"]["sampled_prompts_total"])
+        self.assertEqual("(172 + 288) x 3 systems x 3 seeds", document["rows"]["sampled_prompts_basis"])
+        self.assertEqual(529920, document["rows"]["draws_total"])
+        self.assertEqual(576, document["rows"]["teacher_forced_scores_total"])
+        self.assertEqual(["tail", "four-shot-base"], document["teacher_scored_systems"])
+        self.assertEqual(["parent", "replay", "tail"], document["exposure_union"]["stages"])
+        self.assertEqual("stage3", document["exposure_union"]["excluded"][0]["stage"])
         self.assertEqual(75, document["hard_cap_minutes"])
         self.assertEqual(83, document["modal_timeout_minutes"])
+        self.assertEqual([32.1, 39.4], document["expected_minutes_range"])
+        self.assertEqual([2.3, 2.82], document["expected_cost_usd_range"])
         self.assertEqual(5.93, document["worst_case_cost_usd"])
         self.assertIn("--mode grid", document["launch_line"])
         self.assertIn("--hard-cap-minutes 75", document["launch_line"])
-        self.assertIn('--candidate-run-name "$CANDIDATE_RUN_NAME"', document["launch_line"])
-        self.assertIn('--candidate-adapter-path "$CANDIDATE_ADAPTER_PATH"', document["launch_line"])
-        self.assertIn('--candidate-adapter-sha256 "$CANDIDATE_ADAPTER_SHA256"', document["launch_line"])
-        self.assertIn('--candidate-adapter-config-sha256 "$CANDIDATE_ADAPTER_CONFIG_SHA256"', document["launch_line"])
-        self.assertIn("prepare_prospective_inputs", " ".join(document["preconditions"]))
-        self.assertIn("/Users/Hetansh/halo-comp/research-r10/eval-prep/repo", document["launch_line"])
-        self.assertNotIn("/fresh-fix/repo", cost_text)
-        self.assertEqual("/Users/Hetansh/halo-comp/research-r10/eval-prep/repo", document["launch_checkout"])
-        self.assertIn(
-            f"merge-base --is-ancestor {REQUIRED_FRESH_FIX_COMMIT} HEAD", document["launch_commit_precondition"]["check"]
-        )
-        self.assertIn(
-            f"merge-base --is-ancestor {REQUIRED_FRESH_FIX_COMMIT} HEAD", " ".join(document["preconditions"])
-        )
-        self.assertIn("competition/initials or submission/fresh", " ".join(document["preconditions"]))
+        self.assertIn("--no-nominee", document["launch_line"])
+        self.assertIn("--fresh-seal-sha256 4bb677eb542013e0f0022f96a81d50eec08f293efd3960b17c10174e840c16d5", document["launch_line"])
+        self.assertNotIn("--candidate-", document["launch_line"])
         smoke = document["smoke_only_rehearsal"]
         self.assertIn("--mode smoke-only", smoke["launch_line"])
-        self.assertIn('--candidate-run-name "$CANDIDATE_RUN_NAME"', smoke["launch_line"])
-        self.assertIn('--candidate-adapter-config-sha256 "$CANDIDATE_ADAPTER_CONFIG_SHA256"', smoke["launch_line"])
-        self.assertIn("--candidate-standin", smoke["launch_line"])
-        self.assertNotIn("--candidate-standin", document["launch_line"])
-        self.assertIn("/Users/Hetansh/halo-comp/research-r10/eval-prep/repo", smoke["launch_line"])
+        self.assertIn("--no-nominee", smoke["launch_line"])
+        self.assertNotIn("--candidate-", smoke["launch_line"])
         self.assertEqual(15, smoke["hard_cap_minutes"])
         self.assertEqual(23, smoke["modal_timeout_minutes"])
-        self.assertEqual([0.5, 0.79], smoke["expected_cost_usd_range"])
         self.assertEqual(1.645, smoke["worst_case_cost_usd"])
-        self.assertNotIn("memory_queries_total", document["rows_upper_bound"])
-        self.assertNotIn("memory_privacy", document["auxiliary_cost_allowance"])
+        self.assertIn("git merge --ff-only r10-fresh-tailonly", document["preseal_code_steps"])
+        self.assertIn("git merge --no-edit a2e91293e6318aec2aa3b8408cc349a72029da08", document["staging_steps"])
+        self.assertIn("target hashes", " ".join(document["staging_steps"]))
+        self.assertIn("--fresh-seal-sha256 4bb677eb542013e0f0022f96a81d50eec08f293efd3960b17c10174e840c16d5", document["analysis_line"])
+        self.assertIn("parent=/Users/Hetansh/halo-comp/research-r10/publish-data/initials-data/parent/train.jsonl", document["analysis_line"])
+        self.assertNotIn("stage3=", document["analysis_line"])
         self.assertEqual(TAIL_MODEL, document["adapter_pin"]["path"])
-        self.assertEqual(
-            "d2c239523cb0ab5078e6471693dacc006b721c01f434493d7e1fa30c49557410",
-            document["adapter_pin"]["adapter_config_sha256"],
-        )
-        self.assertEqual(
-            "7e8c17b0174984f89546de06d92321bf6c29f2ef606317065b1d6a0250cd8560",
-            document["adapter_pin"]["adapter_model_sha256"],
-        )
-        self.assertEqual("$CANDIDATE_RUN_NAME", document["candidate_adapter"]["run_name"])
-        self.assertEqual("$CANDIDATE_ADAPTER_PATH", document["candidate_adapter"]["path"])
-        self.assertEqual("$CANDIDATE_ADAPTER_SHA256", document["candidate_adapter"]["adapter_model_sha256"])
-        self.assertEqual("$CANDIDATE_ADAPTER_CONFIG_SHA256", document["candidate_adapter"]["adapter_config_sha256"])
-        self.assertIn(
-            "exact adapter_config.json and adapter_model.safetensors SHA-256",
-            document["candidate_adapter"]["verification"],
-        )
-        self.assertIn("resolved-path or weight-hash alias", document["candidate_adapter"]["verification"])
-        self.assertEqual("CANDIDATE_RUN_NAME", document["candidate_inputs"]["candidate_run_name"]["shell_variable"])
-        self.assertEqual("CANDIDATE_ADAPTER_PATH", document["candidate_inputs"]["candidate_adapter_path"]["shell_variable"])
-        self.assertEqual(
-            "CANDIDATE_ADAPTER_SHA256", document["candidate_inputs"]["candidate_adapter_sha256"]["shell_variable"]
-        )
-        self.assertEqual(
-            "CANDIDATE_ADAPTER_CONFIG_SHA256",
-            document["candidate_inputs"]["candidate_adapter_config_sha256"]["shell_variable"],
-        )
-        self.assertTrue(document["candidate_inputs"]["candidate_adapter_config_sha256"]["required"])
-        self.assertEqual("--candidate-standin", document["candidate_inputs"]["candidate_standin"]["flag"])
-        self.assertFalse(document["candidate_inputs"]["candidate_standin"]["required"])
-        self.assertNotIn("r10-stage3-ce-v1", cost_text)
         self.assertIn("not part of the one-shot fresh job", document["excluded_diagnostics"]["memory_privacy"])
 
     def test_base_cost_file_has_exact_public_commands_and_capped_launch_line(self):

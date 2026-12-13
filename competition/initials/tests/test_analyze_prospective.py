@@ -37,14 +37,23 @@ CANDIDATE_ADAPTER = adapter_identity(
 
 def scored_item(row_id, letters, target, first_text=None, wording="new", near_duplicate=False):
     first = first_text or target
+    draws = [first, target] + [f" filler draw {index}" for index in range(126)]
     return {
         "id": row_id,
         "group": row_id.split("-")[0],
         "letters": letters,
         "wording": wording,
         "near_duplicate": near_duplicate,
-        "draws": [first, target],
+        "draws": draws,
         "ranked": [{"text": first}, {"text": target}],
+        "scores": {
+            "exact_words@1": True,
+            "exact_words@3": True,
+            "exact_words@5": True,
+            "exact_punctuation@1": False,
+            "exact_punctuation@3": False,
+            "exact_punctuation@5": False,
+        },
     }
 
 
@@ -74,36 +83,47 @@ def write_run(root, system, seed, panel, rows, model, prompt_variant, decode, in
         "decode": {"mode": decode},
         "input": {"sha256": input_sha256},
         "answers": {"sha256": answers_sha256},
+        "sampler": {"draws": 128},
     }
     if adapter is not None:
         summary["adapter"] = dict(adapter)
     (out / "summary.json").write_text(json.dumps(summary), encoding="utf-8")
 
 
-def teacher_score_row(target_score=-1.0, counterpart_score=-2.0):
-    return {
+def teacher_score_row(target_score=-1.0, counterpart_score=-2.0, spec=None):
+    spec = spec or {
         "id": "teacher-row",
         "pair": "p1",
         "side": "left",
         "condition": "own",
         "letters": "s w c g",
-        "target": {"text": "surely we can go", "seqlogprob": target_score, "tokens": 4},
-        "counterpart": {"text": "speak with care going", "seqlogprob": counterpart_score, "tokens": 4},
+        "target": "surely we can go",
+        "counterpart_target": "speak with care going",
+    }
+    return {
+        "id": spec["id"],
+        "pair": spec["pair"],
+        "side": spec["side"],
+        "condition": spec["condition"],
+        "letters": spec["letters"],
+        "target": {"text": spec["target"], "seqlogprob": target_score, "tokens": 4},
+        "counterpart": {"text": spec["counterpart_target"], "seqlogprob": counterpart_score, "tokens": 4},
         "cost": {"scoring": {"requests": 2, "total_tokens": 8}},
     }
 
 
-def write_teacher_output(root, system, model, prompt_variant, smoke=False, smoke_key="", adapter=None):
+def write_teacher_output(root, system, model, prompt_variant, smoke=False, smoke_key="", adapter=None, scoring=None):
     out = root / "smoke" / smoke_key / "teacher-forced" if smoke else root / "auxiliary" / "teacher-forced" / system
     out.mkdir(parents=True, exist_ok=True)
-    write_jsonl(out / "teacher-forced-scores.jsonl", [teacher_score_row()])
+    rows = [teacher_score_row(spec=spec) for spec in scoring] if scoring is not None else [teacher_score_row()]
+    write_jsonl(out / "teacher-forced-scores.jsonl", rows)
     summary = {
         "schema": 1,
         "kind": "fresh-authorship-teacher-forced-scores",
         "model": model,
         "prompt_variant": prompt_variant,
         "seed": 42,
-        "rows": 1,
+        "rows": len(rows),
     }
     if adapter is not None:
         summary["adapter"] = dict(adapter)
@@ -233,7 +253,17 @@ def write_grid_summary(root, include_candidate=True):
                 },
             },
         }
-    write_json(root / "grid-summary.json", {"schema": 1, "kind": "evaluation-grid", "adapter_pin": adapter_pin})
+    nominee = adapter_pin.get("candidate") if include_candidate else None
+    write_json(
+        root / "grid-summary.json",
+        {
+            "schema": 1,
+            "kind": "evaluation-grid",
+            "adapter_pin": adapter_pin,
+            "nominee": nominee,
+            "promotion_endpoint": "candidate_minus_tail" if include_candidate else "not_applicable",
+        },
+    )
 
 
 def write_analysis_fixture(root: Path, include_candidate=True):
@@ -300,7 +330,7 @@ def write_analysis_fixture(root: Path, include_candidate=True):
                         "hello there",
                         first_text="wrong words" if system == "candidate" else None,
                     ),
-                    scored_item("generic-row", "h t f", "hello there friend", first_text="wrong words", near_duplicate=True),
+                    scored_item("generic-row", "h t f", "hello there friend", first_text="wrong words", wording="repeated", near_duplicate=True),
                 ],
                 model,
                 prompt,
@@ -326,10 +356,10 @@ def write_analysis_fixture(root: Path, include_candidate=True):
                 *hashes["fresh-authorship"],
                 adapter=adapter,
             )
-    write_teacher_output(artifacts, "tail", TRAINED_TAG, "plain", adapter=TAIL_ADAPTER)
+    write_teacher_output(artifacts, "tail", TRAINED_TAG, "plain", adapter=TAIL_ADAPTER, scoring=scoring)
     if include_candidate:
-        write_teacher_output(artifacts, "candidate", CANDIDATE_TAG, "plain", adapter=CANDIDATE_ADAPTER)
-    write_teacher_output(artifacts, "four-shot-base", BASE_MODEL, "instructed")
+        write_teacher_output(artifacts, "candidate", CANDIDATE_TAG, "plain", adapter=CANDIDATE_ADAPTER, scoring=scoring)
+    write_teacher_output(artifacts, "four-shot-base", BASE_MODEL, "instructed", scoring=scoring)
     write_smoke_outputs(artifacts)
     write_grid_summary(artifacts, include_candidate=include_candidate)
     return artifacts, fresh
@@ -582,6 +612,17 @@ class AnalyzeProspectiveTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             artifacts, fresh = write_analysis_fixture(root)
+            with self.assertRaisesRegex(ValueError, "scored exposure label disagreement"):
+                analyze_with_exposure(artifacts, fresh, root / "analysis.json", stage3_texts=["hello there"])
+            for path in artifacts.rglob("scored-items.jsonl"):
+                if "smoke" in path.parts or path.parent.name != "fresh-main":
+                    continue
+                rows = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line]
+                for row in rows:
+                    if row["id"] == "main-row":
+                        row["wording"] = "repeated"
+                        row["near_duplicate"] = True
+                write_jsonl(path, rows)
             output = analyze_with_exposure(
                 artifacts, fresh, root / "analysis.json", stage3_texts=["hello there"]
             )

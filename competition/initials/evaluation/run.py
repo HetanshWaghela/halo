@@ -828,11 +828,9 @@ def agreement_summary(items: list[dict[str, Any]]) -> dict[str, Any]:
     return result
 
 
-def reject_contaminated_fresh_rows(
-    rows: list[dict[str, Any]], split: str, training_files: list[Path]
-) -> None:
+def contaminated_fresh_rows(rows: list[dict[str, Any]], split: str, training_files: list[Path]) -> list[dict[str, Any]]:
     if split not in {"fresh-main", "fresh-authorship"}:
-        return
+        return []
     if not training_files:
         raise ValueError(f"fresh panel {split} requires training files for a freshness check")
     contaminated = []
@@ -841,9 +839,18 @@ def reject_contaminated_fresh_rows(
         wording = str(row.get("wording") or meta.get("wording") or "unknown")
         near_duplicate = bool(row.get("near_duplicate") or meta.get("near_duplicate"))
         if wording != "new" or near_duplicate:
-            contaminated.append(f"{row['id']}:{wording}:near_duplicate={near_duplicate}")
+            contaminated.append({"id": str(row["id"]), "wording": wording, "near_duplicate": near_duplicate})
+    return contaminated
+
+
+def reject_contaminated_fresh_rows(
+    rows: list[dict[str, Any]], split: str, training_files: list[Path]
+) -> None:
+    contaminated = contaminated_fresh_rows(rows, split, training_files)
     if contaminated:
-        shown = ", ".join(contaminated[:5])
+        shown = ", ".join(
+            f"{row['id']}:{row['wording']}:near_duplicate={row['near_duplicate']}" for row in contaminated[:5]
+        )
         raise ValueError(
             f"fresh panel {split} is contaminated before generation: "
             f"{len(contaminated)} rows match training text ({shown})"
@@ -885,7 +892,12 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
     training_files = [Path(path) for path in (getattr(args, "training_file", None) or [])]
     if training_files:
         rows = relabel_rows(rows, training_texts_from_files(training_files))
-    reject_contaminated_fresh_rows(rows, str(args.split), training_files)
+    fresh_overlap_policy = str(getattr(args, "fresh_overlap_policy", "abort"))
+    if fresh_overlap_policy not in {"abort", "report"}:
+        raise ValueError("--fresh-overlap-policy must be abort or report")
+    fresh_overlaps = contaminated_fresh_rows(rows, str(args.split), training_files)
+    if fresh_overlaps and fresh_overlap_policy == "abort":
+        reject_contaminated_fresh_rows(rows, str(args.split), training_files)
     all_rows = list(rows)
     if args.wording:
         rows = [row for row in rows if row["wording"] == args.wording]
@@ -949,6 +961,12 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
             "recipe": panel_manifest["recipe"],
             "files": panel_manifest["training_files"],
             "label_source": panel_manifest["label_source"],
+            "fresh_overlap_policy": fresh_overlap_policy,
+            "fresh_overlaps": {
+                "count": len(fresh_overlaps),
+                "rows": fresh_overlaps,
+                "retained": fresh_overlap_policy == "report",
+            },
         },
         "data": panel_manifest["data"],
         "sampler": sampler,
@@ -1072,6 +1090,7 @@ def main() -> None:
     parser.add_argument("--score-candidates", action="store_true")
     parser.add_argument("--score-base", action="store_true")
     parser.add_argument("--training-file", type=Path, action="append", default=[])
+    parser.add_argument("--fresh-overlap-policy", choices=("abort", "report"), default="abort")
     parser.add_argument("--training-recipe", help="recipe path or name known to have produced the evaluated model")
     parser.add_argument("--data-version", default="unknown", help="processed training-data version, for provenance")
     parser.add_argument("--processed-manifest-sha256", default="", help="SHA-256 of the processed-data manifest")

@@ -41,8 +41,16 @@ FRESH_CANDIDATE_INPUT = {
 }
 
 
+def fresh_candidate_grid_document() -> dict:
+    document = json.loads(FRESH_GRID_PATH.read_text(encoding="utf-8"))
+    candidate_run = json.loads(json.dumps(document["runs"][0]))
+    candidate_run["model"] = "candidate"
+    document["runs"].insert(1, candidate_run)
+    return document
+
+
 def load_fresh_grid() -> list[dict]:
-    return modal_serve.load_grid(FRESH_GRID_PATH, candidate=FRESH_CANDIDATE_INPUT)
+    return modal_serve.parse_grid_document(fresh_candidate_grid_document(), candidate=FRESH_CANDIDATE_INPUT)
 
 
 class ModalServeTest(unittest.TestCase):
@@ -2400,7 +2408,7 @@ class FreshCustomPanelTest(unittest.TestCase):
             },
             candidate["training_data"],
         )
-        entries = modal_serve.load_grid(FRESH_GRID_PATH, candidate=candidate)
+        entries = modal_serve.parse_grid_document(fresh_candidate_grid_document(), candidate=candidate)
         candidate_rows = [entry for entry in entries if "candidate_identity" in entry]
         self.assertEqual(1, len(candidate_rows))
         self.assertEqual(candidate["adapter_path"], candidate_rows[0]["model"])
@@ -2443,7 +2451,7 @@ class FreshCustomPanelTest(unittest.TestCase):
                 "c" * 64,
             )
         with self.assertRaisesRegex(ValueError, "requires --candidate-run-name"):
-            modal_serve.load_grid(FRESH_GRID_PATH)
+            modal_serve.parse_grid_document(fresh_candidate_grid_document())
 
     def test_volume_path_rejects_traversal_and_resolves_symlinks_before_containment(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -3027,6 +3035,12 @@ class FreshSmokeGateTest(unittest.TestCase):
                     modal_serve, "verify_candidate_adapter_file", return_value={"run_name": "winner", "path": "candidate", "files": {}}
                 ),
                 mock.patch.object(modal_serve, "vllm_server", side_effect=fake_server),
+                mock.patch.object(modal_serve, "verify_fresh_postsmoke_preflight", return_value={"ok": True}),
+                mock.patch.object(
+                    modal_serve,
+                    "fresh_grid_training_selection",
+                    return_value={"files": [], "recipe": "synthetic", "recipe_known": True},
+                ),
                 mock.patch.object(modal_serve, "run_fresh_smoke_gate", side_effect=RuntimeError("regex smoke failed")),
                 mock.patch.object(modal_serve, "run_grid_entries") as run_entries,
                 mock.patch.object(modal_serve, "panel_input") as fresh_input,
@@ -3232,7 +3246,7 @@ class FreshRuntimePreflightTest(unittest.TestCase):
                 self.assertEqual([], list(grid_root.glob("**/fresh-main")))
 
 
-    def test_bad_training_exposure_hash_stops_after_smoke_before_generation(self):
+    def test_bad_training_exposure_hash_stops_before_smoke_and_generation(self):
         entries = load_fresh_grid()
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
@@ -3300,7 +3314,7 @@ class FreshRuntimePreflightTest(unittest.TestCase):
                     hard_cap_minutes=1.0,
                     fresh_manifest=manifest,
                 )
-            smoke_gate.assert_called_once()
+            smoke_gate.assert_not_called()
             run_entries.assert_not_called()
             self.assertEqual(1, document["exit_code"])
             self.assertEqual("fresh_input_preflight_failed", document["failure"]["reason"])
@@ -3462,29 +3476,31 @@ class FreshSmokeOnlyTest(unittest.TestCase):
 
     def test_smoke_only_entrypoint_requires_the_fix_commit_but_no_seal(self):
         document = {"status": "ok", "exit_code": 0, "billed_seconds": 1, "smoke": {"generation": []}}
-        grid = FRESH_GRID_PATH
-        with (
-            mock.patch.object(modal_serve, "repo_commit", return_value="commit"),
-            mock.patch.object(modal_serve, "image_digest", return_value="digest"),
-            mock.patch.object(modal_serve, "verify_launch_checkout_contains_required_fix") as ancestry,
-            mock.patch.object(modal_serve, "verify_fresh_tree_tracked_clean") as clean_tree,
-            mock.patch.object(modal_serve, "prepare_grid_launch") as prepare_launch,
-            mock.patch.object(modal_serve, "spawn_capped_function", return_value=object()) as spawn,
-            mock.patch.object(modal_serve, "wait_for_detached_call", return_value=document),
-            mock.patch.object(modal_serve, "print_fresh_smoke_only_summary"),
-        ):
-            modal_serve.main.info.raw_f(
-                mode="smoke-only",
-                grid=str(grid),
-                run_name="smoke-test",
-                hard_cap_minutes=15.0,
-                candidate_run_name=FRESH_CANDIDATE_INPUT["run_name"],
-                candidate_adapter_path=FRESH_CANDIDATE_INPUT["adapter_path"],
-                candidate_adapter_sha256=FRESH_CANDIDATE_INPUT["adapter_sha256"],
-                candidate_adapter_config_sha256=FRESH_CANDIDATE_INPUT["adapter_config_sha256"],
-                candidate_data_path=FRESH_CANDIDATE_INPUT["training_data"]["supplied_path"],
-                candidate_data_sha256=FRESH_CANDIDATE_INPUT["training_data"]["sha256"],
-            )
+        with tempfile.TemporaryDirectory() as temporary:
+            grid = Path(temporary) / "candidate-grid.json"
+            grid.write_text(json.dumps(fresh_candidate_grid_document()), encoding="utf-8")
+            with (
+                mock.patch.object(modal_serve, "repo_commit", return_value="commit"),
+                mock.patch.object(modal_serve, "image_digest", return_value="digest"),
+                mock.patch.object(modal_serve, "verify_launch_checkout_contains_required_fix") as ancestry,
+                mock.patch.object(modal_serve, "verify_fresh_tree_tracked_clean") as clean_tree,
+                mock.patch.object(modal_serve, "prepare_grid_launch") as prepare_launch,
+                mock.patch.object(modal_serve, "spawn_capped_function", return_value=object()) as spawn,
+                mock.patch.object(modal_serve, "wait_for_detached_call", return_value=document),
+                mock.patch.object(modal_serve, "print_fresh_smoke_only_summary"),
+            ):
+                modal_serve.main.info.raw_f(
+                    mode="smoke-only",
+                    grid=str(grid),
+                    run_name="smoke-test",
+                    hard_cap_minutes=15.0,
+                    candidate_run_name=FRESH_CANDIDATE_INPUT["run_name"],
+                    candidate_adapter_path=FRESH_CANDIDATE_INPUT["adapter_path"],
+                    candidate_adapter_sha256=FRESH_CANDIDATE_INPUT["adapter_sha256"],
+                    candidate_adapter_config_sha256=FRESH_CANDIDATE_INPUT["adapter_config_sha256"],
+                    candidate_data_path=FRESH_CANDIDATE_INPUT["training_data"]["supplied_path"],
+                    candidate_data_sha256=FRESH_CANDIDATE_INPUT["training_data"]["sha256"],
+                )
         ancestry.assert_called_once_with(modal_serve.REPO_ROOT)
         clean_tree.assert_called_once_with(modal_serve.REPO_ROOT)
         prepare_launch.assert_not_called()

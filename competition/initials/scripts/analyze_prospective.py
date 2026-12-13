@@ -16,13 +16,17 @@ from competition.initials.data.contamination import (
 from competition.initials.evaluation.jsonl import iter_jsonl, read_jsonl, sha256_file, sha256_text, write_json
 from competition.initials.evaluation.prospective import (
     AUTHORSHIP_PANEL,
+    EXPECTED_FRESH_MAIN_ROWS,
+    EXPECTED_FRESH_SEAL_SHA256,
     MAIN_PANEL,
     authorship_generation_metrics,
     eval_panel_hashes,
     load_answer_map,
     paired_bootstrap_difference,
+    replication_metric_summary,
     replication_metrics,
     teacher_forced_metrics,
+    verify_fresh_eval_content,
 )
 
 BASE_MODEL = "nvidia/NVIDIA-Nemotron-3.5-Bolt-E2B-BF16"
@@ -48,6 +52,41 @@ AUTHORSHIP_RATE_KEYS = (
     "override_restores_target_top1",
     "override_restores_target_top3",
 )
+FRESH_FIXED_SEQUENCE = (
+    {
+        "step": "S1",
+        "contrast": "tail_displayed_exact3_minus_four_shot_displayed_exact3",
+        "trained_metric": "top3_final",
+        "base_system": "four-shot-base",
+        "base_metric": "top3_final",
+    },
+    {
+        "step": "S2",
+        "contrast": "tail_first_raw_minus_four_shot_oracle128",
+        "trained_metric": "first_raw",
+        "base_system": "four-shot-base",
+        "base_metric": "pool_valid",
+    },
+    {
+        "step": "S3",
+        "contrast": "tail_displayed_exact3_minus_regex_four_shot_displayed_exact3",
+        "trained_metric": "top3_final",
+        "base_system": "constrained-base",
+        "base_metric": "top3_final",
+    },
+    {
+        "step": "S4",
+        "contrast": "tail_first_raw_minus_regex_four_shot_oracle128",
+        "trained_metric": "first_raw",
+        "base_system": "constrained-base",
+        "base_metric": "pool_valid",
+    },
+)
+ORACLE128_DEFINITION = (
+    "the target occurs among the letter-valid subset of exactly 128 raw draws, "
+    "with no replacement of invalid draws"
+)
+FIRST_RAW_DEFINITION = "raw draw zero; an invalid draw counts as a miss and is never replaced"
 
 
 def sha256_hex(value: Any) -> str:
@@ -107,29 +146,56 @@ def summary_adapter_identity(summary: dict[str, Any], context: str) -> dict[str,
     return None
 
 
-def discover_candidate_adapter_pins(root: Path) -> dict[str, dict[str, Any]]:
+def discover_grid_summary(root: Path) -> tuple[Path | None, dict[str, Any]]:
     paths = discover_artifact_paths(root, "grid-summary.json")
     if not paths:
-        return {}
+        return None, {}
     if len(paths) != 1:
         raise ValueError(f"expected one grid-summary.json run manifest, found {len(paths)}")
-    document = json.loads(paths[0].read_text(encoding="utf-8"))
+    return paths[0], json.loads(paths[0].read_text(encoding="utf-8"))
+
+
+def discover_candidate_adapter_pins(root: Path) -> dict[str, dict[str, Any]]:
+    path, document = discover_grid_summary(root)
+    if path is None:
+        return {}
     adapter_pin = document.get("adapter_pin")
     if not isinstance(adapter_pin, dict):
-        raise ValueError(f"{paths[0]} is missing the adapter pin")
-    tail = normalize_adapter_identity(adapter_pin, f"{paths[0]} tail adapter pin")
+        raise ValueError(f"{path} is missing the adapter pin")
+    tail = normalize_adapter_identity(adapter_pin, f"{path} tail adapter pin")
     if (
         tail["weight_sha256"] != TAIL_ADAPTER_WEIGHT_SHA256
         or tail["config_sha256"] != TAIL_ADAPTER_CONFIG_SHA256
     ):
-        raise ValueError(f"{paths[0]} tail adapter pin does not match the pinned tail adapter")
+        raise ValueError(f"{path} tail adapter pin does not match the pinned tail adapter")
     candidate_value = adapter_pin.get("candidate")
     if candidate_value is None:
         return {}
-    candidate = normalize_adapter_identity(candidate_value, f"{paths[0]} candidate adapter pin")
+    candidate = normalize_adapter_identity(candidate_value, f"{path} candidate adapter pin")
     if candidate["weight_sha256"] == TAIL_ADAPTER_WEIGHT_SHA256:
         raise ValueError("candidate adapter is identical to the tail adapter")
     return {candidate["weight_sha256"]: candidate}
+
+
+def grid_reporting_mode(document: dict[str, Any], candidate_pins: dict[str, dict[str, Any]]) -> dict[str, Any]:
+    if "nominee" not in document or "promotion_endpoint" not in document:
+        raise ValueError("grid summary is missing nominee and promotion_endpoint records")
+    nominee = document.get("nominee")
+    endpoint = document.get("promotion_endpoint")
+    no_nominee = nominee is None
+    if no_nominee:
+        if endpoint != "not_applicable":
+            raise ValueError("a no-nominee grid must record promotion_endpoint=not_applicable")
+        if candidate_pins:
+            raise ValueError("a candidate adapter pin is not allowed in a no-nominee fresh analysis")
+    elif not isinstance(nominee, dict):
+        raise ValueError("grid summary nominee must be an object or null")
+    return {
+        "nominee": nominee,
+        "promotion_endpoint": endpoint,
+        "no_nominee": no_nominee,
+        "exposure_union": document.get("exposure_union") if isinstance(document.get("exposure_union"), dict) else {},
+    }
 
 
 def classify_system(
@@ -346,6 +412,14 @@ def apply_exposure_labels(
             if row_id not in labels:
                 raise ValueError(f"scored row {row_id!r} is missing from the fresh exposure labels")
             label = labels[row_id]
+            scored_wording = str(item.get("wording") or "missing")
+            scored_near_duplicate = bool(item.get("near_duplicate", False))
+            if scored_wording != str(label["wording"]) or scored_near_duplicate != bool(label["near_duplicate"]):
+                raise ValueError(
+                    f"scored exposure label disagreement for {row_id!r}: "
+                    f"scored wording={scored_wording}, near_duplicate={scored_near_duplicate}; "
+                    f"recomputed wording={label['wording']}, near_duplicate={label['near_duplicate']}"
+                )
             item["wording"] = label["wording"]
             item["near_duplicate"] = label["near_duplicate"]
 
@@ -407,8 +481,47 @@ def discover_scored_runs(
             "items": list(iter_jsonl(path)),
             "input_sha256": str((summary.get("input") or {}).get("sha256") or ""),
             "answers_sha256": str((summary.get("answers") or {}).get("sha256") or ""),
+            "expected_draws": int((summary.get("sampler") or {}).get("draws") or 128),
         }
     return found
+
+
+def validate_scored_run_integrity(runs: dict[tuple[str, int, str], dict[str, Any]]) -> None:
+    for (system, seed, panel), run in sorted(runs.items()):
+        if panel not in {MAIN_PANEL, AUTHORSHIP_PANEL}:
+            continue
+        expected_draws = int(run.get("expected_draws") or 128)
+        if expected_draws != 128:
+            raise ValueError(f"{panel} {system} seed {seed} does not use exactly 128 draws")
+        for item in run["items"]:
+            row_id = str(item.get("id") or "")
+            draws = item.get("draws")
+            if not isinstance(draws, list) or len(draws) != expected_draws or not all(isinstance(text, str) for text in draws):
+                raise ValueError(f"{panel} {system} seed {seed} row {row_id!r} has truncated or malformed draws")
+            scores = item.get("scores")
+            if not isinstance(scores, dict):
+                raise ValueError(f"{panel} {system} seed {seed} row {row_id!r} has no score object")
+            for metric in ("exact_words@1", "exact_words@3", "exact_words@5"):
+                if type(scores.get(metric)) is not bool:
+                    raise ValueError(f"{panel} {system} seed {seed} row {row_id!r} has a malformed {metric} score")
+
+
+def require_exact_scored_cells(
+    runs: dict[tuple[str, int, str], dict[str, Any]], candidate_present: bool
+) -> None:
+    systems = analysis_systems(candidate_present)
+    for panel in (MAIN_PANEL, AUTHORSHIP_PANEL):
+        expected = {(system, seed, panel) for system in systems for seed in SEEDS}
+        actual = {key for key in runs if key[2] == panel}
+        missing = sorted(expected - actual)
+        extra = sorted(actual - expected)
+        if missing or extra:
+            parts = []
+            if missing:
+                parts.append(f"missing {missing}")
+            if extra:
+                parts.append(f"extra {extra}")
+            raise ValueError(f"missing {panel} scored runs; scored systems and seeds are not exact: {'; '.join(parts)}")
 
 
 def mean_rate(values: list[float]) -> float:
@@ -445,6 +558,45 @@ def replication_comparison_results(
     return comparisons
 
 
+def fresh_fixed_sequence_results(cells: dict[tuple[str, int], list[dict[str, Any]]]) -> list[dict[str, Any]]:
+    results = []
+    earlier_passed = True
+    for index, step in enumerate(FRESH_FIXED_SEQUENCE):
+        boot = paired_bootstrap_difference(
+            cells,
+            "tail",
+            str(step["trained_metric"]),
+            str(step["base_system"]),
+            str(step["base_metric"]),
+            SEEDS,
+        )
+        lower = float(boot.get("low", 0.0)) * 100.0 if boot.get("valid") else float("-inf")
+        upper = float(boot.get("high", 0.0)) * 100.0 if boot.get("valid") else float("nan")
+        effect = float(boot.get("point_difference", 0.0)) * 100.0 if boot.get("valid") else float("nan")
+        lower_positive = bool(boot.get("valid")) and lower > 0.0
+        decision_passed = lower_positive and earlier_passed
+        results.append(
+            {
+                "step": step["step"],
+                "panel": MAIN_PANEL,
+                "subset": "all_rows",
+                "contrast": step["contrast"],
+                "ordered_seeds": list(SEEDS),
+                "effect": effect,
+                "endpoints_95": {"low": lower, "high": upper},
+                "unit": "percentage points",
+                "replicates": int(boot.get("replicates", 10_000)) if boot.get("valid") else 10_000,
+                "bootstrap_seed": int(boot.get("seed", 42)) if boot.get("valid") else 42,
+                "decision": "pass" if decision_passed else "fail",
+                "prior_step_status": "not_applicable" if index == 0 else "passed" if earlier_passed else "failed",
+                "lower_bound_positive": lower_positive,
+                "bootstrap": boot,
+            }
+        )
+        earlier_passed = earlier_passed and decision_passed
+    return results
+
+
 def analyze_replication(
     runs: dict[tuple[str, int, str], dict[str, Any]], answers: dict[str, str], candidate_present: bool
 ) -> dict[str, Any]:
@@ -454,11 +606,13 @@ def analyze_replication(
         raise ValueError(f"missing fresh-main scored runs for {missing}")
     subset_labels = {
         "all_rows": "all rows, including natural generic replies that overlap training text",
-        "strict_unseen_wording": "rows relabeled wording=new with near_duplicate=false",
+        "singleton_rows": "the 100 singleton turns in the sealed main panel",
+        "strict_unseen_wording": "unseen/non-near rows relabeled wording=new with near_duplicate=false",
     }
     subset_systems = {subset: {} for subset in subset_labels}
     cells = {}
     strict_cells = {}
+    singleton_cells = {}
     artifacts = []
     for system in systems:
         seed_subsets = {subset: {} for subset in subset_labels}
@@ -468,8 +622,24 @@ def analyze_replication(
             rows = result["rows"]
             cells[(system, seed)] = rows
             strict_cells[(system, seed)] = [row for row in rows if row["strict"]]
-            for subset in subset_labels:
+            group_counts = {}
+            for row in rows:
+                group = str(row.get("pair") or row.get("group") or row["id"])
+                group_counts[group] = group_counts.get(group, 0) + 1
+            singleton_cells[(system, seed)] = [
+                row
+                for row in rows
+                if group_counts[str(row.get("pair") or row.get("group") or row["id"])] == 1
+            ]
+            for subset in ("all_rows", "strict_unseen_wording"):
                 seed_subsets[subset][str(seed)] = result["subsets"][subset]
+            singleton_rows = singleton_cells[(system, seed)]
+            singleton_metrics = replication_metric_summary(singleton_rows)
+            seed_subsets["singleton_rows"][str(seed)] = {
+                "label": subset_labels["singleton_rows"],
+                "items": len(singleton_rows),
+                "metrics": singleton_metrics,
+            }
             artifacts.append(
                 {
                     "system": system,
@@ -503,6 +673,10 @@ def analyze_replication(
             "label": subset_labels["all_rows"],
             "comparisons": replication_comparison_results(cells, candidate_present),
         },
+        "singleton_rows": {
+            "label": subset_labels["singleton_rows"],
+            "comparisons": replication_comparison_results(singleton_cells, candidate_present),
+        },
         "strict_unseen_wording": {
             "label": subset_labels["strict_unseen_wording"],
             "comparisons": replication_comparison_results(strict_cells, candidate_present),
@@ -520,6 +694,17 @@ def analyze_replication(
         "candidate_present": candidate_present,
         "systems": subsets["all_rows"]["systems"],
         "comparisons": subsets["all_rows"]["comparisons"],
+        "fixed_sequence": {
+            "method": {
+                "turns": EXPECTED_FRESH_MAIN_ROWS,
+                "clusters": "100 singletons plus 36 two-turn pairs, resampled jointly across systems and seeds",
+                "seed_averaging": "the three seeds are averaged within each turn",
+                "percentile": "linear 2.5/97.5 percentiles",
+                "oracle128": ORACLE128_DEFINITION,
+                "first_raw": FIRST_RAW_DEFINITION,
+            },
+            "steps": fresh_fixed_sequence_results(cells),
+        },
         "comparison_subsets": comparison_subsets,
         "subsets": subsets,
         "artifacts": artifacts,
@@ -542,6 +727,27 @@ def authorship_rate_summary(seed_results: dict[str, dict[str, Any]]) -> dict[str
         if output["letter_violations"]["draws"]
         else 0.0
     )
+    output["own_minus_absent_recovery_top3"] = {
+        "difference": mean_rate(
+            [float(seed_results[seed]["own_minus_absent_recovery_top3"]["difference"]) for seed in seed_results]
+        ),
+        "by_seed": {seed: seed_results[seed]["own_minus_absent_recovery_top3"] for seed in seed_results},
+    }
+    swapped_override = {}
+    for key in ("rescued_by_override", "displaced_by_override", "both", "neither"):
+        swapped_override[key] = sum(int(seed_results[seed]["swapped_versus_override_exact3"][key]) for seed in seed_results)
+    swapped_override["sides"] = sum(int(seed_results[seed]["swapped_versus_override_exact3"]["sides"]) for seed in seed_results)
+    swapped_override["by_seed"] = {seed: seed_results[seed]["swapped_versus_override_exact3"] for seed in seed_results}
+    output["swapped_versus_override_exact3"] = swapped_override
+    sequence_hits = sum(int(seed_results[seed]["within_side_sequence"]["hits"]) for seed in seed_results)
+    sequence_items = sum(int(seed_results[seed]["within_side_sequence"]["items"]) for seed in seed_results)
+    output["within_side_sequence"] = {
+        "hits": sequence_hits,
+        "items": sequence_items,
+        "rate": sequence_hits / sequence_items if sequence_items else 0.0,
+        "by_seed": {seed: seed_results[seed]["within_side_sequence"] for seed in seed_results},
+        "sequence": ["own top-one target", "swapped top-one counterpart", "override top-one intended target"],
+    }
     return output
 
 
@@ -685,6 +891,75 @@ def auxiliary_completeness(document: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def verify_eval_dir_manifest_files(fresh_eval_dir: Path, manifest: dict[str, Any]) -> dict[str, Any]:
+    verified = {}
+    for section, panel in (("main", MAIN_PANEL), ("authorship", AUTHORSHIP_PANEL)):
+        expected = eval_panel_hashes(manifest, panel)
+        input_path = fresh_eval_dir / section / "model-input.jsonl"
+        answers_path = fresh_eval_dir / section / "hidden-answers.jsonl"
+        if sha256_file(input_path) != expected["input_sha256"]:
+            raise ValueError(f"{panel} input file hash does not match the eval manifest")
+        if sha256_file(answers_path) != expected["answers_sha256"]:
+            raise ValueError(f"{panel} hidden-answer file hash does not match the eval manifest")
+        rows = len(read_jsonl(input_path))
+        answers = len(read_jsonl(answers_path))
+        if rows != int(expected["rows"]) or answers != int(expected["rows"]):
+            raise ValueError(f"{panel} row count does not match the eval manifest")
+        verified[panel] = {"rows": rows, "input_sha256": expected["input_sha256"], "answers_sha256": expected["answers_sha256"]}
+    scoring_path = fresh_eval_dir / "authorship" / "scoring-input.jsonl"
+    scoring_info = manifest.get("authorship", {}).get("scoring_input", {})
+    if scoring_info.get("sha256") and sha256_file(scoring_path) != scoring_info["sha256"]:
+        raise ValueError("authorship scoring-input file hash does not match the eval manifest")
+    return verified
+
+
+def verify_analysis_seal_pin(fresh_eval_dir: Path, manifest: dict[str, Any], fresh_seal_sha256: str) -> dict[str, Any]:
+    pin = str(fresh_seal_sha256 or "").lower()
+    if pin != EXPECTED_FRESH_SEAL_SHA256:
+        raise ValueError("--fresh-seal-sha256 does not match the pinned reporting seal")
+    seal_path = fresh_eval_dir.parent / "SEAL.json"
+    if not seal_path.is_file():
+        raise FileNotFoundError(f"fresh analysis requires the sealed input identity file: {seal_path}")
+    actual = sha256_file(seal_path)
+    if actual != pin:
+        raise ValueError("SEAL.json hash does not match the pinned reporting seal")
+    manifest_pin = str((manifest.get("seal") or {}).get("sha256") or "").lower()
+    if manifest_pin != pin:
+        raise ValueError("eval manifest seal hash does not match the pinned reporting seal")
+    rows = verify_fresh_eval_content(
+        fresh_eval_dir / "main" / "model-input.jsonl",
+        fresh_eval_dir / "main" / "hidden-answers.jsonl",
+        fresh_eval_dir / "authorship" / "model-input.jsonl",
+        fresh_eval_dir / "authorship" / "hidden-answers.jsonl",
+        fresh_eval_dir / "authorship" / "scoring-input.jsonl",
+        strict_sealed_shape=True,
+    )
+    return {"sha256": actual, "row_groups": rows}
+
+
+def require_exact_teacher_outputs(
+    teacher_rows: list[dict[str, Any]], candidate_present: bool, expected_rows: int
+) -> None:
+    expected = {"tail", "four-shot-base"}
+    if candidate_present:
+        expected.add("candidate")
+    actual = {str(row.get("system")) for row in teacher_rows}
+    missing = sorted(expected - actual)
+    extra = sorted(actual - expected)
+    if missing or extra:
+        parts = []
+        if missing:
+            parts.append(f"missing {missing}")
+        if extra:
+            parts.append(f"extra {extra}")
+        raise ValueError(f"teacher-forced systems are not exact: {'; '.join(parts)}")
+    for row in teacher_rows:
+        if len(row["rows"]) != expected_rows:
+            raise ValueError(
+                f"teacher-forced output for {row['system']} has {len(row['rows'])} rows, expected {expected_rows}"
+            )
+
+
 def check_manifest_hashes(
     runs: dict[tuple[str, int, str], dict[str, Any]], manifest: dict[str, Any]
 ) -> list[str]:
@@ -704,10 +979,17 @@ def analyze(
     exposure_files: dict[str, Path] | None = None,
     candidate_data_sha256: str = "",
     base_exposure_sha256: dict[str, str] | None = None,
+    fresh_seal_sha256: str = "",
 ) -> dict[str, Any]:
+    _grid_path, grid_document = discover_grid_summary(root)
     candidate_pins = discover_candidate_adapter_pins(root)
+    reporting = grid_reporting_mode(grid_document, candidate_pins)
     runs = discover_scored_runs(root, candidate_pins)
-    candidate_present = bool(candidate_pins) or any(system == "candidate" for system, _seed, _panel in runs)
+    candidate_present = (not reporting["no_nominee"]) and (
+        bool(candidate_pins) or any(system == "candidate" for system, _seed, _panel in runs)
+    )
+    if reporting["no_nominee"] and any(system == "candidate" for system, _seed, _panel in runs):
+        raise ValueError("a candidate scored run is not allowed in a no-nominee fresh analysis")
     if exposure_files is None:
         raise ValueError("fresh analysis requires explicit training exposure files")
     validate_exposure_files(exposure_files, candidate_present)
@@ -725,7 +1007,13 @@ def analyze(
     expected_stage3_sha256 = pin_stage3_sha256 or explicit_stage3_sha256
     if candidate_present and not expected_stage3_sha256:
         raise ValueError("candidate fresh analysis requires the nominee stage-3 data SHA-256")
+    require_exact_scored_cells(runs, candidate_present)
+    validate_scored_run_integrity(runs)
     manifest = json.loads((fresh_eval_dir / "manifest.json").read_text(encoding="utf-8"))
+    eval_file_hashes = verify_eval_dir_manifest_files(fresh_eval_dir, manifest)
+    seal_verification = (
+        verify_analysis_seal_pin(fresh_eval_dir, manifest, fresh_seal_sha256) if fresh_seal_sha256 else None
+    )
     manifest_problems = check_manifest_hashes(runs, manifest)
     main_answer_path = fresh_eval_dir / "main" / "hidden-answers.jsonl"
     authorship_answer_path = fresh_eval_dir / "authorship" / "hidden-answers.jsonl"
@@ -741,6 +1029,10 @@ def analyze(
         exposure["candidate_stage3_data_sha256_verified"] = verify_stage3_exposure_pin(
             exposure_files, expected_stage3_sha256
         )
+    else:
+        exposure["excluded_stages"] = [
+            {"stage": "stage3", "reason": "stage 3 is excluded because it is not in the shipped weights"}
+        ]
     apply_exposure_labels(runs, exposure)
     require_complete_scored_rows(runs, MAIN_PANEL, main_answers)
     require_complete_scored_rows(runs, AUTHORSHIP_PANEL, authorship_answers)
@@ -749,18 +1041,25 @@ def analyze(
     }
     replication = analyze_replication(runs, main_answers, candidate_present)
     authorship_generation = analyze_authorship(runs, authorship_answers, scoring_specs, candidate_present)
+    teacher_scores = discover_teacher_scores(root, candidate_pins)
+    require_exact_teacher_outputs(teacher_scores, candidate_present, len(scoring_specs))
     document = {
         "schema": 1,
         "kind": "sealed-fresh-prospective-analysis",
         "artifact_root": {"path": str(root), "note": "local copy of immutable post-seal run artifacts"},
         "fresh_eval_dir": str(fresh_eval_dir),
         "candidate_present": candidate_present,
+        "nominee": reporting["nominee"],
+        "promotion_endpoint": reporting["promotion_endpoint"],
+        "exposure_union": reporting["exposure_union"],
+        "eval_file_hashes": eval_file_hashes,
+        "seal_verification": seal_verification,
         "manifest_hash_problems": manifest_problems,
         "manifest_hashes_match": not manifest_problems,
         "training_exposure": exposure,
         "replication": replication,
         "authorship_generation": authorship_generation,
-        "authorship_teacher_forced": discover_teacher_scores(root, candidate_pins),
+        "authorship_teacher_forced": teacher_scores,
         "memory_privacy": discover_memory_summaries(root),
     }
     document["auxiliary_completeness"] = auxiliary_completeness(document)
@@ -784,6 +1083,7 @@ def main() -> None:
         help="training exposure JSONL; repeat for parent, replay, tail and, with a candidate, stage3",
     )
     parser.add_argument("--candidate-data-sha256", default="")
+    parser.add_argument("--fresh-seal-sha256", required=True)
     args = parser.parse_args()
     exposure_files = parse_exposure_files(args.exposure_file)
     document = analyze(
@@ -792,6 +1092,7 @@ def main() -> None:
         args.output,
         exposure_files=exposure_files,
         candidate_data_sha256=args.candidate_data_sha256,
+        fresh_seal_sha256=args.fresh_seal_sha256,
     )
     replication = document["replication"]
     all_rows = replication["subsets"]["all_rows"]["systems"]
