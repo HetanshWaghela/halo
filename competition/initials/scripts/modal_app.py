@@ -18,6 +18,7 @@ import modal
 
 from competition.initials.evaluation.jsonl import sha256_file, write_json
 from competition.initials.scripts.modal_checkpoints import link_checkpoints
+from competition.initials.scripts.modal_detached import wait_for_detached_call
 from competition.initials.scripts.recipe_pins import data_hash_pin_path
 
 _HERE = Path(__file__).resolve()
@@ -368,12 +369,24 @@ def reproduce_command() -> list[str]:
 
 
 def reproduce_environment(data_revision: str, root: Path, commit: str = "") -> dict[str, str]:
-    env = os.environ.copy()
+    env = {
+        key: value
+        for key, value in os.environ.items()
+        if key not in {"HF_TOKEN", "HUGGING_FACE_HUB_TOKEN"} and not key.startswith("INITIALS_")
+    }
+    env["HF_HUB_DISABLE_IMPLICIT_TOKEN"] = "1"
+    env["HF_HOME"] = str(root / "hf")
+    env["HF_DATASETS_CACHE"] = str(root / "hf" / "datasets")
     env["INITIALS_DATA_REVISION"] = validate_reproduce_data_revision(data_revision)
     env["INITIALS_REPRODUCE_ROOT"] = str(root)
     if commit:
         env["INITIALS_EXPECTED_COMMIT"] = commit
     return env
+
+
+def create_reproduce_runtime_dirs(root: Path) -> None:
+    (Path("/mnt/halo") / "tmp").mkdir(parents=True, exist_ok=True)
+    (root / "hf" / "datasets").mkdir(parents=True, exist_ok=True)
 
 
 def write_stdout_bytes(payload: bytes) -> None:
@@ -537,6 +550,48 @@ def reproduced_adapter_fields(final_dir: Path) -> dict[str, object]:
     }
 
 
+def json_int(value: object) -> int | None:
+    return value if isinstance(value, int) and not isinstance(value, bool) else None
+
+
+def chain_checkpoint_step_summary(stage: object) -> dict[str, object]:
+    summary: dict[str, object] = {"checkpoint": None, "global_step": None, "max_steps": None}
+    if not isinstance(stage, dict):
+        return summary
+    checkpoint = stage.get("checkpoint")
+    if isinstance(checkpoint, str):
+        summary["checkpoint"] = checkpoint
+    for key in ("global_step", "max_steps"):
+        value = json_int(stage.get(key))
+        if summary[key] is None:
+            summary[key] = value
+    step_count = json_int(stage.get("step_count"))
+    if summary["global_step"] is None:
+        summary["global_step"] = step_count
+    if isinstance(checkpoint, str) and (summary["global_step"] is None or summary["max_steps"] is None):
+        state = read_json_object(Path(checkpoint) / "trainer_state.json")
+        for key in ("global_step", "max_steps"):
+            if summary[key] is None:
+                summary[key] = json_int(state.get(key))
+    return summary
+
+
+def chain_training_step_summaries(chain_receipt: dict[str, object]) -> dict[str, dict[str, object]]:
+    stages = chain_receipt.get("stages") if isinstance(chain_receipt.get("stages"), dict) else {}
+    parent_stage = stages.get("parent_training") if isinstance(stages, dict) else None
+    parent_checkpoint_stage = None
+    if isinstance(parent_stage, dict):
+        if isinstance(parent_stage.get("cooldown"), dict):
+            parent_checkpoint_stage = parent_stage["cooldown"]
+        else:
+            parent_checkpoint_stage = parent_stage.get("main")
+    tail_stage = stages.get("tail_training") if isinstance(stages, dict) else None
+    return {
+        "parent": chain_checkpoint_step_summary(parent_checkpoint_stage),
+        "tail": chain_checkpoint_step_summary(tail_stage),
+    }
+
+
 def reproduce_receipt_document(
     root: Path,
     run_name: str,
@@ -570,12 +625,16 @@ def reproduce_receipt_document(
         "reproduce_root": str(root),
         "command": reproduce_command(),
         "environment": {
+            "HF_DATASETS_CACHE": str(root / "hf" / "datasets"),
+            "HF_HOME": str(root / "hf"),
+            "HF_HUB_DISABLE_IMPLICIT_TOKEN": "1",
             "INITIALS_DATA_REVISION": data_revision,
             "INITIALS_REPRODUCE_ROOT": str(root),
         },
         "script": script,
         "chain_receipt": str(root / "chain" / "receipt.json"),
         "phases": reproduce_phase_records(chain_receipt, script_seconds),
+        "chain_training_steps": chain_training_step_summaries(chain_receipt),
         "reproduced": reproduced,
         "reproduced_weight_sha256": reproduced["weight_sha256"],
         "reproduced_config_sha256": reproduced["config_sha256"],
@@ -763,8 +822,7 @@ def reproduce(run_name: str, data_revision: str, commit: str, digest: str, cap_m
     data_revision = validate_reproduce_data_revision(data_revision)
     run_name = validate_reproduce_run_name(run_name)
     root = create_reproduce_root(reproduce_volume_root(run_name))
-    for subdir in ("hf", "hf/datasets", "tmp", "billing"):
-        (Path("/mnt/halo") / subdir).mkdir(parents=True, exist_ok=True)
+    create_reproduce_runtime_dirs(root)
     os.chdir("/workspace")
     print_identity(commit, digest)
     log_path = root / "reproduce.log"
@@ -1056,7 +1114,17 @@ def main(
         validate_reproduce_data_revision(data_revision)
         cap_minutes = validate_reproduce_cap_minutes(cap_minutes)
         require_clean_worktree()
-        rc = reproduce.remote(run_name, data_revision, commit, digest, cap_minutes)
+        call = reproduce.spawn(run_name, data_revision, commit, digest, cap_minutes)
+        result = wait_for_detached_call(call, "reproduce")
+        if result is None:
+            print(
+                "reproduce result not collected locally; the detached job keeps running; check its status before any retry",
+                file=sys.stderr,
+                flush=True,
+            )
+            rc = 1
+        else:
+            rc = int(result)
     elif mode in {"klrescue", "klrescue-smoke"}:
         if not initial_adapter:
             raise ValueError(f"{mode} needs --initial-adapter, a path in the run volume")

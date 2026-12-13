@@ -64,6 +64,7 @@ from competition.initials.evaluation.run import load_rows  # noqa: E402
 from competition.initials.evaluation.server import free_port  # noqa: E402
 from competition.initials.scripts import pick_checkpoint  # noqa: E402
 from competition.initials.scripts.beam_eval import base_scores  # noqa: E402
+from competition.initials.scripts.modal_detached import wait_for_detached_call  # noqa: E402
 from competition.initials.scripts.score_authorship import score_file  # noqa: E402
 
 IMAGE_TAG = "public.ecr.aws/whitecircle/halo:vllm-0.32.0-1.3.0"
@@ -4254,36 +4255,6 @@ def require_detached_receipt(document: Any, call: Any, label: str) -> Any:
         flush=True,
     )
     raise SystemExit(1)
-
-
-def wait_for_detached_call(call: Any, label: str, attempts: int = 60, poll_seconds: float = 3600.0) -> Any:
-    """Wait for a spawned long job without letting a dropped client connection cancel it.
-
-    `modal run --detach` keeps a spawned call running after the local entrypoint returns, but an
-    exception raised locally stops the app and cancels the call (11 Dec: a client-side
-    `ConnectionError: Deadline exceeded` cancelled a training job near its end). Only local timeout,
-    transport and service errors are retried; a remote failure propagates instead of being mistaken
-    for a dropped client connection.
-    """
-    print(f"{label} function_call_id={call.object_id}", flush=True)
-    for attempt in range(1, attempts + 1):
-        try:
-            return call.get(timeout=poll_seconds)
-        except (modal.exception.RemoteError, modal.exception.FunctionTimeoutError, modal.exception.ExecutionError):
-            raise
-        except TimeoutError:
-            print(f"{label} job still running after wait {attempt}", flush=True)
-        except (ConnectionError, OSError, modal.exception.ConnectionError, modal.exception.ServiceError) as error:
-            print(
-                f"{label} local wait {attempt} failed ({type(error).__name__}: {error}); the job keeps running",
-                flush=True,
-            )
-            time.sleep(30)
-    print(
-        f"{label} result not collected locally; the detached job keeps running; read the summary on the volume",
-        flush=True,
-    )
-    return None
 
 
 @app.local_entrypoint()
