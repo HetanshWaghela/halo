@@ -23,6 +23,24 @@ CONTROL_TOLERANCE = 0.001
 BF16_PARITY_TOLERANCE = 0.05
 FP32_PARITY_TOLERANCE = 0.0001
 LETTERS = "abcdefghijklmnopqrstuvwxyz"
+BOOTSTRAP_SEEDS = {
+    "true_minus_sham": 42,
+    "rival_minus_sham": 43,
+    "block14": 44,
+    "tail_minus_base": 45,
+}
+PRIMARY_CONDITIONS = (
+    "clean",
+    "true",
+    "rival",
+    "sham",
+    "p13_true",
+    "p13_rival",
+    "p14_true",
+    "p14_rival",
+    "p15_true",
+    "p15_rival",
+)
 
 
 class HookCallError(RuntimeError):
@@ -660,6 +678,7 @@ def run_causal_adapter(
     batch_size: int,
     capture_layers: tuple[int, ...] = ALL_TRANSPLANT_LAYERS,
     transplant_layers: tuple[int, ...] = CORE_TRANSPLANT_LAYERS,
+    deadline_exceeded: Any = None,
 ) -> dict[str, Any]:
     adapter_started = time.monotonic()
     batches = make_length_sorted_batches(rows, batch_size)
@@ -692,6 +711,8 @@ def run_causal_adapter(
         "batch_size_requested": batch_size,
         "batch_size_used": batch_size,
         "padding_fallback": False,
+        "incomplete": False,
+        "incomplete_reason": "",
     }
     donor_store: dict[tuple[int, str], torch.Tensor] = {}
     with adapter_context(model, adapter):
@@ -706,6 +727,10 @@ def run_causal_adapter(
             aggregate["batch_size_used"] = 1
             aggregate["padding_fallback"] = True
         for batch_rows in batches:
+            if callable(deadline_exceeded) and bool(deadline_exceeded()):
+                aggregate["incomplete"] = True
+                aggregate["incomplete_reason"] = "internal time budget reached before the next causal batch"
+                break
             result = run_causal_batch(
                 model,
                 text_model,
@@ -753,6 +778,7 @@ def run_transplant_supplement(
     pad_token_id: int,
     device: torch.device,
     layers: tuple[int, ...] = EARLY_TRANSPLANT_LAYERS,
+    deadline_exceeded: Any = None,
 ) -> dict[str, Any]:
     supplement_started = time.monotonic()
     donors = adapter_result["donors"]
@@ -760,8 +786,12 @@ def run_transplant_supplement(
     records_by_index = {int(row["row_index"]): row for row in adapter_result["records"]}
     example_forwards = 0
     batch_forwards = 0
+    incomplete = False
     with adapter_context(model, adapter):
         for batch_rows in batches:
+            if callable(deadline_exceeded) and bool(deadline_exceeded()):
+                incomplete = True
+                break
             width = max(len(row["x"]) for row in batch_rows)
             for layer in layers:
                 for donor_branch in DONOR_BRANCHES:
@@ -800,6 +830,7 @@ def run_transplant_supplement(
         "example_forwards": example_forwards,
         "batch_forwards": batch_forwards,
         "layers": list(layers),
+        "incomplete": incomplete,
         "wall_seconds": time.monotonic() - supplement_started,
     }
 
@@ -871,37 +902,85 @@ def row_deltas(records: list[dict[str, Any]], left: str, right: str) -> tuple[li
     return values, groups
 
 
+def validate_complete_paired_records(
+    causal_by_adapter: dict[str, list[dict[str, Any]]],
+    required_conditions: tuple[str, ...] = PRIMARY_CONDITIONS,
+) -> None:
+    """Admit only unique, fully paired primary records with finite outputs."""
+    if not causal_by_adapter:
+        raise ValueError("no causal records were produced")
+    reference_ids = None
+    reference_adapter = ""
+    for adapter, records in sorted(causal_by_adapter.items()):
+        if not records:
+            raise ValueError(f"{adapter}: no causal records were produced")
+        ids = [str(row["id"]) for row in records]
+        if len(ids) != len(set(ids)):
+            raise ValueError(f"{adapter}: causal row ids are not unique")
+        if reference_ids is None:
+            reference_ids = set(ids)
+            reference_adapter = adapter
+        elif set(ids) != reference_ids:
+            raise ValueError(f"{adapter}: causal row ids are not paired with {reference_adapter}")
+        for row in records:
+            missing = [condition for condition in required_conditions if condition not in row["margins"]]
+            if missing:
+                raise ValueError(f"{adapter}:{row['id']}: missing required margins {missing}")
+            for condition in required_conditions:
+                margin = float(row["margins"][condition])
+                pair = row["logit_pairs"].get(condition)
+                pair_finite = isinstance(pair, list) and len(pair) == 2 and all(math.isfinite(float(value)) for value in pair)
+                if not math.isfinite(margin) or not pair_finite:
+                    raise ValueError(f"{adapter}:{row['id']}:{condition}: causal outputs are not finite")
+
+
 def preregistered_rules(
     causal_by_adapter: dict[str, list[dict[str, Any]]],
     resamples: int = 10000,
-    seed: int = 42,
+    seeds: dict[str, int] | None = None,
 ) -> dict[str, Any]:
+    bootstrap_seeds = dict(BOOTSTRAP_SEEDS if seeds is None else seeds)
+    if sorted(bootstrap_seeds) != sorted(BOOTSTRAP_SEEDS):
+        raise ValueError(f"bootstrap seeds must have keys {sorted(BOOTSTRAP_SEEDS)}")
     per_adapter = {}
     for adapter, records in causal_by_adapter.items():
         hint_values, hint_groups = row_deltas(records, "true", "sham")
         rival_values, rival_groups = row_deltas(records, "rival", "sham")
         patch_values, patch_groups = row_deltas(records, "p14_true", "p14_rival")
-        hint = clustered_interval(hint_values, hint_groups, "median", resamples, seed)
-        rival = clustered_interval(rival_values, rival_groups, "median", resamples, seed + 1)
-        patch = clustered_interval(patch_values, patch_groups, "median", resamples, seed + 2)
+        hint = clustered_interval(
+            hint_values, hint_groups, "median", resamples, int(bootstrap_seeds["true_minus_sham"])
+        )
+        rival = clustered_interval(
+            rival_values, rival_groups, "median", resamples, int(bootstrap_seeds["rival_minus_sham"])
+        )
+        patch = clustered_interval(
+            patch_values, patch_groups, "median", resamples, int(bootstrap_seeds["block14"])
+        )
+        strong = bool(hint["point"] > 1.0 and hint["lower95"] > 0.0 and rival["upper95"] < 0.0)
+        weak = bool(hint["upper95"] <= 1.0 or rival["lower95"] >= 0.0)
+        classification = "strong" if strong else ("weak" if weak else "inconclusive")
         per_adapter[adapter] = {
             "hint_true_minus_sham": {
                 **hint,
                 "threshold_nats": 1.0,
                 "median_above_1_nat": bool(hint["point"] > 1.0),
                 "positive_lower_bound": bool(hint["lower95"] > 0.0),
+                "upper_bound_at_or_below_1_nat": bool(hint["upper95"] <= 1.0),
             },
             "rival_minus_sham": {
                 **rival,
                 "negative_upper_bound": bool(rival["upper95"] < 0.0),
+                "lower_bound_at_or_above_zero": bool(rival["lower95"] >= 0.0),
             },
             "block14_true_minus_rival_transplant": {
                 **patch,
                 "positive_lower_bound": bool(patch["lower95"] > 0.0),
             },
-            "causal_one_letter_fires": bool(
-                hint["point"] > 1.0 and hint["lower95"] > 0.0 and rival["upper95"] < 0.0
-            ),
+            "strong_steering": strong,
+            "weak_steering": weak,
+            "inconclusive_steering": bool(not strong and not weak),
+            "steering_classification": classification,
+            "causal_one_letter_fires": strong,
             "block14_route_fires": bool(patch["lower95"] > 0.0),
         }
     treatment = None
@@ -911,26 +990,72 @@ def preregistered_rules(
         values = []
         groups = []
         for row_id, tail in sorted(tail_rows.items()):
-            base = base_rows.get(row_id)
-            if base is None:
-                continue
-            needed = {"true", "sham"}
-            if needed <= set(base["margins"]) and needed <= set(tail["margins"]):
-                tail_effect = float(tail["margins"]["true"]) - float(tail["margins"]["sham"])
-                base_effect = float(base["margins"]["true"]) - float(base["margins"]["sham"])
-                values.append(tail_effect - base_effect)
-                groups.append(str(tail["group"]))
-        interval = clustered_interval(values, groups, "median", resamples, seed + 3)
-        mean_interval = clustered_interval(values, groups, "mean", resamples, seed + 4)
+            base = base_rows[row_id]
+            tail_effect = float(tail["margins"]["true"]) - float(tail["margins"]["sham"])
+            base_effect = float(base["margins"]["true"]) - float(base["margins"]["sham"])
+            values.append(tail_effect - base_effect)
+            groups.append(str(tail["group"]))
+        interval = clustered_interval(
+            values, groups, "median", resamples, int(bootstrap_seeds["tail_minus_base"])
+        )
+        mean_interval = clustered_interval(
+            values, groups, "mean", resamples, int(bootstrap_seeds["tail_minus_base"])
+        )
         treatment = {
             "paired_statistic": "median of within-row tail true-sham effect minus base true-sham effect",
             "median": interval,
-            "mean": mean_interval,
+            "mean": {**mean_interval, "diagnostic_not_preregistered": True},
             "positive_median_effect": bool(interval["point"] > 0.0),
             "positive_lower_bound": bool(interval["lower95"] > 0.0),
-            "fires": bool(interval["point"] > 0.0),
+            "clears_zero": bool(interval["lower95"] > 0.0),
+            "fires": bool(interval["lower95"] > 0.0),
         }
     return {"per_adapter": per_adapter, "tail_minus_base_treatment": treatment}
+
+
+def primary_routing_decision(
+    rules: dict[str, Any],
+    validity: dict[str, dict[str, Any]],
+    primary_adapters: tuple[str, ...] = ("base", "tail"),
+) -> dict[str, Any]:
+    """Combine the registered steering definitions with the validity gate."""
+    missing = [adapter for adapter in primary_adapters if adapter not in rules["per_adapter"] or adapter not in validity]
+    checks_passed = not missing and all(
+        bool(validity[adapter].get("probe_checks_passed")) for adapter in primary_adapters
+    )
+    tail = rules["per_adapter"].get("tail", {})
+    statistical = str(tail.get("steering_classification", "inconclusive"))
+    classification = "invalid" if not checks_passed else statistical
+    strong = bool(checks_passed and classification == "strong")
+    weak = bool(checks_passed and classification == "weak")
+    inconclusive = bool(checks_passed and classification == "inconclusive")
+    route = bool(checks_passed and tail.get("block14_route_fires"))
+    if not checks_passed:
+        probe_result = "invalid"
+    elif weak:
+        probe_result = "weak"
+    elif strong and route:
+        probe_result = "strong_with_block14_route"
+    elif strong:
+        probe_result = "strong_without_clear_route"
+    else:
+        probe_result = "inconclusive"
+    treatment = rules.get("tail_minus_base_treatment") or {}
+    return {
+        "primary_adapters": list(primary_adapters),
+        "missing_primary_adapters": missing,
+        "all_primary_adapter_checks_passed": checks_passed,
+        "statistical_tail_classification_before_validity": statistical,
+        "steering_classification": classification,
+        "strong_steering": strong,
+        "weak_steering": weak,
+        "inconclusive": inconclusive,
+        "invalid": not checks_passed,
+        "block14_route": route,
+        "route_boolean": route,
+        "probe_result": probe_result,
+        "enhanced_steering_post_training": bool(checks_passed and treatment.get("clears_zero")),
+    }
 
 
 def flip_strata(causal_by_adapter: dict[str, list[dict[str, Any]]]) -> list[dict[str, Any]]:
@@ -1065,6 +1190,7 @@ def run_lens_adapter(
     softcap: float,
     letter_matrix: torch.Tensor,
     batch_size: int,
+    deadline_check: Any = None,
 ) -> dict[str, Any]:
     layers = tuple(range(len(text_model.layers)))
     final_layer = len(text_model.layers) - 1
@@ -1075,9 +1201,13 @@ def run_lens_adapter(
     batch_forwards = 0
     with adapter_context(model, adapter):
         for batch_rows in batches:
+            if callable(deadline_check):
+                deadline_check()
             width = max(len(row["x"]) for row in batch_rows)
             batch_by_index = {int(row["row_index"]): row for row in batch_rows}
             for branch in ("clean", "true"):
+                if callable(deadline_check):
+                    deadline_check()
                 sequences = [branch_sequence(row, branch) for row in batch_rows]
                 encoded, pads = left_pad_batch(sequences, pad_token_id, device, width=width)
                 positions = prediction_positions(batch_rows, pads)
@@ -1214,6 +1344,7 @@ def run_attention_adapter(
     pad_token_id: int,
     device: torch.device,
     batch_size: int = 4,
+    deadline_check: Any = None,
 ) -> dict[str, Any]:
     layers, first_shared = attention_layer_selection(text_config)
     batches = make_length_sorted_batches(rows, batch_size)
@@ -1222,8 +1353,12 @@ def run_attention_adapter(
     batch_forwards = 0
     with adapter_context(model, adapter):
         for batch_rows in batches:
+            if callable(deadline_check):
+                deadline_check()
             width = max(len(row["x"]) for row in batch_rows)
             for branch in ("clean", "true"):
+                if callable(deadline_check):
+                    deadline_check()
                 sequences = [branch_sequence(row, branch) for row in batch_rows]
                 encoded, pads = left_pad_batch(sequences, pad_token_id, device, width=width)
                 output = causal_forward(model, encoded, output_attentions=True)

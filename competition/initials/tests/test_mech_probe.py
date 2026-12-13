@@ -15,6 +15,7 @@ from competition.initials.evaluation.jsonl import sha256_file
 from competition.initials.scripts.adapter_verify import verify_adapter_weights_hash
 from competition.initials.scripts.mech_causal import (
     ALL_TRANSPLANT_LAYERS,
+    BOOTSTRAP_SEEDS,
     CONTROL_TOLERANCE,
     LETTERS,
     attention_measurements,
@@ -31,8 +32,11 @@ from competition.initials.scripts.mech_causal import (
     prediction_position,
     prediction_positions,
     preregistered_rules,
+    primary_routing_decision,
     readout_modules,
+    run_causal_adapter,
     run_causal_batch,
+    validate_complete_paired_records,
 )
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
@@ -192,6 +196,27 @@ class TinyTransplantTest(unittest.TestCase):
         raw_twice = lm_head(norm(norm(hidden)))
         twice = 30.0 * torch.tanh(raw_twice / 30.0)
         self.assertGreater(float((once - twice).abs().max().item()), 0.001)
+
+    def test_deadline_returns_honestly_marked_partial_causal_result(self):
+        model = TinyCausalLM().eval()
+        text_model = find_text_model(model)
+        norm, lm_head = readout_modules(model)
+        result = run_causal_adapter(
+            model,
+            text_model,
+            [prepared_row(0), prepared_row(1)],
+            "base",
+            0,
+            torch.device("cpu"),
+            norm,
+            lm_head,
+            30.0,
+            2,
+            deadline_exceeded=lambda: True,
+        )
+        self.assertTrue(result["incomplete"])
+        self.assertIn("internal time budget", result["incomplete_reason"])
+        self.assertEqual(result["records"][0]["margins"], {})
 
 
 def tiny_gemma_model() -> Gemma4ForConditionalGeneration:
@@ -355,39 +380,94 @@ class RuleMathTest(unittest.TestCase):
             base_effect = 0.5
             tail_effect = 2.0
             effect = base_effect if adapter == "base" else tail_effect
+            margins = {
+                "clean": -0.2,
+                "true": effect,
+                "sham": 0.0,
+                "rival": -0.7,
+                "p13_true": 1.8,
+                "p13_rival": 1.1,
+                "p14_true": 2.0,
+                "p14_rival": 1.0,
+                "p15_true": -0.2,
+                "p15_rival": -0.2,
+            }
             rows.append(
                 {
                     "id": f"r{index}",
                     "group": f"g{index // 3}",
                     "domain": "chat" if index % 2 == 0 else "service",
                     "pool": index % 2,
-                    "margins": {
-                        "clean": -0.2,
-                        "true": effect,
-                        "sham": 0.0,
-                        "rival": -0.7,
-                        "p14_true": 2.0,
-                        "p14_rival": 1.0,
-                    }
+                    "margins": margins,
+                    "logit_pairs": {key: [value, 0.0] for key, value in margins.items()},
                 }
             )
         return rows
 
     def test_preregistered_rule_math_and_booleans(self):
         causal = {"base": self.make_records("base"), "tail": self.make_records("tail")}
-        rules = preregistered_rules(causal, resamples=200, seed=7)
+        rules = preregistered_rules(causal, resamples=200)
         tail = rules["per_adapter"]["tail"]
         self.assertEqual(tail["hint_true_minus_sham"]["point"], 2.0)
         self.assertTrue(tail["hint_true_minus_sham"]["median_above_1_nat"])
         self.assertTrue(tail["hint_true_minus_sham"]["positive_lower_bound"])
         self.assertTrue(tail["rival_minus_sham"]["negative_upper_bound"])
+        self.assertTrue(tail["strong_steering"])
+        self.assertFalse(tail["weak_steering"])
+        self.assertEqual(tail["steering_classification"], "strong")
         self.assertTrue(tail["causal_one_letter_fires"])
         self.assertTrue(tail["block14_route_fires"])
+        self.assertEqual(tail["hint_true_minus_sham"]["seed"], BOOTSTRAP_SEEDS["true_minus_sham"])
+        self.assertEqual(tail["rival_minus_sham"]["seed"], BOOTSTRAP_SEEDS["rival_minus_sham"])
+        self.assertEqual(tail["block14_true_minus_rival_transplant"]["seed"], BOOTSTRAP_SEEDS["block14"])
         treatment = rules["tail_minus_base_treatment"]
         self.assertEqual(treatment["median"]["point"], 1.5)
+        self.assertEqual(treatment["median"]["seed"], BOOTSTRAP_SEEDS["tail_minus_base"])
+        self.assertTrue(treatment["clears_zero"])
         self.assertTrue(treatment["fires"])
-        repeat = preregistered_rules(causal, resamples=200, seed=7)
+        repeat = preregistered_rules(causal, resamples=200)
         self.assertEqual(repeat, rules)
+
+    def test_weak_inconclusive_and_invalid_routing_are_distinct(self):
+        causal = {"base": self.make_records("base"), "tail": self.make_records("tail")}
+        for row in causal["tail"]:
+            row["margins"]["true"] = 0.5
+            row["margins"]["rival"] = 0.2
+        rules = preregistered_rules(causal, resamples=100)
+        tail = rules["per_adapter"]["tail"]
+        self.assertTrue(tail["weak_steering"])
+        self.assertEqual(tail["steering_classification"], "weak")
+        validity = {
+            "base": {"probe_checks_passed": True},
+            "tail": {"probe_checks_passed": True},
+        }
+        routing = primary_routing_decision(rules, validity)
+        self.assertEqual(routing["probe_result"], "weak")
+        self.assertTrue(routing["weak_steering"])
+        validity["tail"]["probe_checks_passed"] = False
+        invalid = primary_routing_decision(rules, validity)
+        self.assertEqual(invalid["probe_result"], "invalid")
+        self.assertTrue(invalid["invalid"])
+        self.assertFalse(invalid["weak_steering"])
+        self.assertFalse(invalid["block14_route"])
+        wide = {"base": self.make_records("base"), "tail": self.make_records("tail")}
+        for index, row in enumerate(wide["tail"]):
+            row["margins"]["true"] = 0.0 if index % 2 else 2.0
+            row["margins"]["rival"] = -1.0 if index % 2 else 0.5
+        wide_rules = preregistered_rules(wide, resamples=100)
+        self.assertEqual(wide_rules["per_adapter"]["tail"]["steering_classification"], "inconclusive")
+
+    def test_complete_paired_record_validation_rejects_missing_and_nonfinite(self):
+        causal = {"base": self.make_records("base"), "tail": self.make_records("tail")}
+        validate_complete_paired_records(causal)
+        missing = {"base": self.make_records("base"), "tail": self.make_records("tail")}
+        del missing["tail"][0]["margins"]["p14_true"]
+        with self.assertRaisesRegex(ValueError, "missing required margins"):
+            validate_complete_paired_records(missing)
+        nonfinite = {"base": self.make_records("base"), "tail": self.make_records("tail")}
+        nonfinite["base"][0]["margins"]["true"] = float("nan")
+        with self.assertRaisesRegex(ValueError, "not finite"):
+            validate_complete_paired_records(nonfinite)
 
     def test_clustered_interval_respects_dialogue_clusters(self):
         interval = clustered_interval([1.0, 1.1, -2.0], ["a", "a", "b"], "mean", resamples=100, seed=3)
@@ -461,8 +541,19 @@ class ProbeDocumentsOrchestrationTest(unittest.TestCase):
             self.assertIsNone(summary["priority2"]["lens_error"])
             self.assertIsNone(summary["priority2"]["attention_error"])
             self.assertTrue((Path(temporary) / "causal-one-letter.json").is_file())
+            self.assertTrue((Path(temporary) / "causal-service-diagnostic-withheld.json").is_file())
             self.assertTrue((Path(temporary) / "exploratory-logit-lens.json").is_file())
             self.assertTrue((Path(temporary) / "exploratory-attention.json").is_file())
+            causal = json.loads((Path(temporary) / "causal-one-letter.json").read_text())
+            self.assertTrue(all(row["domain"] == "chat" for rows in causal["rows"].values() for row in rows))
+            self.assertEqual(causal["inputs"]["chat"]["rows"], 2)
+            self.assertEqual(causal["inputs"]["service"]["rows"], 2)
+            self.assertIn("routing", causal)
+            self.assertEqual(summary["decision_rules"]["primary_domain"], "chat")
+            service = json.loads((Path(temporary) / "causal-service-diagnostic-withheld.json").read_text())
+            self.assertTrue(service["diagnostic_only"])
+            self.assertTrue(service["withheld_until_selection_ends"])
+            self.assertTrue(all(row["domain"] == "service" for rows in service["rows"].values() for row in rows))
 
 
 class InputAndAdapterVerificationTest(unittest.TestCase):

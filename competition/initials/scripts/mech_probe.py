@@ -30,6 +30,7 @@ from competition.initials.scripts.mech_causal import (
     model_text_config,
     prepare_experiment_rows,
     preregistered_rules,
+    primary_routing_decision,
     readout_modules,
     run_attention_adapter,
     run_causal_adapter,
@@ -37,6 +38,7 @@ from competition.initials.scripts.mech_causal import (
     run_transplant_supplement,
     select_attention_rows,
     validate_causal_document,
+    validate_complete_paired_records,
     validate_probe_summary,
 )
 from competition.initials.scripts.modal_app import image, image_digest, print_identity, repo_commit
@@ -126,10 +128,14 @@ def slim_adapter_result(result: dict[str, Any]) -> dict[str, Any]:
 
 
 def adapter_validity(result: dict[str, Any]) -> dict[str, Any]:
+    localization_valid = bool(result["localization_valid"])
+    readout_parity_passed = bool(result["readout_parity"]["passed"])
     return {
         "controls": result["controls"],
         "readout_parity": result["readout_parity"],
-        "localization_valid": bool(result["localization_valid"]),
+        "localization_valid": localization_valid,
+        "readout_parity_passed": readout_parity_passed,
+        "probe_checks_passed": bool(localization_valid and readout_parity_passed),
         "padding_audit": {
             key: value for key, value in result["padding_audit"].items() if key != "example_forwards"
         },
@@ -175,6 +181,7 @@ def supplement_early_layers_if_cheap(
     supplement_started = time.monotonic()
     supplement_batch_forwards = 0
     supplement_example_forwards = 0
+    incomplete = False
     for adapter in adapter_order:
         result = run_transplant_supplement(
             model,
@@ -185,12 +192,16 @@ def supplement_early_layers_if_cheap(
             pad_token_id,
             device,
             layers=EARLY_TRANSPLANT_LAYERS,
+            deadline_exceeded=lambda: time.monotonic() - started > INTERNAL_TIME_BUDGET_SECONDS,
         )
         causal_results[adapter]["example_forwards"] += int(result["example_forwards"])
         causal_results[adapter]["batch_forwards"] += int(result["batch_forwards"])
         causal_results[adapter]["wall_seconds"] += float(result["wall_seconds"])
         supplement_batch_forwards += int(result["batch_forwards"])
         supplement_example_forwards += int(result["example_forwards"])
+        incomplete = incomplete or bool(result["incomplete"])
+        if result["incomplete"]:
+            break
     return {
         "ran": True,
         "reason": "projected cost fit inside the priority-one budget",
@@ -198,6 +209,7 @@ def supplement_early_layers_if_cheap(
         "actual_supplement_seconds": time.monotonic() - supplement_started,
         "supplement_example_forwards": supplement_example_forwards,
         "supplement_batch_forwards": supplement_batch_forwards,
+        "incomplete": incomplete,
     }
 
 
@@ -210,13 +222,29 @@ def causal_document(
     bootstrap_resamples: int,
     started: float,
 ) -> dict[str, Any]:
-    records_by_adapter = {adapter: causal_results[adapter]["records"] for adapter in adapter_order}
-    rules = preregistered_rules(records_by_adapter, resamples=bootstrap_resamples, seed=42)
+    all_records = {adapter: causal_results[adapter]["records"] for adapter in adapter_order}
+    chat_records = {
+        adapter: [row for row in all_records[adapter] if row["domain"] == "chat"] for adapter in adapter_order
+    }
+    validate_complete_paired_records(chat_records)
+    rules = preregistered_rules(chat_records, resamples=bootstrap_resamples)
     validity = {adapter: adapter_validity(causal_results[adapter]) for adapter in adapter_order}
     for adapter in adapter_order:
-        if not validity[adapter]["localization_valid"]:
-            rules["per_adapter"][adapter]["block14_route_fires"] = False
-            rules["per_adapter"][adapter]["block14_true_minus_rival_transplant"]["voided_by_failed_validity"] = True
+        entry = rules["per_adapter"][adapter]
+        entry["statistical_steering_classification"] = entry["steering_classification"]
+        if not validity[adapter]["probe_checks_passed"]:
+            entry["steering_classification"] = "invalid"
+            entry["causal_one_letter_fires"] = False
+            entry["block14_route_fires"] = False
+            entry["voided_by_failed_validity"] = True
+            entry["block14_true_minus_rival_transplant"]["voided_by_failed_validity"] = True
+    if rules["tail_minus_base_treatment"] is not None and not all(
+        validity[adapter]["probe_checks_passed"] for adapter in ("base", "tail")
+    ):
+        rules["tail_minus_base_treatment"]["fires"] = False
+        rules["tail_minus_base_treatment"]["clears_zero"] = False
+        rules["tail_minus_base_treatment"]["voided_by_failed_validity"] = True
+    routing = primary_routing_decision(rules, validity)
     document = {
         "schema": 2,
         "experiment": "causal one-letter prompt intervention and residual transplant",
@@ -227,11 +255,15 @@ def causal_document(
                 "path": str(CHAT_INPUT),
                 "sha256": CHAT_INPUT_SHA256,
                 "rows": sum(1 for row in rows if row["domain"] == "chat"),
+                "primary": True,
             },
             "service": {
                 "path": str(SERVICE_INPUT),
                 "sha256": SERVICE_INPUT_SHA256,
                 "rows": sum(1 for row in rows if row["domain"] == "service"),
+                "diagnostic_only": True,
+                "withheld_until_selection_ends": True,
+                "results_file": "causal-service-diagnostic-withheld.json",
             },
             "row_contract": "each intervention changes exactly one prompt token and never feeds the competing token",
         },
@@ -268,12 +300,49 @@ def causal_document(
         "optional_adapter": optional_state,
         "early_layer_supplement": supplement,
         "rules": rules,
-        "flips": flip_strata(records_by_adapter),
+        "routing": routing,
+        "flips": flip_strata(chat_records),
         "adapters": adapter_order,
-        "rows": {adapter: records_by_adapter[adapter] for adapter in adapter_order},
+        "rows": {adapter: chat_records[adapter] for adapter in adapter_order},
     }
     validate_causal_document(document)
     return document
+
+
+def service_diagnostic_document(
+    causal_results: dict[str, dict[str, Any]],
+    adapter_order: list[str],
+    started: float,
+) -> dict[str, Any]:
+    service_records = {
+        adapter: [row for row in causal_results[adapter]["records"] if row["domain"] == "service"]
+        for adapter in adapter_order
+    }
+    row_count = len(service_records[adapter_order[0]]) if adapter_order else 0
+    if row_count:
+        validate_complete_paired_records(service_records)
+    return {
+        "schema": 2,
+        "experiment": "withheld diagnostic service rows for the causal one-letter probe",
+        "base_model": BASE_MODEL,
+        "revision": REVISION,
+        "diagnostic_only": True,
+        "withheld_until_selection_ends": True,
+        "selection_use": "forbidden",
+        "runtime": {
+            "wall_seconds": time.monotonic() - started,
+        },
+        "inputs": {
+            "service": {
+                "path": str(SERVICE_INPUT),
+                "sha256": SERVICE_INPUT_SHA256,
+                "rows": row_count,
+            }
+        },
+        "adapters": adapter_order,
+        "flips": flip_strata(service_records) if row_count else [],
+        "rows": service_records,
+    }
 
 
 def write_causal_core_receipts(output_dir: Path, causal_results: dict[str, dict[str, Any]]) -> None:
@@ -290,6 +359,30 @@ def write_causal_core_receipts(output_dir: Path, causal_results: dict[str, dict[
             "padding_audit": {key: value for key, value in slim["padding_audit"].items() if key != "example_forwards"},
         }
     write_json(output_dir / "causal-core-receipts.json", {"schema": 2, "adapters": receipts})
+
+
+def write_causal_partial(output_dir: Path, causal_results: dict[str, dict[str, Any]]) -> None:
+    adapters = {}
+    for adapter, result in causal_results.items():
+        slim = slim_adapter_result(result)
+        adapters[adapter] = {
+            key: value
+            for key, value in slim.items()
+            if key not in {"padding_audit"}
+        }
+        adapters[adapter]["padding_audit"] = {
+            key: value for key, value in slim["padding_audit"].items() if key != "example_forwards"
+        }
+    write_json(
+        output_dir / "causal-partial.json",
+        {
+            "schema": 2,
+            "status": "partial",
+            "routing": "invalid_because_incomplete",
+            "reason": "the internal time budget stopped the causal core before every adapter and row completed",
+            "adapters": adapters,
+        },
+    )
 
 
 def lens_document(
@@ -392,6 +485,10 @@ def probe_documents(
         adapter_order.append("stage3")
 
     causal_results: dict[str, dict[str, Any]] = {}
+
+    def causal_deadline_exceeded() -> bool:
+        return time.monotonic() - started > INTERNAL_TIME_BUDGET_SECONDS
+
     for adapter in adapter_order:
         reject_deadline_passed(started)
         causal_results[adapter] = run_causal_adapter(
@@ -405,8 +502,12 @@ def probe_documents(
             lm_head,
             float(softcap),
             batch_size,
+            deadline_exceeded=causal_deadline_exceeded,
         )
         write_causal_core_receipts(output_dir, causal_results)
+        if causal_results[adapter]["incomplete"]:
+            write_causal_partial(output_dir, causal_results)
+            raise ProbeDeadlineExceeded(causal_results[adapter]["incomplete_reason"])
 
     supplement = supplement_early_layers_if_cheap(
         model,
@@ -428,6 +529,8 @@ def probe_documents(
         started,
     )
     write_json(output_dir / "causal-one-letter.json", causal)
+    service_diagnostic = service_diagnostic_document(causal_results, adapter_order, started)
+    write_json(output_dir / "causal-service-diagnostic-withheld.json", service_diagnostic)
 
     priority2_elapsed = time.monotonic() - started
     priority2 = {
@@ -437,7 +540,10 @@ def probe_documents(
         "priority1_elapsed_seconds": priority2_elapsed,
         "ran": False,
     }
-    artifacts = {"causal": str(output_dir / "causal-one-letter.json")}
+    artifacts = {
+        "causal": str(output_dir / "causal-one-letter.json"),
+        "service_diagnostic_withheld": str(output_dir / "causal-service-diagnostic-withheld.json"),
+    }
     lens = None
     attention = None
     if priority2["eligible"]:
@@ -466,6 +572,7 @@ def probe_documents(
                         float(softcap),
                         letter_matrix,
                         1 if padding_fallback else min(batch_size, LENS_BATCH_SIZE),
+                        deadline_check=lambda: reject_deadline_passed(started),
                     )
                 )
             lens = lens_document(lens_results, len(rows), lens_started)
@@ -502,6 +609,7 @@ def probe_documents(
                             pad_token_id,
                             device,
                             batch_size=1 if padding_fallback else ATTENTION_BATCH_SIZE,
+                            deadline_check=lambda: reject_deadline_passed(started),
                         )
                     )
             finally:
@@ -519,17 +627,17 @@ def probe_documents(
         priority2["reason"] = "priority one did not finish inside the 14-minute gate" if run_priority2 else "disabled"
 
     wall = time.monotonic() - started
+    routing = causal["routing"]
     rule_summary = {
-        "causal_one_letter": {
-            adapter: causal["rules"]["per_adapter"][adapter]["causal_one_letter_fires"] for adapter in adapter_order
-        },
-        "tail_minus_base_treatment_positive": bool(
-            causal["rules"]["tail_minus_base_treatment"]
-            and causal["rules"]["tail_minus_base_treatment"]["fires"]
-        ),
-        "block14_route": {
-            adapter: causal["rules"]["per_adapter"][adapter]["block14_route_fires"] for adapter in adapter_order
-        },
+        "primary_domain": "chat",
+        "probe_result": routing["probe_result"],
+        "strong_steering": routing["strong_steering"],
+        "weak_steering": routing["weak_steering"],
+        "inconclusive": routing["inconclusive"],
+        "invalid": routing["invalid"],
+        "block14_route": routing["block14_route"],
+        "route_boolean": routing["route_boolean"],
+        "enhanced_steering_post_training": routing["enhanced_steering_post_training"],
     }
     summary = {
         "schema": 2,
