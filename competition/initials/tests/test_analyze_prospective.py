@@ -2,6 +2,7 @@ import json
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from competition.initials.evaluation.jsonl import sha256_file, sha256_text, write_json, write_jsonl
 from competition.initials.evaluation.prospective import authorship_rows
@@ -260,6 +261,18 @@ def analyze_with_exposure(artifacts, fresh, output, stage3_texts=None):
     base_exposure_sha256 = {
         stage: sha256_file(files[stage]) for stage in ("parent", "replay", "tail")
     }
+    if not include_candidate:
+        with mock.patch(
+            "competition.initials.scripts.analyze_prospective.verify_analysis_seal_pin",
+            return_value=None,
+        ):
+            return analyze(
+                artifacts,
+                fresh,
+                output,
+                exposure_files=files,
+                base_exposure_sha256=base_exposure_sha256,
+            )
     return analyze(
         artifacts,
         fresh,

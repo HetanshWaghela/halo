@@ -2264,36 +2264,37 @@ class FreshCustomPanelTest(unittest.TestCase):
             root = Path(temporary)
             grid_path = root / "grid.json"
             grid_path.write_text(
-                json.dumps(
-                    {
-                        "schema": 1,
-                        "runs": [
-                            {
-                                "model": str(modal_serve.PINNED_FRESH_ADAPTER),
-                                "panels": ["fresh-main"],
-                                "general": False,
-                            }
-                        ],
-                    }
+                (modal_serve.REPO_ROOT / "competition/initials/evaluation/grids/fresh-prospective-replication-authorship.grid.json").read_text(
+                    encoding="utf-8"
                 ),
                 encoding="utf-8",
             )
             with (
                 mock.patch.object(modal_serve, "verify_fresh_launch_preconditions", return_value={"main": {}}) as verify,
             ):
-                entries, manifest = modal_serve.prepare_grid_launch(grid_path, root)
-            self.assertEqual(["fresh-main"], entries[0]["panels"])
+                entries, manifest = modal_serve.prepare_grid_launch(
+                    grid_path,
+                    root,
+                    no_nominee=True,
+                    fresh_seal_sha256=modal_serve.EXPECTED_FRESH_SEAL_SHA256,
+                )
+            self.assertEqual(["fresh-main", "fresh-authorship"], entries[0]["panels"])
             self.assertEqual({"main": {}}, manifest)
-            verify.assert_called_once_with(root)
+            verify.assert_called_once_with(root, fresh_seal_sha256=modal_serve.EXPECTED_FRESH_SEAL_SHA256)
 
-            def reject(_root):
+            def reject(_root, **_kwargs):
                 raise RuntimeError("seal mismatch")
 
             with (
                 mock.patch.object(modal_serve, "verify_fresh_launch_preconditions", side_effect=reject),
                 self.assertRaisesRegex(RuntimeError, "seal mismatch"),
             ):
-                modal_serve.prepare_grid_launch(grid_path, root)
+                modal_serve.prepare_grid_launch(
+                    grid_path,
+                    root,
+                    no_nominee=True,
+                    fresh_seal_sha256=modal_serve.EXPECTED_FRESH_SEAL_SHA256,
+                )
 
     def test_grid_entrypoint_does_not_spawn_when_fresh_preconditions_reject_the_checkout(self):
         with (

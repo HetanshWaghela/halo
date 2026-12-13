@@ -57,26 +57,34 @@ def load_new_dialogs(path: Path) -> list[dict[str, Any]]:
     return rows
 
 
-def build_files(dialogs_path: Path, output_dir: Path, seed: int) -> dict[str, str]:
-    rows = load_new_dialogs(dialogs_path)
-    random.Random(seed).shuffle(rows)
+def eval_input_rows(
+    rows: list[dict[str, Any]], source: str, split: str, extra_meta_keys: tuple[str, ...] = ("pair",)
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     model_rows = []
     answer_rows = []
     for row in rows:
         prompt = build_prompt(row["history"], row["letters"])
         meta = {
-            "source": "fresh",
+            "source": source,
             "license": "private-input",
             "group": str(row.get("pair") or row["id"]),
-            "split": "fresh",
+            "split": split,
             "letters": row["letters"],
             "noise": "clean",
             "wording": "new",
         }
-        if row.get("pair"):
-            meta["pair"] = row["pair"]
+        for key in extra_meta_keys:
+            if row.get(key):
+                meta[key] = row[key]
         model_rows.append({"id": row["id"], "messages": [{"role": "user", "content": prompt}], "meta": meta})
         answer_rows.append({"id": row["id"], "answer": row["sentence"], "answer_sha256": sha256_text(row["sentence"])})
+    return model_rows, answer_rows
+
+
+def build_files(dialogs_path: Path, output_dir: Path, seed: int) -> dict[str, str]:
+    rows = load_new_dialogs(dialogs_path)
+    random.Random(seed).shuffle(rows)
+    model_rows, answer_rows = eval_input_rows(rows, "fresh", "fresh")
     output_dir.mkdir(parents=True, exist_ok=True)
     model_path = output_dir / "model-input.jsonl"
     answers_path = output_dir / "hidden-answers.jsonl"
