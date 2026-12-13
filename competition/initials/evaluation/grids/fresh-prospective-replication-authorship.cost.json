@@ -12,7 +12,7 @@
     "run bash submission/fresh/seal.sh before any fresh model output exists",
     "run python -m competition.initials.scripts.prepare_prospective_inputs --root . in that checkout",
     "commit submission/fresh/eval so the Modal image carries the exact hashed input and hidden-answer files",
-    "choose the winning training run, then set CANDIDATE_RUN_NAME, CANDIDATE_ADAPTER_PATH, CANDIDATE_ADAPTER_SHA256 and CANDIDATE_ADAPTER_CONFIG_SHA256 before launch; the grid carries exactly one candidate besides the pinned tail",
+    "choose the winning training run, then set CANDIDATE_RUN_NAME, CANDIDATE_ADAPTER_PATH, CANDIDATE_ADAPTER_SHA256 and CANDIDATE_ADAPTER_CONFIG_SHA256 before launch; the grid carries exactly one candidate besides the pinned tail; also set CANDIDATE_DATA_PATH and CANDIDATE_DATA_SHA256 to the nominee stage-3 training JSONL and its byte SHA-256",
     "verify the first grid model path is the pinned adapter path; the job re-verifies the two pinned adapter file hashes and the launch-selected candidate weight and config hashes remotely before loading adapters",
     "the launcher refuses tracked or untracked dirt under competition/initials or submission/fresh before spawn",
     "the job verifies the v3 parent train/replay files and the persisted instruction-tail mixture hashes before fresh generation"
@@ -64,8 +64,8 @@
   },
   "hard_cap_behavior": "The in-job deadline stops before the next grid entry or inside a running entry; completed artifacts, grid-summary.json, grid-stopped.json and billing records are written before the job exits nonzero. The outer Modal function timeout is hard_cap_minutes plus 8 minutes.",
   "no_overwrite": "evaluate_grid creates the run root atomically and refuses to launch evaluation work if /mnt/halo/results/<run-name> already exists.",
-  "launch_line": "cd /Users/Hetansh/halo-comp/research-r10/eval-prep/repo && RUN_NAME=\"r10-fresh-prospective-$(date -u +%Y%m%dT%H%M%SZ)\" && mkdir -p /Users/Hetansh/halo-comp/research-r10/eval-prep/out && /Users/Hetansh/halo-comp/bin/modal_guarded.sh \"/Users/Hetansh/halo-comp/research-r10/eval-prep/out/${RUN_NAME}.log\" run --detach competition/initials/scripts/modal_serve.py --mode grid --grid competition/initials/evaluation/grids/fresh-prospective-replication-authorship.grid.json --run-name \"$RUN_NAME\" --hard-cap-minutes 75 --candidate-run-name \"$CANDIDATE_RUN_NAME\" --candidate-adapter-path \"$CANDIDATE_ADAPTER_PATH\" --candidate-adapter-sha256 \"$CANDIDATE_ADAPTER_SHA256\" --candidate-adapter-config-sha256 \"$CANDIDATE_ADAPTER_CONFIG_SHA256\"",
-  "analysis_line": "python -m competition.initials.scripts.analyze_prospective --run-root <local-copy-of-/mnt/halo/results/RUN_NAME> --fresh-eval-dir submission/fresh/eval --output <analysis-output.json>",
+  "launch_line": "cd /Users/Hetansh/halo-comp/research-r10/eval-prep/repo && RUN_NAME=\"r10-fresh-prospective-$(date -u +%Y%m%dT%H%M%SZ)\" && mkdir -p /Users/Hetansh/halo-comp/research-r10/eval-prep/out && /Users/Hetansh/halo-comp/bin/modal_guarded.sh \"/Users/Hetansh/halo-comp/research-r10/eval-prep/out/${RUN_NAME}.log\" run --detach competition/initials/scripts/modal_serve.py --mode grid --grid competition/initials/evaluation/grids/fresh-prospective-replication-authorship.grid.json --run-name \"$RUN_NAME\" --hard-cap-minutes 75 --candidate-run-name \"$CANDIDATE_RUN_NAME\" --candidate-adapter-path \"$CANDIDATE_ADAPTER_PATH\" --candidate-adapter-sha256 \"$CANDIDATE_ADAPTER_SHA256\" --candidate-adapter-config-sha256 \"$CANDIDATE_ADAPTER_CONFIG_SHA256\" --candidate-data-path \"$CANDIDATE_DATA_PATH\" --candidate-data-sha256 \"$CANDIDATE_DATA_SHA256\"",
+  "analysis_line": "python -m competition.initials.scripts.analyze_prospective --run-root <local-copy-of-/mnt/halo/results/RUN_NAME> --fresh-eval-dir submission/fresh/eval --output <analysis-output.json> --exposure-file parent=<train.jsonl> --exposure-file replay=<general-sd.jsonl> --exposure-file tail=<tail.jsonl> --exposure-file stage3=<nominee-stage3.jsonl>",
   "stop_conditions": [
     "nonzero evaluation command",
     "smoke-gate failure",
@@ -134,7 +134,7 @@
     "run_name": "$CANDIDATE_RUN_NAME",
     "path": "$CANDIDATE_ADAPTER_PATH",
     "adapter_model_sha256": "$CANDIDATE_ADAPTER_SHA256",
-    "verification": "the remote job rejects path traversal, resolves symlinks before the /mnt/halo containment check, checks existence, LoRA rank and the exact adapter_config.json and adapter_model.safetensors SHA-256 values before loading adapters or opening any fresh row, rejects a resolved-path or weight-hash alias of the pinned tail, and binds the checkpoint parent run directory to the candidate run name unless --candidate-standin is explicitly supplied for a copied stand-in",
+    "verification": "the remote job rejects path traversal, resolves symlinks before the /mnt/halo containment check, checks existence, LoRA rank and the exact adapter_config.json and adapter_model.safetensors SHA-256 values before loading adapters or opening any fresh row, rejects a resolved-path or weight-hash alias of the pinned tail, and binds the checkpoint parent run directory to the candidate run name unless --candidate-standin is explicitly supplied for a copied stand-in; the remote job also verifies the nominee stage-3 training-data file hash before fresh generation",
     "adapter_config_sha256": "$CANDIDATE_ADAPTER_CONFIG_SHA256"
   },
   "candidate_inputs": {
@@ -157,6 +157,16 @@
       "shell_variable": "CANDIDATE_ADAPTER_CONFIG_SHA256",
       "required": true,
       "meaning": "SHA-256 of adapter_config.json in the candidate checkpoint directory"
+    },
+    "candidate_data_path": {
+      "shell_variable": "CANDIDATE_DATA_PATH",
+      "required": true,
+      "meaning": "nominee stage-3 training JSONL under /mnt/halo whose byte hash is bound into the fresh run and later exposure analysis"
+    },
+    "candidate_data_sha256": {
+      "shell_variable": "CANDIDATE_DATA_SHA256",
+      "required": true,
+      "meaning": "SHA-256 of the nominee stage-3 training JSONL; uppercase input is normalized to lowercase"
     },
     "candidate_standin": {
       "required": false,

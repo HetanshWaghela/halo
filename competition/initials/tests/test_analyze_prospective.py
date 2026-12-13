@@ -5,7 +5,7 @@ from pathlib import Path
 
 from competition.initials.evaluation.jsonl import sha256_file, write_json, write_jsonl
 from competition.initials.evaluation.prospective import authorship_rows
-from competition.initials.scripts.analyze_prospective import BASE_MODEL, SEEDS, analyze
+from competition.initials.scripts.analyze_prospective import BASE_MODEL, SEEDS, analyze, build_exposure_report
 
 TRAINED_TAG = "friday-instruction-tail-checkpoint-1024"
 CANDIDATE_TAG = "r10-stage3-ce-v1-checkpoint-1024"
@@ -143,6 +143,64 @@ def write_smoke_outputs(root):
     )
 
 
+def write_exposure_training_rows(path, texts):
+    rows = []
+    for index, text in enumerate(texts):
+        rows.append(
+            {
+                "id": f"{path.stem}-{index}",
+                "messages": [
+                    {"role": "user", "content": "Write a sentence."},
+                    {"role": "assistant", "content": text},
+                ],
+                "meta": {},
+            }
+        )
+    write_jsonl(path, rows)
+
+
+def write_exposure_fixture(root, include_stage3=True, stage3_texts=None):
+    exposure = root / "exposure"
+    exposure.mkdir(parents=True, exist_ok=True)
+    texts = {
+        "parent": ["parent training sentence"],
+        "replay": ["replay training sentence"],
+        "tail": ["hello there friend"],
+    }
+    if include_stage3:
+        texts["stage3"] = list(stage3_texts or ["stage three training sentence"])
+    files = {}
+    for stage, values in texts.items():
+        path = exposure / f"{stage}.jsonl"
+        write_exposure_training_rows(path, values)
+        files[stage] = path
+    return files
+
+
+def analyze_with_exposure(artifacts, fresh, output, stage3_texts=None):
+    grid_path = artifacts / "grid-summary.json"
+    include_candidate = False
+    if grid_path.is_file():
+        grid = json.loads(grid_path.read_text(encoding="utf-8"))
+        include_candidate = "candidate" in (grid.get("adapter_pin") or {})
+    files = write_exposure_fixture(artifacts.parent, include_stage3=include_candidate, stage3_texts=stage3_texts)
+    if include_candidate:
+        candidate_sha256 = sha256_file(files["stage3"])
+        pin = grid["adapter_pin"]["candidate"]
+        pin["training_data"] = {"path": str(files["stage3"]), "sha256": candidate_sha256}
+        write_json(grid_path, grid)
+    base_exposure_sha256 = {
+        stage: sha256_file(files[stage]) for stage in ("parent", "replay", "tail")
+    }
+    return analyze(
+        artifacts,
+        fresh,
+        output,
+        exposure_files=files,
+        base_exposure_sha256=base_exposure_sha256,
+    )
+
+
 def write_grid_summary(root, include_candidate=True):
     tail_path = Path(TAIL_ADAPTER_PATH)
     adapter_pin = {
@@ -185,7 +243,7 @@ def write_analysis_fixture(root: Path, include_candidate=True):
     write_jsonl(fresh / "main" / "model-input.jsonl", [{"id": "main-row", "messages": []}, {"id": "generic-row", "messages": []}])
     write_jsonl(
         fresh / "main" / "hidden-answers.jsonl",
-        [{"id": "main-row", "answer": "hello there"}, {"id": "generic-row", "answer": "hello there"}],
+        [{"id": "main-row", "answer": "hello there"}, {"id": "generic-row", "answer": "hello there friend"}],
     )
     pair = {
         "pair": "p1",
@@ -242,7 +300,7 @@ def write_analysis_fixture(root: Path, include_candidate=True):
                         "hello there",
                         first_text="wrong words" if system == "candidate" else None,
                     ),
-                    scored_item("generic-row", "h t", "hello there", first_text="wrong words", near_duplicate=True),
+                    scored_item("generic-row", "h t f", "hello there friend", first_text="wrong words", near_duplicate=True),
                 ],
                 model,
                 prompt,
@@ -293,7 +351,7 @@ class AnalyzeProspectiveTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             artifacts, fresh = write_analysis_fixture(root)
-            output = analyze(artifacts, fresh, root / "analysis.json")
+            output = analyze_with_exposure(artifacts, fresh, root / "analysis.json")
             self.assertEqual(
                 {"tail", "candidate", "four-shot-base", "constrained-base"}, set(output["replication"]["systems"])
             )
@@ -325,6 +383,15 @@ class AnalyzeProspectiveTest(unittest.TestCase):
             self.assertEqual({"tail", "candidate", "four-shot-base"}, {row["system"] for row in output["authorship_teacher_forced"]})
             self.assertEqual(3, len(output["authorship_teacher_forced"]))
             self.assertTrue((root / "analysis.json").is_file())
+            exposure = output["training_exposure"]
+            self.assertEqual(["parent", "replay", "tail", "stage3"], [row["stage"] for row in exposure["files"]])
+            main_exposure = exposure["panels"]["fresh-main"]
+            self.assertEqual(2, main_exposure["union"]["rows"])
+            self.assertEqual(1, main_exposure["union"]["exact_match_rows"])
+            self.assertEqual(["generic-row"], main_exposure["stages"]["tail"]["exact_match_row_ids"])
+            self.assertEqual(1, main_exposure["union"]["strict_rows"])
+            self.assertEqual(0, main_exposure["stages"]["stage3"]["exact_match_rows"])
+            self.assertIn("no fresh rows are dropped", exposure["method"])
 
     def test_analysis_rejects_a_run_summary_hash_that_differs_from_the_manifest(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -335,7 +402,7 @@ class AnalyzeProspectiveTest(unittest.TestCase):
             summary["input"]["sha256"] = "0" * 64
             summary_path.write_text(json.dumps(summary), encoding="utf-8")
             with self.assertRaisesRegex(ValueError, "do not match the eval manifest"):
-                analyze(artifacts, fresh, root / "analysis.json")
+                analyze_with_exposure(artifacts, fresh, root / "analysis.json")
             document = json.loads((root / "analysis.json").read_text(encoding="utf-8"))
             self.assertFalse(document["manifest_hashes_match"])
             self.assertTrue(document["manifest_hash_problems"])
@@ -344,7 +411,7 @@ class AnalyzeProspectiveTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             artifacts, fresh = write_analysis_fixture(root, include_candidate=False)
-            output = analyze(artifacts, fresh, root / "analysis.json")
+            output = analyze_with_exposure(artifacts, fresh, root / "analysis.json")
             self.assertFalse(output["candidate_present"])
             self.assertFalse(output["replication"]["candidate_present"])
             self.assertFalse(output["authorship_generation"]["candidate_present"])
@@ -368,7 +435,7 @@ class AnalyzeProspectiveTest(unittest.TestCase):
                 if summary.get("model") == CANDIDATE_TAG and int(summary.get("seed")) == 42:
                     path.unlink()
             with self.assertRaisesRegex(ValueError, "missing fresh-authorship scored runs"):
-                analyze(artifacts, fresh, root / "analysis.json")
+                analyze_with_exposure(artifacts, fresh, root / "analysis.json")
 
 
     def test_a_candidate_pin_without_candidate_rows_is_not_relabeled_tail_only(self):
@@ -382,7 +449,7 @@ class AnalyzeProspectiveTest(unittest.TestCase):
                 if summary.get("model") == CANDIDATE_TAG:
                     path.unlink()
             with self.assertRaisesRegex(ValueError, "missing fresh-main scored runs"):
-                analyze(artifacts, fresh, root / "analysis.json")
+                analyze_with_exposure(artifacts, fresh, root / "analysis.json")
 
     def test_model_string_is_display_only_when_the_candidate_fingerprint_is_correct(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -393,7 +460,7 @@ class AnalyzeProspectiveTest(unittest.TestCase):
                 summary["model"] = TRAINED_TAG
 
             rewrite_non_smoke_summaries(artifacts, CANDIDATE_TAG, use_tail_tag)
-            output = analyze(artifacts, fresh, root / "analysis.json")
+            output = analyze_with_exposure(artifacts, fresh, root / "analysis.json")
             self.assertIn("candidate", output["replication"]["systems"])
             candidate_artifact = next(row for row in output["replication"]["artifacts"] if row["system"] == "candidate")
             self.assertEqual(TRAINED_TAG, candidate_artifact["model"])
@@ -403,7 +470,7 @@ class AnalyzeProspectiveTest(unittest.TestCase):
                 summary["model"] = BASE_MODEL
 
             rewrite_non_smoke_summaries(artifacts, TRAINED_TAG, use_base_tag)
-            output = analyze(artifacts, fresh, root / "analysis.json")
+            output = analyze_with_exposure(artifacts, fresh, root / "analysis.json")
             candidate_artifact = next(row for row in output["replication"]["artifacts"] if row["system"] == "candidate")
             self.assertEqual(BASE_MODEL, candidate_artifact["model"])
             self.assertEqual(CANDIDATE_ADAPTER_WEIGHT_SHA256, candidate_artifact["adapter"]["weight_sha256"])
@@ -418,7 +485,7 @@ class AnalyzeProspectiveTest(unittest.TestCase):
 
             rewrite_non_smoke_summaries(artifacts, CANDIDATE_TAG, use_tail_fingerprint)
             with self.assertRaisesRegex(ValueError, "duplicate scored run"):
-                analyze(artifacts, fresh, root / "analysis.json")
+                analyze_with_exposure(artifacts, fresh, root / "analysis.json")
 
     def test_unknown_trained_adapter_weight_sha_is_refused(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -430,7 +497,7 @@ class AnalyzeProspectiveTest(unittest.TestCase):
 
             rewrite_non_smoke_summaries(artifacts, CANDIDATE_TAG, use_unknown_weight)
             with self.assertRaisesRegex(ValueError, "unknown trained adapter fingerprint"):
-                analyze(artifacts, fresh, root / "analysis.json")
+                analyze_with_exposure(artifacts, fresh, root / "analysis.json")
 
     def test_candidate_config_sha_must_match_the_launch_pin(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -442,7 +509,7 @@ class AnalyzeProspectiveTest(unittest.TestCase):
 
             rewrite_non_smoke_summaries(artifacts, CANDIDATE_TAG, use_wrong_config)
             with self.assertRaisesRegex(ValueError, "unknown trained adapter fingerprint"):
-                analyze(artifacts, fresh, root / "analysis.json")
+                analyze_with_exposure(artifacts, fresh, root / "analysis.json")
 
     def test_trained_adapter_without_a_fingerprint_is_refused(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -454,7 +521,7 @@ class AnalyzeProspectiveTest(unittest.TestCase):
 
             rewrite_non_smoke_summaries(artifacts, TRAINED_TAG, remove_fingerprint)
             with self.assertRaisesRegex(ValueError, "missing an adapter fingerprint"):
-                analyze(artifacts, fresh, root / "analysis.json")
+                analyze_with_exposure(artifacts, fresh, root / "analysis.json")
 
     def test_a_candidate_identical_to_the_tail_is_refused(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -465,7 +532,143 @@ class AnalyzeProspectiveTest(unittest.TestCase):
             grid["adapter_pin"]["candidate"]["files"]["adapter_model.safetensors"]["sha256"] = TAIL_ADAPTER_WEIGHT_SHA256
             grid_path.write_text(json.dumps(grid), encoding="utf-8")
             with self.assertRaisesRegex(ValueError, "identical to the tail"):
-                analyze(artifacts, fresh, root / "analysis.json")
+                analyze_with_exposure(artifacts, fresh, root / "analysis.json")
+
+    def test_stage3_exact_and_near_matches_change_union_exposure(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            rows = [
+                {"id": "exact-row", "target": "stage three exact sentence"},
+                {"id": "near-row", "target": "one two three four five"},
+                {"id": "clean-row", "target": "clean unrelated reply text"},
+            ]
+            base_texts = {
+                "parent": ["parent alpha training sentence"],
+                "replay": ["replay beta training sentence"],
+                "tail": [
+                    "parent alpha training sentence",
+                    "replay beta training sentence",
+                    "tail gamma training sentence",
+                ],
+            }
+            files = {}
+            for stage, texts in base_texts.items():
+                path = root / f"{stage}.jsonl"
+                write_exposure_training_rows(path, texts)
+                files[stage] = path
+            baseline = build_exposure_report(rows, rows, files)
+            baseline_main = baseline["panels"]["fresh-main"]
+            for key in ("exact_match_rows", "near_duplicate_rows", "near_nonexact_rows", "strict_rows"):
+                self.assertEqual(baseline_main["stages"]["tail"][key], baseline_main["union"][key])
+            self.assertEqual(0, baseline_main["union"]["exact_match_rows"])
+            self.assertEqual(0, baseline_main["union"]["near_duplicate_rows"])
+            self.assertEqual(3, baseline_main["union"]["strict_rows"])
+
+            stage3 = root / "stage3.jsonl"
+            write_exposure_training_rows(
+                stage3,
+                ["stage three exact sentence", "one two three four five six"],
+            )
+            exposed = build_exposure_report(rows, rows, {**files, "stage3": stage3})
+            exposed_main = exposed["panels"]["fresh-main"]
+            self.assertEqual(1, exposed_main["union"]["exact_match_rows"])
+            self.assertEqual(1, exposed_main["union"]["near_nonexact_rows"])
+            self.assertEqual(2, exposed_main["union"]["near_duplicate_rows"])
+            self.assertEqual(1, exposed_main["union"]["strict_rows"])
+            self.assertEqual(["exact-row"], exposed_main["stages"]["stage3"]["exact_match_row_ids"])
+            self.assertEqual(["exact-row", "near-row"], exposed_main["stages"]["stage3"]["near_duplicate_row_ids"])
+
+    def test_stage3_exposure_relabels_scored_rows_without_dropping_any(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            artifacts, fresh = write_analysis_fixture(root)
+            output = analyze_with_exposure(
+                artifacts, fresh, root / "analysis.json", stage3_texts=["hello there"]
+            )
+            exposure = output["training_exposure"]["panels"]["fresh-main"]
+            self.assertEqual(["main-row"], exposure["stages"]["stage3"]["exact_match_row_ids"])
+            self.assertEqual(2, exposure["union"]["exact_match_rows"])
+            self.assertEqual(0, exposure["union"]["strict_rows"])
+            strict_tail = output["replication"]["subsets"]["strict_unseen_wording"]["systems"]["tail"]
+            self.assertEqual({"42": 0, "17": 0, "73": 0}, strict_tail["items_by_seed"])
+            self.assertFalse(strict_tail["valid"])
+            self.assertIn("exposure invalidates", strict_tail["invalid_reason"])
+            all_tail = output["replication"]["subsets"]["all_rows"]["systems"]["tail"]
+            self.assertEqual({"42": 2, "17": 2, "73": 2}, all_tail["items_by_seed"])
+            comparison = output["replication"]["subsets"]["strict_unseen_wording"]["comparisons"][
+                "tail_first_raw_minus_four-shot-base_pool_valid"
+            ]
+            self.assertFalse(comparison["valid"])
+            self.assertIn("exposure invalidates", comparison["reason"])
+
+    def test_candidate_stage3_data_sha_is_verified(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            artifacts, fresh = write_analysis_fixture(root)
+            files = write_exposure_fixture(root)
+            base_exposure_sha256 = {
+                stage: sha256_file(files[stage]) for stage in ("parent", "replay", "tail")
+            }
+            with self.assertRaisesRegex(ValueError, "stage-3 exposure data hash mismatch"):
+                analyze(
+                    artifacts,
+                    fresh,
+                    root / "analysis.json",
+                    exposure_files=files,
+                    candidate_data_sha256="0" * 64,
+                    base_exposure_sha256=base_exposure_sha256,
+                )
+            wrong_base = dict(base_exposure_sha256, parent="0" * 64)
+            with self.assertRaisesRegex(ValueError, "parent training exposure hash mismatch"):
+                analyze(
+                    artifacts,
+                    fresh,
+                    root / "analysis.json",
+                    exposure_files=files,
+                    base_exposure_sha256=wrong_base,
+                )
+            files_without_stage3 = dict(files)
+            files_without_stage3.pop("stage3")
+            with self.assertRaisesRegex(ValueError, "requires the nominee stage3 exposure file"):
+                analyze(
+                    artifacts,
+                    fresh,
+                    root / "analysis.json",
+                    exposure_files=files_without_stage3,
+                    candidate_data_sha256="0" * 64,
+                    base_exposure_sha256=base_exposure_sha256,
+                )
+            grid_path = artifacts / "grid-summary.json"
+            grid = json.loads(grid_path.read_text(encoding="utf-8"))
+            correct_sha256 = sha256_file(files["stage3"])
+            grid["adapter_pin"]["candidate"]["training_data"] = {
+                "path": str(files["stage3"]),
+                "sha256": correct_sha256,
+            }
+            write_json(grid_path, grid)
+            with self.assertRaisesRegex(ValueError, "differs between the candidate binding"):
+                analyze(
+                    artifacts,
+                    fresh,
+                    root / "analysis.json",
+                    exposure_files=files,
+                    candidate_data_sha256="0" * 64,
+                    base_exposure_sha256=base_exposure_sha256,
+                )
+
+    def test_a_scored_run_that_drops_a_fresh_row_is_refused(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            artifacts, fresh = write_analysis_fixture(root)
+            victim = next(
+                path
+                for path in artifacts.rglob("scored-items.jsonl")
+                if "smoke" not in path.parts and path.parent.name == "fresh-main"
+            )
+            rows = [json.loads(line) for line in victim.read_text(encoding="utf-8").splitlines() if line]
+            write_jsonl(victim, rows[:1])
+            with self.assertRaisesRegex(ValueError, "without drops"):
+                analyze_with_exposure(artifacts, fresh, root / "analysis.json")
 
 
 if __name__ == "__main__":

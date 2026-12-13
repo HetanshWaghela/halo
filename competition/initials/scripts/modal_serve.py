@@ -27,6 +27,7 @@ REPO_ROOT = _HERE.parents[3] if len(_HERE.parents) > 3 else Path("/workspace")
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
+from competition.initials.data.contamination import PINNED_ROUND10_TRAINING_STAGE_SHA256  # noqa: E402
 from competition.initials.evaluation._compat import build_prompt, letters_for  # noqa: E402
 from competition.initials.evaluation.beam_runtime import (  # noqa: E402
     BeamOptions,
@@ -169,9 +170,9 @@ REQUIRED_FRESH_FIX_COMMIT = "9113e4a1e940f32e6ac7edb14ddae56952cec423"
 FRESH_LAUNCH_CLEAN_PATHS = ("competition/initials", "submission/fresh")
 PINNED_FRESH_TAIL_FILE = Path("/mnt/halo/instruction-tail/friday-instruction-tail/tail.jsonl")
 PINNED_FRESH_TRAINING_EXPOSURE_SHA256 = {
-    "train.jsonl": "58db44304b5758eddb76caff94508bac88ba1c521ab8b00b39b0f230985f7438",
-    "general-sd.jsonl": "af40d15af19bb5617cd05d499eabdfa25990bdae9564b2520d4631c2eaab1232",
-    "tail.jsonl": "cf82ed9b80b9c53e9235dd9b55013e2e0b133e19e1d5d29890488bc57cc7bf73",
+    "train.jsonl": PINNED_ROUND10_TRAINING_STAGE_SHA256["parent"],
+    "general-sd.jsonl": PINNED_ROUND10_TRAINING_STAGE_SHA256["replay"],
+    "tail.jsonl": PINNED_ROUND10_TRAINING_STAGE_SHA256["tail"],
 }
 FRESH_SMOKE_MIN_VALID_DRAWS = 32
 H100_HOURLY_COST_USD = 4.29
@@ -848,6 +849,8 @@ def adapter_identity_for_spec(spec: dict[str, Any]) -> dict[str, Any] | None:
             raise ValueError(f"candidate adapter hash mismatch before generation for {adapter}")
         if identity["config_sha256"] != expected_config:
             raise ValueError(f"candidate adapter config hash mismatch before generation for {adapter}")
+        if isinstance(candidate.get("training_data"), dict):
+            identity["training_data"] = dict(candidate["training_data"])
     return identity
 
 
@@ -910,11 +913,16 @@ def candidate_adapter_input(
     adapter_sha256: str,
     adapter_config_sha256: str,
     standin: bool = False,
+    data_path: str = "",
+    data_sha256: str = "",
 ) -> dict[str, Any] | None:
     supplied = [bool(run_name), bool(adapter_path), bool(adapter_sha256), bool(adapter_config_sha256)]
+    data_supplied = [bool(data_path), bool(data_sha256)]
     if not any(supplied):
         if standin:
             raise ValueError("--candidate-standin requires the candidate adapter inputs")
+        if any(data_supplied):
+            raise ValueError("--candidate-data-path and --candidate-data-sha256 require the candidate adapter inputs")
         return None
     if not all(supplied):
         raise ValueError(
@@ -926,13 +934,25 @@ def candidate_adapter_input(
     if not re.fullmatch(r"[0-9a-fA-F]{64}", adapter_config_sha256):
         raise ValueError("--candidate-adapter-config-sha256 must be 64 hexadecimal characters")
     cleaned_run_name = clean_name(run_name, "candidate run name")
+    training_data = None
+    if any(data_supplied):
+        if not all(data_supplied):
+            raise ValueError("--candidate-data-path and --candidate-data-sha256 must be supplied together")
+        if not re.fullmatch(r"[0-9a-fA-F]{64}", data_sha256):
+            raise ValueError("--candidate-data-sha256 must be 64 hexadecimal characters")
+        resolved_data = volume_path(data_path)
+        training_data = {
+            "path": str(resolved_data),
+            "supplied_path": data_path,
+            "sha256": data_sha256.lower(),
+        }
     resolved = volume_path(adapter_path)
     if adapter_sha256.lower() == PINNED_FRESH_ADAPTER_SHA256["adapter_model.safetensors"]:
         raise ValueError("candidate adapter must not be identical to the pinned tail adapter")
     if resolved == PINNED_FRESH_ADAPTER.resolve():
         raise ValueError("candidate adapter path must not resolve to the pinned tail adapter")
     binding = candidate_run_name_binding(resolved, cleaned_run_name, standin)
-    return {
+    identity = {
         "run_name": cleaned_run_name,
         "adapter_path": str(resolved),
         "supplied_adapter_path": adapter_path,
@@ -942,6 +962,9 @@ def candidate_adapter_input(
         "candidate_standin": bool(standin),
         "run_name_binding": dict(binding),
     }
+    if training_data is not None:
+        identity["training_data"] = training_data
+    return identity
 
 
 def bind_candidate_adapter(
@@ -1006,12 +1029,28 @@ def verify_candidate_adapter_file(entries: list[dict[str, Any]]) -> dict[str, An
         raise ValueError("candidate adapter must not be identical to the pinned tail adapter")
     if actual != identity["adapter_sha256"]:
         raise ValueError(f"candidate adapter hash mismatch for {weights}")
+    training_data = candidate_training_data_binding(identity, "candidate adapter verification", required=False)
+    training_data_pin = None
+    if training_data is not None:
+        data_path = volume_path(training_data["path"])
+        if not data_path.is_file():
+            raise FileNotFoundError(f"candidate stage-3 training data file is missing: {data_path}")
+        data_sha256 = sha256_file(data_path)
+        if data_sha256 != training_data["sha256"]:
+            raise ValueError(f"candidate stage-3 training data hash mismatch for {data_path}")
+        training_data_pin = {
+            "path": str(data_path),
+            "supplied_path": training_data["supplied_path"],
+            "sha256": data_sha256,
+        }
     for entry in entries:
         if "candidate_identity" in entry:
             entry["model"] = str(adapter)
             entry["candidate_identity"]["adapter_path"] = str(adapter)
             entry["candidate_identity"]["resolved_adapter_path"] = str(adapter)
-    return {
+            if training_data_pin is not None:
+                entry["candidate_identity"]["training_data"] = dict(training_data_pin)
+    result = {
         "run_name": identity["run_name"],
         "path": str(adapter),
         "supplied_path": str(identity.get("supplied_adapter_path") or identity["adapter_path"]),
@@ -1023,6 +1062,9 @@ def verify_candidate_adapter_file(entries: list[dict[str, Any]]) -> dict[str, An
             "adapter_model.safetensors": {"path": str(weights), "sha256": actual},
         },
     }
+    if training_data_pin is not None:
+        result["training_data"] = training_data_pin
+    return result
 
 
 def supported_lora_rank(rank: int) -> int:
@@ -1581,6 +1623,27 @@ def grid_has_fresh_panels(entries: list[dict[str, Any]]) -> bool:
     return any(panel in CUSTOM_PANEL_INPUTS for entry in entries for panel in entry.get("panels", []))
 
 
+def candidate_training_data_binding(
+    identity: dict[str, Any], context: str, *, required: bool
+) -> dict[str, str] | None:
+    data = identity.get("training_data")
+    if data is None:
+        if required:
+            raise ValueError(f"{context} requires candidate stage-3 training data path and SHA-256")
+        return None
+    if not isinstance(data, dict):
+        raise ValueError(f"{context} candidate training data binding must be an object")
+    data_path = str(data.get("path") or "")
+    data_sha256 = str(data.get("sha256") or "").lower()
+    if not data_path or not re.fullmatch(r"[0-9a-f]{64}", data_sha256):
+        raise ValueError(f"{context} candidate training data binding needs a path and 64-character SHA-256")
+    return {
+        "path": data_path,
+        "supplied_path": str(data.get("supplied_path") or data_path),
+        "sha256": data_sha256,
+    }
+
+
 def validate_fresh_adapter_pin(entries: list[dict[str, Any]]) -> None:
     if not grid_has_fresh_panels(entries):
         return
@@ -1598,6 +1661,10 @@ def validate_fresh_adapter_pin(entries: list[dict[str, Any]]) -> None:
             "fresh evaluation may carry at most the pinned tail and one candidate adapter; "
             f"got {', '.join(adapter_models)}"
         )
+    for entry in entries:
+        identity = entry.get("candidate_identity")
+        if isinstance(identity, dict) and any(panel in CUSTOM_PANEL_INPUTS for panel in entry.get("panels", [])):
+            candidate_training_data_binding(identity, "fresh candidate evaluation", required=True)
 
 
 def verify_pinned_fresh_adapter_files() -> dict[str, Any]:
@@ -1776,10 +1843,22 @@ def verify_fresh_runtime_inputs(fresh_manifest: dict[str, Any] | None) -> dict[s
     return verified
 
 
-def verify_fresh_postsmoke_preflight(fresh_manifest: dict[str, Any] | None, processed_dir: Path) -> dict[str, Any]:
+def verify_fresh_postsmoke_preflight(
+    fresh_manifest: dict[str, Any] | None, processed_dir: Path, candidate_pin: dict[str, Any] | None = None
+) -> dict[str, Any]:
     verified = verify_fresh_runtime_inputs(fresh_manifest)
     exposure = pinned_fresh_training_file_selection(processed_dir)
-    verified["training_exposure"] = exposure["verified"]
+    exposure_verified = list(exposure["verified"])
+    if candidate_pin is not None and isinstance(candidate_pin.get("training_data"), dict):
+        training_data = candidate_pin["training_data"]
+        exposure_verified.append(
+            {
+                "stage": "stage3",
+                "path": str(training_data["path"]),
+                "sha256": str(training_data["sha256"]),
+            }
+        )
+    verified["training_exposure"] = exposure_verified
     return verified
 
 
@@ -2233,7 +2312,22 @@ def evaluation_training_selection(
     if any(panel in CUSTOM_PANEL_INPUTS for panel in panels):
         if data_version != "v3":
             raise ValueError(f"fresh evaluation requires v3 training exposure, got data version {data_version}")
-        return pinned_fresh_training_file_selection(processed_dir)
+        selection = pinned_fresh_training_file_selection(processed_dir)
+        identity = spec.get("candidate_identity")
+        if isinstance(identity, dict):
+            training_data = candidate_training_data_binding(identity, "candidate fresh exposure", required=True)
+            assert training_data is not None
+            data_path = volume_path(training_data["path"])
+            if not data_path.is_file():
+                raise FileNotFoundError(f"candidate stage-3 exposure file is missing: {data_path}")
+            data_sha256 = sha256_file(data_path)
+            if data_sha256 != training_data["sha256"]:
+                raise ValueError(f"candidate stage-3 exposure hash mismatch for {data_path}")
+            if data_path not in selection["files"]:
+                selection["files"].append(data_path)
+            selection["verified"].append({"stage": "stage3", "path": str(data_path), "sha256": data_sha256})
+            selection["candidate_stage3_data"] = {"path": str(data_path), "sha256": data_sha256}
+        return selection
     return training_file_selection(spec, processed_dir)
 
 
@@ -3923,7 +4017,7 @@ def evaluate_grid(
                             preflight_stage = "fresh_input_preflight"
                             if "v3" not in processed_dirs:
                                 raise ValueError("fresh evaluation requires v3 processed data")
-                            preflight = verify_fresh_postsmoke_preflight(fresh_manifest, processed_dirs["v3"])
+                            preflight = verify_fresh_postsmoke_preflight(fresh_manifest, processed_dirs["v3"], candidate_pin)
                             write_json(grid_root / "fresh-input-preflight.json", preflight)
                     except EvaluationDeadlineExceeded:
                         raise
@@ -4533,6 +4627,8 @@ def main(
     candidate_adapter_sha256: str = "",
     candidate_adapter_config_sha256: str = "",
     candidate_standin: bool = False,
+    candidate_data_path: str = "",
+    candidate_data_sha256: str = "",
 ) -> None:
     commit = repo_commit()
     digest = image_digest()
@@ -4542,6 +4638,8 @@ def main(
         candidate_adapter_sha256,
         candidate_adapter_config_sha256,
         standin=candidate_standin,
+        data_path=candidate_data_path,
+        data_sha256=candidate_data_sha256,
     )
     if mode == "preflight":
         raise SystemExit(preflight_serve.remote(recipe, commit, digest))

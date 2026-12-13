@@ -28,6 +28,11 @@ FRESH_CANDIDATE_INPUT = {
     "adapter_sha256": "b" * 64,
     "adapter_config_sha256": "c" * 64,
     "candidate_standin": False,
+    "training_data": {
+        "path": "/mnt/halo/stage3-data/proposed.jsonl",
+        "supplied_path": "stage3-data/proposed.jsonl",
+        "sha256": "d" * 64,
+    },
     "run_name_binding": {
         "mechanism": "checkpoint_parent_run_directory",
         "checkpoint_parent_run_name": "r10-winning-arm-v1",
@@ -1069,6 +1074,61 @@ class ModalServeTest(unittest.TestCase):
                 tail.write_bytes(b'{"kind":"substituted"}\n')
                 with self.assertRaisesRegex(ValueError, "training exposure hash mismatch"):
                     modal_serve.pinned_fresh_training_file_selection(processed)
+
+    def test_candidate_fresh_exposure_adds_the_verified_stage3_file(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            processed = root / "processed-v3"
+            processed.mkdir()
+            tail = root / "tail.jsonl"
+            payloads = {
+                processed / "train.jsonl": b'{"kind":"train"}\n',
+                processed / "general-sd.jsonl": b'{"kind":"replay"}\n',
+                tail: b'{"kind":"tail"}\n',
+            }
+            for path, payload in payloads.items():
+                path.write_bytes(payload)
+            expected = {path.name: sha256_file(path) for path in payloads}
+            volume = root / "volume"
+            stage3 = volume / "stage3-data" / "proposed.jsonl"
+            stage3.parent.mkdir(parents=True)
+            stage3.write_bytes(b'{"kind":"stage3"}\n')
+            stage3_digest = sha256_file(stage3)
+            spec = {
+                "candidate_identity": {
+                    "training_data": {
+                        "path": "stage3-data/proposed.jsonl",
+                        "supplied_path": "stage3-data/proposed.jsonl",
+                        "sha256": stage3_digest,
+                    }
+                }
+            }
+            with (
+                mock.patch.object(modal_serve, "VOLUME_ROOT", volume),
+                mock.patch.object(modal_serve, "PINNED_FRESH_TAIL_FILE", tail),
+                mock.patch.object(modal_serve, "PINNED_FRESH_TRAINING_EXPOSURE_SHA256", expected),
+            ):
+                selection = modal_serve.evaluation_training_selection(spec, processed, ["fresh-main"], "v3")
+                self.assertEqual(4, len(selection["files"]))
+                self.assertEqual(stage3.resolve(), selection["files"][-1])
+                self.assertEqual(stage3_digest, selection["candidate_stage3_data"]["sha256"])
+                self.assertEqual("stage3", selection["verified"][-1]["stage"])
+                command = modal_serve.evaluation_command(
+                    {"panel": "fresh-main", "path": Path("/input.jsonl"), "sha256": "0" * 64},
+                    "winner",
+                    "http://127.0.0.1:8123",
+                    root / "out",
+                    training_files=selection["files"],
+                    training_recipe=selection["recipe"],
+                )
+                self.assertEqual(4, command.count("--training-file"))
+                self.assertIn(str(stage3.resolve()), command)
+                stage3.write_bytes(b'{"kind":"substituted"}\n')
+                with self.assertRaisesRegex(ValueError, "stage-3 exposure hash mismatch"):
+                    modal_serve.evaluation_training_selection(spec, processed, ["fresh-main"], "v3")
+                missing_identity = {"candidate_identity": {}}
+                with self.assertRaisesRegex(ValueError, "requires candidate stage-3 training data"):
+                    modal_serve.evaluation_training_selection(missing_identity, processed, ["fresh-main"], "v3")
 
     def test_v3_cooldown_labels_resolve_to_v3_main_training_files(self):
         spec = modal_serve.resolve_model("checkpoints/abc123def456/initials-v3-cooldown/checkpoint-300")
@@ -2260,6 +2320,36 @@ class FreshCustomPanelTest(unittest.TestCase):
                 ]
             )
 
+    def test_fresh_candidate_binding_requires_stage3_data(self):
+        fresh = {"panels": ["fresh-main"], "general": False}
+        tail_entry = {**fresh, "model": str(modal_serve.PINNED_FRESH_ADAPTER)}
+        identity = {
+            "run_name": "winner",
+            "adapter_path": "/mnt/halo/stage3-ce/winner/checkpoint-1024",
+            "adapter_sha256": "b" * 64,
+            "adapter_config_sha256": "c" * 64,
+        }
+        candidate_entry = {
+            **fresh,
+            "model": "/mnt/halo/stage3-ce/winner/checkpoint-1024",
+            "candidate_identity": dict(identity),
+        }
+        with self.assertRaisesRegex(ValueError, "requires candidate stage-3 training data"):
+            modal_serve.validate_fresh_adapter_pin([tail_entry, candidate_entry])
+        bad_sha_entry = dict(candidate_entry)
+        bad_sha_entry["candidate_identity"] = dict(
+            identity,
+            training_data={"path": "/mnt/halo/stage3-data/proposed.jsonl", "sha256": "not-a-sha"},
+        )
+        with self.assertRaisesRegex(ValueError, "64-character SHA-256"):
+            modal_serve.validate_fresh_adapter_pin([tail_entry, bad_sha_entry])
+        valid_entry = dict(candidate_entry)
+        valid_entry["candidate_identity"] = dict(
+            identity,
+            training_data={"path": "/mnt/halo/stage3-data/proposed.jsonl", "sha256": "d" * 64},
+        )
+        modal_serve.validate_fresh_adapter_pin([tail_entry, valid_entry])
+
     def test_pinned_fresh_adapter_file_hashes_are_verified(self):
         with tempfile.TemporaryDirectory() as temporary:
             adapter = Path(temporary) / "checkpoint-1024"
@@ -2288,7 +2378,12 @@ class FreshCustomPanelTest(unittest.TestCase):
 
     def test_candidate_adapter_inputs_bind_the_grid_and_name_the_candidate(self):
         candidate = modal_serve.candidate_adapter_input(
-            "winner run!", "stage3-ce/winner-run/checkpoint-1024", "A" * 64, "C" * 64
+            "winner run!",
+            "stage3-ce/winner-run/checkpoint-1024",
+            "A" * 64,
+            "C" * 64,
+            data_path="stage3-data/proposed.jsonl",
+            data_sha256="D" * 64,
         )
         self.assertEqual("winner-run", candidate["run_name"])
         self.assertEqual("/mnt/halo/stage3-ce/winner-run/checkpoint-1024", candidate["adapter_path"])
@@ -2297,6 +2392,14 @@ class FreshCustomPanelTest(unittest.TestCase):
         self.assertEqual("a" * 64, candidate["adapter_sha256"])
         self.assertEqual("c" * 64, candidate["adapter_config_sha256"])
         self.assertEqual("checkpoint_parent_run_directory", candidate["run_name_binding"]["mechanism"])
+        self.assertEqual(
+            {
+                "path": "/mnt/halo/stage3-data/proposed.jsonl",
+                "supplied_path": "stage3-data/proposed.jsonl",
+                "sha256": "d" * 64,
+            },
+            candidate["training_data"],
+        )
         entries = modal_serve.load_grid(FRESH_GRID_PATH, candidate=candidate)
         candidate_rows = [entry for entry in entries if "candidate_identity" in entry]
         self.assertEqual(1, len(candidate_rows))
@@ -2317,6 +2420,21 @@ class FreshCustomPanelTest(unittest.TestCase):
             modal_serve.candidate_adapter_input("winner", "checkpoint", "not-a-sha", "c" * 64)
         with self.assertRaisesRegex(ValueError, "config-sha256 must be 64 hexadecimal"):
             modal_serve.candidate_adapter_input("winner", "checkpoint", "a" * 64, "not-a-sha")
+        with self.assertRaisesRegex(ValueError, "candidate-data-path and --candidate-data-sha256"):
+            modal_serve.candidate_adapter_input(
+                "winner", "stage3-ce/winner/checkpoint-1024", "a" * 64, "c" * 64, data_path="stage3-data/proposed.jsonl"
+            )
+        with self.assertRaisesRegex(ValueError, "candidate-data-sha256 must be 64 hexadecimal"):
+            modal_serve.candidate_adapter_input(
+                "winner",
+                "stage3-ce/winner/checkpoint-1024",
+                "a" * 64,
+                "c" * 64,
+                data_path="stage3-data/proposed.jsonl",
+                data_sha256="not-a-sha",
+            )
+        with self.assertRaisesRegex(ValueError, "candidate-data-path and --candidate-data-sha256 require the candidate adapter inputs"):
+            modal_serve.candidate_adapter_input("", "", "", "", data_path="stage3-data/proposed.jsonl", data_sha256="d" * 64)
         with self.assertRaisesRegex(ValueError, "identical to the pinned tail"):
             modal_serve.candidate_adapter_input(
                 "winner",
@@ -2386,6 +2504,10 @@ class FreshCustomPanelTest(unittest.TestCase):
             (adapter / "adapter_model.safetensors").write_bytes(b"candidate weights")
             digest = sha256_file(adapter / "adapter_model.safetensors")
             config_digest = sha256_file(adapter / "adapter_config.json")
+            data = volume / "stage3-data" / "proposed.jsonl"
+            data.parent.mkdir(parents=True)
+            data.write_bytes(b'{"kind":"stage3"}\n')
+            data_digest = sha256_file(data)
             identity = {
                 "run_name": "winner",
                 "adapter_path": "stage3-ce/winner/checkpoint-1024",
@@ -2393,6 +2515,11 @@ class FreshCustomPanelTest(unittest.TestCase):
                 "adapter_sha256": digest,
                 "adapter_config_sha256": config_digest,
                 "candidate_standin": False,
+                "training_data": {
+                    "path": "stage3-data/proposed.jsonl",
+                    "supplied_path": "stage3-data/proposed.jsonl",
+                    "sha256": data_digest,
+                },
             }
             entries = [{"model": "bound-candidate-path", "candidate_identity": identity}]
             with mock.patch.object(modal_serve, "VOLUME_ROOT", volume):
@@ -2405,6 +2532,8 @@ class FreshCustomPanelTest(unittest.TestCase):
                 self.assertEqual(16, verified["rank"])
                 self.assertEqual(digest, verified["files"]["adapter_model.safetensors"]["sha256"])
                 self.assertEqual(config_digest, verified["files"]["adapter_config.json"]["sha256"])
+                self.assertEqual(data_digest, verified["training_data"]["sha256"])
+                self.assertEqual(str(data.resolve()), verified["training_data"]["path"])
                 self.assertEqual(str(adapter.resolve()), entries[0]["model"])
                 self.assertEqual(str(adapter.resolve()), entries[0]["candidate_identity"]["adapter_path"])
                 bad_config = [dict(entries[0], candidate_identity=dict(identity, adapter_config_sha256="0" * 64))]
@@ -2413,6 +2542,11 @@ class FreshCustomPanelTest(unittest.TestCase):
                 bad = [dict(entries[0], candidate_identity=dict(identity, adapter_sha256="0" * 64))]
                 with self.assertRaisesRegex(ValueError, "candidate adapter hash mismatch"):
                     modal_serve.verify_candidate_adapter_file(bad)
+                bad_data_identity = dict(identity)
+                bad_data_identity["training_data"] = dict(identity["training_data"], sha256="0" * 64)
+                bad_data = [dict(entries[0], candidate_identity=bad_data_identity)]
+                with self.assertRaisesRegex(ValueError, "stage-3 training data hash mismatch"):
+                    modal_serve.verify_candidate_adapter_file(bad_data)
                 with (
                     mock.patch.dict(
                         modal_serve.PINNED_FRESH_ADAPTER_SHA256, {"adapter_model.safetensors": digest}
@@ -3348,6 +3482,8 @@ class FreshSmokeOnlyTest(unittest.TestCase):
                 candidate_adapter_path=FRESH_CANDIDATE_INPUT["adapter_path"],
                 candidate_adapter_sha256=FRESH_CANDIDATE_INPUT["adapter_sha256"],
                 candidate_adapter_config_sha256=FRESH_CANDIDATE_INPUT["adapter_config_sha256"],
+                candidate_data_path=FRESH_CANDIDATE_INPUT["training_data"]["supplied_path"],
+                candidate_data_sha256=FRESH_CANDIDATE_INPUT["training_data"]["sha256"],
             )
         ancestry.assert_called_once_with(modal_serve.REPO_ROOT)
         clean_tree.assert_called_once_with(modal_serve.REPO_ROOT)
@@ -3381,6 +3517,8 @@ class FreshSmokeOnlyTest(unittest.TestCase):
                 candidate_adapter_path=FRESH_CANDIDATE_INPUT["adapter_path"],
                 candidate_adapter_sha256=FRESH_CANDIDATE_INPUT["adapter_sha256"],
                 candidate_adapter_config_sha256=FRESH_CANDIDATE_INPUT["adapter_config_sha256"],
+                candidate_data_path=FRESH_CANDIDATE_INPUT["training_data"]["supplied_path"],
+                candidate_data_sha256=FRESH_CANDIDATE_INPUT["training_data"]["sha256"],
             )
         spawn.assert_not_called()
 

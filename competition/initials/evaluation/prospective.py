@@ -421,6 +421,13 @@ def paired_bootstrap_difference(
             rows = cells[(system, seed)]
             if [str(row["id"]) for row in rows] != row_ids:
                 raise ValueError("paired bootstrap cells do not have identical row order")
+    if not reference_rows:
+        return {
+            "valid": False,
+            "reason": "comparison subset has no rows; exposure invalidates this evidence",
+            "clusters": 0,
+            "cluster_rule": "row group or pair, resampled once and applied to every system and seed",
+        }
     clusters = []
     lookup = {}
     cluster_indexes = []
@@ -464,6 +471,7 @@ def paired_bootstrap_difference(
         differences[offset : offset + size] = (trained_rates - base_rates) / len(seeds)
         offset += size
     return {
+        "valid": True,
         "point_difference": point_difference,
         "low": float(np.percentile(differences, 2.5)),
         "high": float(np.percentile(differences, 97.5)),

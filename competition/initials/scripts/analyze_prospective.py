@@ -7,7 +7,13 @@ import re
 from pathlib import Path
 from typing import Any
 
-from competition.initials.evaluation.jsonl import iter_jsonl, read_jsonl, sha256_file, write_json
+from competition.initials.data.contamination import (
+    PINNED_ROUND10_TRAINING_STAGE_SHA256,
+    training_texts_from_files,
+    unique_token_sets,
+    wording_label,
+)
+from competition.initials.evaluation.jsonl import iter_jsonl, read_jsonl, sha256_file, sha256_text, write_json
 from competition.initials.evaluation.prospective import (
     AUTHORSHIP_PANEL,
     MAIN_PANEL,
@@ -27,6 +33,12 @@ TAIL_ADAPTER_CONFIG_SHA256 = "d2c239523cb0ab5078e6471693dacc006b721c01f434493d7e
 TAIL_ADAPTER_WEIGHT_SHA256 = "7e8c17b0174984f89546de06d92321bf6c29f2ef606317065b1d6a0250cd8560"
 SHA256_PATTERN = re.compile(r"[0-9a-f]{64}")
 REPLICATION_METRICS = ("first_raw", "first3_raw", "top3_final", "pool_valid", "pool_any")
+EXPOSURE_STAGE_ORDER = ("parent", "replay", "tail", "stage3")
+BASE_EXPOSURE_STAGES = ("parent", "replay", "tail")
+EXPOSURE_METHOD = (
+    "normalized exact wording plus token-set near-duplicate labels against the named training-stage union; "
+    "no fresh rows are dropped"
+)
 AUTHORSHIP_RATE_KEYS = (
     "own_context_recovery_top3",
     "own_context_recovery_top1",
@@ -79,6 +91,11 @@ def normalize_adapter_identity(value: Any, context: str) -> dict[str, Any]:
     expected_weight = sha256_hex(value.get("expected_weight_sha256"))
     if expected_weight:
         normalized["expected_weight_sha256"] = expected_weight
+    training_data = value.get("training_data")
+    if isinstance(training_data, dict):
+        data_sha256 = sha256_hex(training_data.get("sha256"))
+        if data_sha256:
+            normalized["training_data"] = {"path": str(training_data.get("path") or ""), "sha256": data_sha256}
     return normalized
 
 
@@ -145,6 +162,207 @@ def classify_system(
 
 def analysis_systems(candidate_present: bool) -> tuple[str, ...]:
     return REPLICATION_SYSTEMS if candidate_present else REQUIRED_REPLICATION_SYSTEMS
+
+
+def load_fresh_exposure_rows(path: Path) -> list[dict[str, str]]:
+    rows = []
+    seen = set()
+    for index, row in enumerate(read_jsonl(path), 1):
+        row_id = row.get("id")
+        answer = row.get("answer", row.get("sentence", row.get("target")))
+        if not isinstance(row_id, str) or not row_id or not isinstance(answer, str) or not answer:
+            raise ValueError(f"{path}:{index} needs a nonempty id and answer for exposure recomputation")
+        if row_id in seen:
+            raise ValueError(f"{path}:{index} duplicates fresh row id {row_id!r}")
+        seen.add(row_id)
+        rows.append({"id": row_id, "target": answer})
+    if not rows:
+        raise ValueError(f"{path} has no fresh rows for exposure recomputation")
+    return rows
+
+
+def exposure_summary(details: list[dict[str, Any]]) -> dict[str, int]:
+    return {
+        "rows": len(details),
+        "exact_match_rows": sum(bool(row["exact_match"]) for row in details),
+        "near_duplicate_rows": sum(bool(row["near_duplicate"]) for row in details),
+        "near_nonexact_rows": sum(bool(row["near_duplicate"]) and not bool(row["exact_match"]) for row in details),
+        "strict_rows": sum(row["wording"] == "new" and not row["near_duplicate"] for row in details),
+    }
+
+
+def exposure_summary_with_ids(details: list[dict[str, Any]]) -> dict[str, Any]:
+    return {
+        **exposure_summary(details),
+        "exact_match_row_ids": [row["id"] for row in details if row["exact_match"]],
+        "near_duplicate_row_ids": [row["id"] for row in details if row["near_duplicate"]],
+    }
+
+
+def label_rows_against_texts(rows: list[dict[str, str]], training_texts: set[str]) -> list[dict[str, Any]]:
+    variants, index = unique_token_sets(training_texts)
+    details = []
+    for row in rows:
+        wording, near_duplicate = wording_label(row["target"], training_texts, variants, index)
+        exact_match = wording == "repeated"
+        details.append(
+            {
+                "id": row["id"],
+                "target_sha256": sha256_text(row["target"]),
+                "wording": wording,
+                "exact_match": exact_match,
+                "near_duplicate": near_duplicate,
+                "near_nonexact": near_duplicate and not exact_match,
+            }
+        )
+    return details
+
+
+def load_exposure_stage_texts(stage_files: dict[str, Path]) -> tuple[list[dict[str, Any]], dict[str, set[str]]]:
+    unknown = sorted(set(stage_files) - set(EXPOSURE_STAGE_ORDER))
+    if unknown:
+        raise ValueError(f"unknown exposure stage labels: {unknown}")
+    files = []
+    texts = {}
+    for stage in EXPOSURE_STAGE_ORDER:
+        if stage not in stage_files:
+            continue
+        path = Path(stage_files[stage])
+        if not path.is_file():
+            raise FileNotFoundError(f"{stage} training exposure file is missing: {path}")
+        files.append({"stage": stage, "path": str(path), "sha256": sha256_file(path), "bytes": path.stat().st_size})
+        texts[stage] = training_texts_from_files([path])
+    return files, texts
+
+
+def panel_exposure_report(rows: list[dict[str, str]], stage_texts: dict[str, set[str]]) -> dict[str, Any]:
+    stage_labels = {
+        stage: label_rows_against_texts(rows, stage_texts[stage]) for stage in EXPOSURE_STAGE_ORDER if stage in stage_texts
+    }
+    union_rows = []
+    for row_index, row in enumerate(rows):
+        exact_match = any(stage_labels[stage][row_index]["exact_match"] for stage in stage_labels)
+        near_duplicate = any(stage_labels[stage][row_index]["near_duplicate"] for stage in stage_labels)
+        union_rows.append(
+            {
+                "id": row["id"],
+                "target_sha256": sha256_text(row["target"]),
+                "wording": "repeated" if exact_match else "new",
+                "exact_match": exact_match,
+                "near_duplicate": near_duplicate,
+                "near_nonexact": near_duplicate and not exact_match,
+            }
+        )
+    return {
+        "stages": {stage: exposure_summary_with_ids(labels) for stage, labels in stage_labels.items()},
+        "union": exposure_summary_with_ids(union_rows),
+        "row_labels": union_rows,
+    }
+
+
+def build_exposure_report(
+    main_rows: list[dict[str, str]], authorship_rows: list[dict[str, str]], stage_files: dict[str, Path]
+) -> dict[str, Any]:
+    files, stage_texts = load_exposure_stage_texts(stage_files)
+    return {
+        "method": EXPOSURE_METHOD,
+        "files": files,
+        "panels": {
+            MAIN_PANEL: panel_exposure_report(main_rows, stage_texts),
+            AUTHORSHIP_PANEL: panel_exposure_report(authorship_rows, stage_texts),
+        },
+    }
+
+
+def parse_exposure_files(values: list[str] | None) -> dict[str, Path]:
+    if not values:
+        raise ValueError("fresh exposure recomputation requires --exposure-file parent=PATH, replay=PATH and tail=PATH")
+    files = {}
+    for value in values:
+        label, separator, raw_path = value.partition("=")
+        if not separator or not label or not raw_path:
+            raise ValueError("--exposure-file values must have the form stage=path")
+        if label not in EXPOSURE_STAGE_ORDER:
+            raise ValueError(f"unknown exposure stage {label!r}; expected one of {', '.join(EXPOSURE_STAGE_ORDER)}")
+        if label in files:
+            raise ValueError(f"duplicate exposure stage {label!r}")
+        files[label] = Path(raw_path)
+    return files
+
+
+def validate_exposure_files(files: dict[str, Path], candidate_present: bool) -> None:
+    missing = [stage for stage in BASE_EXPOSURE_STAGES if stage not in files]
+    if missing:
+        raise ValueError(f"missing required training exposure stages: {missing}")
+    if candidate_present and "stage3" not in files:
+        raise ValueError("candidate fresh analysis requires the nominee stage3 exposure file")
+    if not candidate_present and "stage3" in files:
+        raise ValueError("a stage3 exposure file is invalid for a tail-only fresh analysis")
+
+
+def verify_base_exposure_pins(files: dict[str, Path], expected_sha256: dict[str, str]) -> dict[str, str]:
+    verified = {}
+    for stage in BASE_EXPOSURE_STAGES:
+        expected = sha256_hex(expected_sha256.get(stage))
+        if not expected:
+            raise ValueError(f"missing pinned {stage} training exposure SHA-256")
+        actual = sha256_file(files[stage])
+        if actual != expected:
+            raise ValueError(f"{stage} training exposure hash mismatch: expected {expected}, got {actual}")
+        verified[stage] = actual
+    return verified
+
+
+def candidate_stage3_data_sha256(candidate_pins: dict[str, dict[str, Any]]) -> str:
+    found = set()
+    for pin in candidate_pins.values():
+        data = pin.get("training_data")
+        if isinstance(data, dict):
+            sha256 = sha256_hex(data.get("sha256"))
+            if sha256:
+                found.add(sha256)
+    if len(found) > 1:
+        raise ValueError("candidate adapter pins disagree about the nominee stage-3 data SHA-256")
+    return next(iter(found), "")
+
+
+def verify_stage3_exposure_pin(files: dict[str, Path], expected_sha256: str) -> str:
+    actual = sha256_file(files["stage3"])
+    if actual != expected_sha256:
+        raise ValueError(f"nominee stage-3 exposure data hash mismatch: expected {expected_sha256}, got {actual}")
+    return actual
+
+
+def apply_exposure_labels(
+    runs: dict[tuple[str, int, str], dict[str, Any]], exposure: dict[str, Any]
+) -> None:
+    for (_system, _seed, panel), run in runs.items():
+        report = exposure["panels"].get(panel)
+        if report is None:
+            continue
+        labels = {row["id"]: row for row in report["row_labels"]}
+        for item in run["items"]:
+            row_id = str(item.get("id") or "")
+            if row_id not in labels:
+                raise ValueError(f"scored row {row_id!r} is missing from the fresh exposure labels")
+            label = labels[row_id]
+            item["wording"] = label["wording"]
+            item["near_duplicate"] = label["near_duplicate"]
+
+
+def require_complete_scored_rows(
+    runs: dict[tuple[str, int, str], dict[str, Any]], panel: str, answers: dict[str, str]
+) -> None:
+    expected_ids = list(answers)
+    for (system, seed, run_panel), run in sorted(runs.items()):
+        if run_panel != panel:
+            continue
+        actual_ids = [str(item.get("id") or "") for item in run["items"]]
+        if actual_ids != expected_ids:
+            raise ValueError(
+                f"{panel} scored run {system} seed {seed} does not contain every sealed row in order; "
+                "the fresh analysis is invalid without drops"
+            )
 
 
 def is_smoke_artifact(root: Path, path: Path) -> bool:
@@ -274,6 +492,9 @@ def analyze_replication(
                 report["excluded_items_by_seed"] = {
                     str(seed): seed_subsets[subset][str(seed)]["excluded_items"] for seed in SEEDS
                 }
+                report["valid"] = any(report["items_by_seed"].values())
+                if not report["valid"]:
+                    report["invalid_reason"] = "no strict fresh rows remain; exposure invalidates this evidence"
             subset_systems[subset][system] = report
             if subset == "all_rows":
                 subset_systems[subset][system].update(report["metrics"])
@@ -476,14 +697,53 @@ def check_manifest_hashes(
     return problems
 
 
-def analyze(root: Path, fresh_eval_dir: Path, output_path: Path) -> dict[str, Any]:
+def analyze(
+    root: Path,
+    fresh_eval_dir: Path,
+    output_path: Path,
+    exposure_files: dict[str, Path] | None = None,
+    candidate_data_sha256: str = "",
+    base_exposure_sha256: dict[str, str] | None = None,
+) -> dict[str, Any]:
     candidate_pins = discover_candidate_adapter_pins(root)
     runs = discover_scored_runs(root, candidate_pins)
     candidate_present = bool(candidate_pins) or any(system == "candidate" for system, _seed, _panel in runs)
+    if exposure_files is None:
+        raise ValueError("fresh analysis requires explicit training exposure files")
+    validate_exposure_files(exposure_files, candidate_present)
+    verified_base_exposure = verify_base_exposure_pins(
+        exposure_files, base_exposure_sha256 or PINNED_ROUND10_TRAINING_STAGE_SHA256
+    )
+    explicit_stage3_sha256 = sha256_hex(candidate_data_sha256)
+    if candidate_data_sha256 and not explicit_stage3_sha256:
+        raise ValueError("--candidate-data-sha256 must be 64 lowercase or uppercase hexadecimal characters")
+    pin_stage3_sha256 = candidate_stage3_data_sha256(candidate_pins)
+    if explicit_stage3_sha256 and pin_stage3_sha256 and explicit_stage3_sha256 != pin_stage3_sha256:
+        raise ValueError(
+            "nominee stage-3 data SHA-256 differs between the candidate binding and --candidate-data-sha256"
+        )
+    expected_stage3_sha256 = pin_stage3_sha256 or explicit_stage3_sha256
+    if candidate_present and not expected_stage3_sha256:
+        raise ValueError("candidate fresh analysis requires the nominee stage-3 data SHA-256")
     manifest = json.loads((fresh_eval_dir / "manifest.json").read_text(encoding="utf-8"))
     manifest_problems = check_manifest_hashes(runs, manifest)
-    main_answers = load_answer_map(fresh_eval_dir / "main" / "hidden-answers.jsonl")
-    authorship_answers = load_answer_map(fresh_eval_dir / "authorship" / "hidden-answers.jsonl")
+    main_answer_path = fresh_eval_dir / "main" / "hidden-answers.jsonl"
+    authorship_answer_path = fresh_eval_dir / "authorship" / "hidden-answers.jsonl"
+    main_answers = load_answer_map(main_answer_path)
+    authorship_answers = load_answer_map(authorship_answer_path)
+    exposure = build_exposure_report(
+        load_fresh_exposure_rows(main_answer_path),
+        load_fresh_exposure_rows(authorship_answer_path),
+        exposure_files,
+    )
+    exposure["base_stage_sha256_verified"] = verified_base_exposure
+    if candidate_present:
+        exposure["candidate_stage3_data_sha256_verified"] = verify_stage3_exposure_pin(
+            exposure_files, expected_stage3_sha256
+        )
+    apply_exposure_labels(runs, exposure)
+    require_complete_scored_rows(runs, MAIN_PANEL, main_answers)
+    require_complete_scored_rows(runs, AUTHORSHIP_PANEL, authorship_answers)
     scoring_specs = {
         str(row["id"]): row for row in read_jsonl(fresh_eval_dir / "authorship" / "scoring-input.jsonl")
     }
@@ -497,6 +757,7 @@ def analyze(root: Path, fresh_eval_dir: Path, output_path: Path) -> dict[str, An
         "candidate_present": candidate_present,
         "manifest_hash_problems": manifest_problems,
         "manifest_hashes_match": not manifest_problems,
+        "training_exposure": exposure,
         "replication": replication,
         "authorship_generation": authorship_generation,
         "authorship_teacher_forced": discover_teacher_scores(root, candidate_pins),
@@ -515,8 +776,23 @@ def main() -> None:
     parser.add_argument("--run-root", type=Path, required=True)
     parser.add_argument("--fresh-eval-dir", type=Path, default=Path("submission/fresh/eval"))
     parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument(
+        "--exposure-file",
+        action="append",
+        required=True,
+        metavar="STAGE=PATH",
+        help="training exposure JSONL; repeat for parent, replay, tail and, with a candidate, stage3",
+    )
+    parser.add_argument("--candidate-data-sha256", default="")
     args = parser.parse_args()
-    document = analyze(args.run_root, args.fresh_eval_dir, args.output)
+    exposure_files = parse_exposure_files(args.exposure_file)
+    document = analyze(
+        args.run_root,
+        args.fresh_eval_dir,
+        args.output,
+        exposure_files=exposure_files,
+        candidate_data_sha256=args.candidate_data_sha256,
+    )
     replication = document["replication"]
     all_rows = replication["subsets"]["all_rows"]["systems"]
     strict_rows = replication["subsets"]["strict_unseen_wording"]["systems"]
