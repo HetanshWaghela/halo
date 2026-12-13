@@ -544,6 +544,7 @@ class ProbeDocumentsOrchestrationTest(unittest.TestCase):
             self.assertTrue((Path(temporary) / "causal-service-diagnostic-withheld.json").is_file())
             self.assertTrue((Path(temporary) / "exploratory-logit-lens.json").is_file())
             self.assertTrue((Path(temporary) / "exploratory-attention.json").is_file())
+            self.assertTrue((Path(temporary) / "exploratory-service-withheld.json").is_file())
             causal = json.loads((Path(temporary) / "causal-one-letter.json").read_text())
             self.assertTrue(all(row["domain"] == "chat" for rows in causal["rows"].values() for row in rows))
             self.assertEqual(causal["inputs"]["chat"]["rows"], 2)
@@ -554,6 +555,14 @@ class ProbeDocumentsOrchestrationTest(unittest.TestCase):
             self.assertTrue(service["diagnostic_only"])
             self.assertTrue(service["withheld_until_selection_ends"])
             self.assertTrue(all(row["domain"] == "service" for rows in service["rows"].values() for row in rows))
+            lens = json.loads((Path(temporary) / "exploratory-logit-lens.json").read_text())
+            self.assertTrue(all(row["domain"] == "chat" for row in lens["measurements"]))
+            attention = json.loads((Path(temporary) / "exploratory-attention.json").read_text())
+            self.assertTrue(all(row["domain"] == "chat" for row in attention["measurements"]))
+            exploratory_service = json.loads((Path(temporary) / "exploratory-service-withheld.json").read_text())
+            self.assertTrue(exploratory_service["withheld_until_selection_ends"])
+            self.assertTrue(all(row["domain"] == "service" for row in exploratory_service["lens"]["measurements"]))
+            self.assertTrue(all(row["domain"] == "service" for row in exploratory_service["attention"]["measurements"]))
 
 
 class InputAndAdapterVerificationTest(unittest.TestCase):

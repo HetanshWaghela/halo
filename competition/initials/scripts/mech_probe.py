@@ -108,6 +108,12 @@ def optional_adapter_state(path_text: str, weights_sha256: str) -> tuple[dict[st
     if not path.exists():
         return {"status": "absent", "path": str(path), "expected_weights_sha256": weights_sha256}, None
     actual = verify_adapter_weights_hash(path, weights_sha256)
+    expected_config = TAIL_ADAPTER_SHA256["adapter_config.json"]
+    if actual["adapter_config.json"] != expected_config:
+        raise ValueError(
+            f"optional adapter config hash mismatch under {path}: "
+            f"expected {expected_config}, got {actual['adapter_config.json']}"
+        )
     return {"status": "verified", "path": str(path), "sha256": actual}, path
 
 
@@ -395,6 +401,7 @@ def lens_document(
     lens_results: list[dict[str, Any]],
     rows: int,
     started: float,
+    domain: str = "chat",
 ) -> dict[str, Any]:
     parity = {
         "max_abs_logit_diff": max(
@@ -403,14 +410,14 @@ def lens_document(
         "passed": all(bool(result["readout_parity"]["passed"]) for result in lens_results),
         "tolerance_bf16": BF16_PARITY_TOLERANCE,
     }
-    measurements = [row for result in lens_results for row in result["measurements"]]
+    measurements = [row for result in lens_results for row in result["measurements"] if row["domain"] == domain]
     return {
         "schema": 2,
         "experiment": "exploratory parity-checked per-layer lens",
         "base_model": BASE_MODEL,
         "revision": REVISION,
         "exploratory": True,
-        "selection": {"rows": rows, "branches": ["clean", "true"]},
+        "selection": {"rows": rows, "domain": domain, "branches": ["clean", "true"]},
         "readout_parity": parity,
         "runtime": {
             "wall_seconds": time.monotonic() - started,
@@ -425,9 +432,11 @@ def attention_document(
     attention_results: list[dict[str, Any]],
     selected_rows: list[dict[str, Any]],
     started: float,
+    domain: str = "chat",
 ) -> dict[str, Any]:
-    measurements = [row for result in attention_results for row in result["measurements"]]
+    measurements = [row for result in attention_results for row in result["measurements"] if row["domain"] == domain]
     layers = sorted({int(row["layer"]) for row in measurements})
+    selected = [row for row in selected_rows if row["domain"] == domain]
     return {
         "schema": 2,
         "experiment": "exploratory fixed-prediction-position attention",
@@ -435,10 +444,8 @@ def attention_document(
         "revision": REVISION,
         "exploratory": True,
         "selection": {
-            "rows": len(selected_rows),
-            "by_domain": {
-                domain: sum(1 for row in selected_rows if row["domain"] == domain) for domain in ("chat", "service")
-            },
+            "rows": len(selected),
+            "domain": domain,
             "prediction_position_rule": "prompt_length + token_index - 1, equal to len(x) - 1 for prepared rows",
             "branches": ["clean", "true"],
         },
@@ -552,6 +559,9 @@ def probe_documents(
     }
     lens = None
     attention = None
+    service_exploratory: dict[str, Any] = {}
+    chat_row_count = sum(1 for row in rows if row["domain"] == "chat")
+    service_row_count = sum(1 for row in rows if row["domain"] == "service")
     if priority2["eligible"]:
         reject_deadline_passed(started)
         priority2["ran"] = True
@@ -581,7 +591,10 @@ def probe_documents(
                         deadline_check=lambda: reject_deadline_passed(started),
                     )
                 )
-            lens = lens_document(lens_results, len(rows), lens_started)
+            lens = lens_document(lens_results, chat_row_count, lens_started, domain="chat")
+            service_exploratory["lens"] = lens_document(
+                lens_results, service_row_count, lens_started, domain="service"
+            )
             write_json(output_dir / "exploratory-logit-lens.json", lens)
             artifacts["exploratory_lens"] = str(output_dir / "exploratory-logit-lens.json")
         except ProbeDeadlineExceeded:
@@ -620,7 +633,10 @@ def probe_documents(
                     )
             finally:
                 set_attention(previous_attention)
-            attention = attention_document(attention_results, selected, attention_started)
+            attention = attention_document(attention_results, selected, attention_started, domain="chat")
+            service_exploratory["attention"] = attention_document(
+                attention_results, selected, attention_started, domain="service"
+            )
             write_json(output_dir / "exploratory-attention.json", attention)
             artifacts["exploratory_attention"] = str(output_dir / "exploratory-attention.json")
         except ProbeDeadlineExceeded:
@@ -629,6 +645,17 @@ def probe_documents(
             traceback.print_exc()
             attention_error = {"type": type(exc).__name__, "message": str(exc)}
         priority2["attention_error"] = attention_error
+        if service_exploratory:
+            service_exploratory_document = {
+                "schema": 2,
+                "experiment": "withheld diagnostic service rows for exploratory lens and attention",
+                "diagnostic_only": True,
+                "withheld_until_selection_ends": True,
+                "selection_use": "forbidden",
+                **service_exploratory,
+            }
+            write_json(output_dir / "exploratory-service-withheld.json", service_exploratory_document)
+            artifacts["exploratory_service_withheld"] = str(output_dir / "exploratory-service-withheld.json")
     else:
         priority2["reason"] = "priority one did not finish inside the 14-minute gate" if run_priority2 else "disabled"
 
