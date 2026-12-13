@@ -2,12 +2,14 @@
 
 # ruff: noqa: T201
 import argparse
+import json
 from collections import defaultdict
 from pathlib import Path
 from typing import Any
 
 from ._compat import letters_for
 from .jsonl import sha256_file, write_json, write_jsonl
+from .text_units import normalize_words
 
 
 def _blocks(text: str) -> list[list[str]]:
@@ -90,7 +92,59 @@ def parse_fresh_template(text: str) -> list[dict[str, Any]]:
     return rows
 
 
+def _contains_normalized_phrase(text: str, phrase: str) -> bool:
+    normalized_text = normalize_words(text)
+    normalized_phrase = normalize_words(phrase)
+    return bool(normalized_phrase) and f" {normalized_phrase} " in f" {normalized_text} "
+
+
+def _instructed_answers() -> list[str]:
+    path = Path(__file__).with_name("instructed_examples.json")
+    examples = json.loads(path.read_text(encoding="utf-8"))
+    return [str(example.get("answer", "")) for example in examples]
+
+
+def validate_no_target_leakage(rows: list[dict[str, Any]]) -> None:
+    by_pair: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    for row in rows:
+        if row.get("pair"):
+            by_pair[str(row["pair"])].append(row)
+    for row in rows:
+        row_id = str(row["id"])
+        targets = [(str(row["sentence"]), "target")]
+        if row.get("pair"):
+            counterparts = [other for other in by_pair[str(row["pair"])] if other is not row]
+            targets.extend((str(other["sentence"]), "counterpart target") for other in counterparts)
+        for target, label in targets:
+            for turn in row["history"]:
+                if _contains_normalized_phrase(str(turn["text"]), target):
+                    raise ValueError(f"{row_id}: {label} appears in a history turn")
+    few_shot_answers = {normalize_words(answer) for answer in _instructed_answers()}
+    for row in rows:
+        normalized_target = normalize_words(str(row["sentence"]))
+        if normalized_target in few_shot_answers:
+            raise ValueError(f"{row['id']}: target exactly overlaps a few-shot example answer")
+
+
+def validate_pair_histories_differ(rows: list[dict[str, Any]]) -> None:
+    grouped: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    for row in rows:
+        if row.get("pair"):
+            grouped[str(row["pair"])].append(row)
+    for pair_id, pair_rows in grouped.items():
+        if len(pair_rows) != 2:
+            continue
+        histories = [
+            [(str(turn["speaker"]), normalize_words(str(turn["text"]))) for turn in row["history"]]
+            for row in pair_rows
+        ]
+        if histories[0] == histories[1]:
+            raise ValueError(f"{pair_id}: the two histories must differ")
+
+
 def validate_context_pairs(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    validate_no_target_leakage(rows)
+    validate_pair_histories_differ(rows)
     grouped: dict[str, list[dict[str, Any]]] = defaultdict(list)
     for row in rows:
         if row.get("pair"):

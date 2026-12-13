@@ -53,6 +53,24 @@ class FreshTemplateTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "duplicate PAIR"):
             parse_fresh_template("PAIR: one\nPAIR: two\nTARGET: hello there\n")
 
+    def test_rejects_target_and_counterpart_leakage_in_history(self):
+        own = TEMPLATE.replace("Dinner is ready.", "Please pass the salt")
+        with self.assertRaisesRegex(ValueError, "target appears in a history turn"):
+            validate_context_pairs(parse_fresh_template(own))
+        counterpart = TEMPLATE.replace("The food is bland.", "Please pass the sugar")
+        with self.assertRaisesRegex(ValueError, "counterpart target appears in a history turn"):
+            validate_context_pairs(parse_fresh_template(counterpart))
+
+    def test_rejects_identical_pair_histories(self):
+        identical = TEMPLATE.replace("The tea is bitter.", "The food is bland.")
+        with self.assertRaisesRegex(ValueError, "two histories must differ"):
+            validate_context_pairs(parse_fresh_template(identical))
+
+    def test_rejects_exact_few_shot_target_overlap(self):
+        overlap = "ID: main-1\nA: Are you leaving?\nTARGET: Have fun!\n"
+        with self.assertRaisesRegex(ValueError, "few-shot example"):
+            validate_context_pairs(parse_fresh_template(overlap))
+
     def test_convert_writes_main_and_diagnostic_files(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
