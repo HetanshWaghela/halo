@@ -556,6 +556,7 @@ def _generate_one(
     score_candidates_requested: bool = False,
     repair_sim: str = "none",
     repair_max_steps: int = 0,
+    record_wall_seconds: bool = False,
 ) -> dict[str, Any]:
     min_p = float(sampler.get("min_p", 0.0))
     generation_start = time.monotonic()
@@ -585,7 +586,6 @@ def _generate_one(
         "system": model_label,
         "seed": seed,
         "group": row["group"],
-        "pair": row.get("pair", ""),
         "source": row["source"],
         "split": row["split"],
         "noise": row["noise"],
@@ -607,8 +607,9 @@ def _generate_one(
         "rank": result["rank"],
         "agreement": result["agreement"],
         "draw_request": result["request"],
-        "wall_seconds": time.monotonic() - generation_start,
     }
+    if row.get("pair"):
+        item["pair"] = str(row["pair"])
     if repair_sim == "strategy1":
         _add_strategy1_repair_sim(
             item,
@@ -697,7 +698,8 @@ def _generate_one(
         item["target_index"] = repaired["target_index"] if rounds else result["target_index"]
         item["pool"] = repaired["pool"] if rounds else result["pool"]
         item["agreement"] = _agreement(current_draws, current_ranked)
-    item["wall_seconds"] = time.monotonic() - generation_start
+    if record_wall_seconds:
+        item["wall_seconds"] = time.monotonic() - generation_start
     return item
 
 
@@ -725,6 +727,7 @@ def generate_items(
     repair_max_steps: int = 0,
     min_p: float = 0.0,
     server_logprobs_mode: str | None = None,
+    record_wall_seconds: bool = False,
 ) -> list[dict[str, Any]]:
     output: list[dict[str, Any]] = []
     validate_rank_decode(rank, decode)
@@ -754,6 +757,7 @@ def generate_items(
                 score_candidates_requested,
                 repair_sim,
                 repair_max_steps,
+                record_wall_seconds=record_wall_seconds,
             )
 
         with ThreadPoolExecutor(max_workers=max(1, min(workers, len(batch)))) as pool:
@@ -1028,6 +1032,7 @@ def _generate_with_endpoint(args: argparse.Namespace, rows: list[dict[str, Any]]
         int(getattr(args, "repair_max_steps", 0)),
         float(getattr(args, "min_p", 0.0)),
         getattr(args, "server_logprobs_mode", None),
+        record_wall_seconds=bool(getattr(args, "record_row_times", False)),
     )
 
 
@@ -1081,6 +1086,7 @@ def main() -> None:
     )
     parser.add_argument("--repair-sim", choices=("none", "strategy1"), default="none")
     parser.add_argument("--repair-max-steps", type=int, default=0)
+    parser.add_argument("--record-row-times", action="store_true")
     args = parser.parse_args()
     if args.batch_size < 1 or args.workers < 1:
         parser.error("--batch-size and --workers must be positive")

@@ -1496,6 +1496,7 @@ def evaluation_command(
     training_recipe: str | None = None,
     data_version: str = "v1",
     processed_manifest_sha256: str = "",
+    record_row_times: bool = False,
 ) -> list[str]:
     validate_data_version(data_version)
     command = [
@@ -1588,6 +1589,8 @@ def evaluation_command(
         command += ["--score-base"]
     if options.top_k:
         command += ["--top-k", str(options.top_k)]
+    if record_row_times:
+        command += ["--record-row-times"]
     return command
 
 
@@ -2271,6 +2274,7 @@ def run_fresh_smoke_generation(
             rank=options.rank,
             mix_weight=float(options.mix_weight),
             data_version=validate_data_version(str(entry.get("data_version", "v1"))),
+            record_row_times=True,
         ),
         smoke_dir / key / "run",
         **deadline_timeout_kwargs(deadline),
