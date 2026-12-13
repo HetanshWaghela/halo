@@ -3,6 +3,7 @@
 # ruff: noqa: T201
 import argparse
 import json
+import re
 from pathlib import Path
 from typing import Any
 
@@ -21,10 +22,10 @@ from competition.initials.evaluation.prospective import (
 BASE_MODEL = "nvidia/NVIDIA-Nemotron-3.5-Bolt-E2B-BF16"
 SEEDS = [42, 17, 73]
 REPLICATION_SYSTEMS = ("tail", "candidate", "four-shot-base", "constrained-base")
-TAIL_MODEL_TAGS = {
-    "friday-instruction-tail-checkpoint-1024",
-    "/mnt/halo/adapters/round10/friday-instruction-tail/checkpoint-1024",
-}
+REQUIRED_REPLICATION_SYSTEMS = ("tail", "four-shot-base", "constrained-base")
+TAIL_ADAPTER_CONFIG_SHA256 = "d2c239523cb0ab5078e6471693dacc006b721c01f434493d7e1fa30c49557410"
+TAIL_ADAPTER_WEIGHT_SHA256 = "7e8c17b0174984f89546de06d92321bf6c29f2ef606317065b1d6a0250cd8560"
+SHA256_PATTERN = re.compile(r"[0-9a-f]{64}")
 REPLICATION_METRICS = ("first_raw", "first3_raw", "top3_final", "pool_valid", "pool_any")
 AUTHORSHIP_RATE_KEYS = (
     "own_context_recovery_top3",
@@ -37,14 +38,113 @@ AUTHORSHIP_RATE_KEYS = (
 )
 
 
-def classify_system(model: str, prompt_variant: str, decode: str) -> str:
+def sha256_hex(value: Any) -> str:
+    text = str(value or "").lower()
+    return text if SHA256_PATTERN.fullmatch(text) else ""
+
+
+def nested_file_sha256(identity: dict[str, Any], filename: str) -> str:
+    files = identity.get("files")
+    if not isinstance(files, dict):
+        return ""
+    info = files.get(filename)
+    if not isinstance(info, dict):
+        return ""
+    return sha256_hex(info.get("sha256"))
+
+
+def normalize_adapter_identity(value: Any, context: str) -> dict[str, Any]:
+    if not isinstance(value, dict):
+        raise ValueError(f"{context} is missing an adapter fingerprint")
+    weight = (
+        sha256_hex(value.get("weight_sha256"))
+        or sha256_hex(value.get("adapter_weight_sha256"))
+        or sha256_hex(value.get("adapter_model_sha256"))
+        or nested_file_sha256(value, "adapter_model.safetensors")
+    )
+    config = (
+        sha256_hex(value.get("config_sha256"))
+        or sha256_hex(value.get("adapter_config_sha256"))
+        or nested_file_sha256(value, "adapter_config.json")
+    )
+    if not weight or not config:
+        raise ValueError(f"{context} has an incomplete adapter fingerprint")
+    normalized = {
+        "path": str(value.get("path") or ""),
+        "tag": str(value.get("tag") or value.get("run_name") or ""),
+        "config_sha256": config,
+        "weight_file": str(value.get("weight_file") or "adapter_model.safetensors"),
+        "weight_sha256": weight,
+    }
+    expected_weight = sha256_hex(value.get("expected_weight_sha256"))
+    if expected_weight:
+        normalized["expected_weight_sha256"] = expected_weight
+    return normalized
+
+
+def summary_adapter_identity(summary: dict[str, Any], context: str) -> dict[str, Any] | None:
+    if "adapter" in summary:
+        return normalize_adapter_identity(summary["adapter"], context)
+    if "adapter_identity" in summary:
+        return normalize_adapter_identity(summary["adapter_identity"], context)
+    return None
+
+
+def discover_candidate_adapter_pins(root: Path) -> dict[str, dict[str, Any]]:
+    paths = discover_artifact_paths(root, "grid-summary.json")
+    if not paths:
+        return {}
+    if len(paths) != 1:
+        raise ValueError(f"expected one grid-summary.json run manifest, found {len(paths)}")
+    document = json.loads(paths[0].read_text(encoding="utf-8"))
+    adapter_pin = document.get("adapter_pin")
+    if not isinstance(adapter_pin, dict):
+        raise ValueError(f"{paths[0]} is missing the adapter pin")
+    tail = normalize_adapter_identity(adapter_pin, f"{paths[0]} tail adapter pin")
+    if (
+        tail["weight_sha256"] != TAIL_ADAPTER_WEIGHT_SHA256
+        or tail["config_sha256"] != TAIL_ADAPTER_CONFIG_SHA256
+    ):
+        raise ValueError(f"{paths[0]} tail adapter pin does not match the pinned tail adapter")
+    candidate_value = adapter_pin.get("candidate")
+    if candidate_value is None:
+        return {}
+    candidate = normalize_adapter_identity(candidate_value, f"{paths[0]} candidate adapter pin")
+    if candidate["weight_sha256"] == TAIL_ADAPTER_WEIGHT_SHA256:
+        raise ValueError("candidate adapter is identical to the tail adapter")
+    return {candidate["weight_sha256"]: candidate}
+
+
+def classify_system(
+    model: str,
+    prompt_variant: str,
+    decode: str,
+    adapter: dict[str, Any] | None,
+    candidate_pins: dict[str, dict[str, Any]],
+) -> str:
+    if adapter is not None:
+        weight = adapter["weight_sha256"]
+        config = adapter["config_sha256"]
+        if weight == TAIL_ADAPTER_WEIGHT_SHA256 and config == TAIL_ADAPTER_CONFIG_SHA256:
+            return "tail"
+        expected = candidate_pins.get(weight)
+        if expected is not None and config == expected["config_sha256"]:
+            return "candidate"
+        raise ValueError(
+            f"unknown trained adapter fingerprint for {model!r}: "
+            f"weight_sha256={weight} config_sha256={config}"
+        )
+    if model != BASE_MODEL:
+        raise ValueError(f"{model!r} is missing an adapter fingerprint")
     if decode == "regex":
         return "constrained-base"
-    if model != BASE_MODEL:
-        return "tail" if model in TAIL_MODEL_TAGS else "candidate"
     if prompt_variant == "instructed":
         return "four-shot-base"
     return "plain-base"
+
+
+def analysis_systems(candidate_present: bool) -> tuple[str, ...]:
+    return REPLICATION_SYSTEMS if candidate_present else REQUIRED_REPLICATION_SYSTEMS
 
 
 def is_smoke_artifact(root: Path, path: Path) -> bool:
@@ -56,7 +156,9 @@ def discover_artifact_paths(root: Path, filename: str) -> list[Path]:
     return [path for path in sorted(root.rglob(filename)) if not is_smoke_artifact(root, path)]
 
 
-def discover_scored_runs(root: Path) -> dict[tuple[str, int, str], dict[str, Any]]:
+def discover_scored_runs(
+    root: Path, candidate_pins: dict[str, dict[str, Any]]
+) -> dict[tuple[str, int, str], dict[str, Any]]:
     found = {}
     for path in discover_artifact_paths(root, "scored-items.jsonl"):
         summary_path = path.with_name("summary.json")
@@ -65,7 +167,9 @@ def discover_scored_runs(root: Path) -> dict[tuple[str, int, str], dict[str, Any
         summary = json.loads(summary_path.read_text(encoding="utf-8"))
         prompt_variant = str((summary.get("prompt") or {}).get("variant") or "plain")
         decode = str((summary.get("decode") or {}).get("mode") or "")
-        system = classify_system(str(summary.get("model", "")), prompt_variant, decode)
+        model = str(summary.get("model", ""))
+        adapter = summary_adapter_identity(summary, f"{summary_path} adapter identity")
+        system = classify_system(model, prompt_variant, decode, adapter, candidate_pins)
         seed = int(summary.get("seed", 0))
         panel = str(summary.get("split") or path.parent.name)
         key = (system, seed, panel)
@@ -79,6 +183,7 @@ def discover_scored_runs(root: Path) -> dict[tuple[str, int, str], dict[str, Any
             "seed": seed,
             "panel": panel,
             "model": summary.get("model", ""),
+            "adapter": adapter,
             "prompt_variant": prompt_variant,
             "decode": decode,
             "items": list(iter_jsonl(path)),
@@ -102,26 +207,31 @@ def replication_subset_metrics(seed_results: dict[str, dict[str, Any]]) -> dict[
     }
 
 
-def replication_comparison_results(cells: dict[tuple[str, int], list[dict[str, Any]]]) -> dict[str, Any]:
-    if not cells.get(("tail", SEEDS[0])) or not cells.get(("candidate", SEEDS[0])):
-        return {}
+def replication_comparison_results(
+    cells: dict[tuple[str, int], list[dict[str, Any]]], candidate_present: bool
+) -> dict[str, Any]:
     comparisons = {}
-    for trained_system in ("tail", "candidate"):
+    trained_systems = ("tail", "candidate") if candidate_present else ("tail",)
+    for trained_system in trained_systems:
         for base_system in ("four-shot-base", "constrained-base"):
             for trained_metric in ("first_raw", "first3_raw", "top3_final"):
                 label = f"{trained_system}_{trained_metric}_minus_{base_system}_pool_valid"
                 comparisons[label] = paired_bootstrap_difference(
                     cells, trained_system, trained_metric, base_system, "pool_valid", SEEDS
                 )
-    for metric in ("first_raw", "first3_raw", "top3_final", "pool_valid"):
-        comparisons[f"candidate_{metric}_minus_tail_{metric}"] = paired_bootstrap_difference(
-            cells, "candidate", metric, "tail", metric, SEEDS
-        )
+    if candidate_present:
+        for metric in ("first_raw", "first3_raw", "top3_final", "pool_valid"):
+            comparisons[f"candidate_{metric}_minus_tail_{metric}"] = paired_bootstrap_difference(
+                cells, "candidate", metric, "tail", metric, SEEDS
+            )
     return comparisons
 
 
-def analyze_replication(runs: dict[tuple[str, int, str], dict[str, Any]], answers: dict[str, str]) -> dict[str, Any]:
-    missing = [(system, seed) for system in REPLICATION_SYSTEMS for seed in SEEDS if (system, seed, MAIN_PANEL) not in runs]
+def analyze_replication(
+    runs: dict[tuple[str, int, str], dict[str, Any]], answers: dict[str, str], candidate_present: bool
+) -> dict[str, Any]:
+    systems = analysis_systems(candidate_present)
+    missing = [(system, seed) for system in systems for seed in SEEDS if (system, seed, MAIN_PANEL) not in runs]
     if missing:
         raise ValueError(f"missing fresh-main scored runs for {missing}")
     subset_labels = {
@@ -132,7 +242,7 @@ def analyze_replication(runs: dict[tuple[str, int, str], dict[str, Any]], answer
     cells = {}
     strict_cells = {}
     artifacts = []
-    for system in REPLICATION_SYSTEMS:
+    for system in systems:
         seed_subsets = {subset: {} for subset in subset_labels}
         for seed in SEEDS:
             run = runs[(system, seed, MAIN_PANEL)]
@@ -149,6 +259,7 @@ def analyze_replication(runs: dict[tuple[str, int, str], dict[str, Any]], answer
                     "path": str(run["path"]),
                     "sha256": run["sha256"],
                     "model": run["model"],
+                    "adapter": run["adapter"],
                     "decode": run["decode"],
                     "prompt_variant": run["prompt_variant"],
                 }
@@ -167,10 +278,13 @@ def analyze_replication(runs: dict[tuple[str, int, str], dict[str, Any]], answer
             if subset == "all_rows":
                 subset_systems[subset][system].update(report["metrics"])
     comparison_subsets = {
-        "all_rows": {"label": subset_labels["all_rows"], "comparisons": replication_comparison_results(cells)},
+        "all_rows": {
+            "label": subset_labels["all_rows"],
+            "comparisons": replication_comparison_results(cells, candidate_present),
+        },
         "strict_unseen_wording": {
             "label": subset_labels["strict_unseen_wording"],
-            "comparisons": replication_comparison_results(strict_cells),
+            "comparisons": replication_comparison_results(strict_cells, candidate_present),
         },
     }
     subsets = {
@@ -182,6 +296,7 @@ def analyze_replication(runs: dict[tuple[str, int, str], dict[str, Any]], answer
         for subset in subset_labels
     }
     return {
+        "candidate_present": candidate_present,
         "systems": subsets["all_rows"]["systems"],
         "comparisons": subsets["all_rows"]["comparisons"],
         "comparison_subsets": comparison_subsets,
@@ -223,8 +338,10 @@ def analyze_authorship(
     runs: dict[tuple[str, int, str], dict[str, Any]],
     answers: dict[str, str],
     scoring_specs: dict[str, dict[str, Any]],
+    candidate_present: bool,
 ) -> dict[str, Any]:
-    missing = [(system, seed) for system in REPLICATION_SYSTEMS for seed in SEEDS if (system, seed, AUTHORSHIP_PANEL) not in runs]
+    systems = analysis_systems(candidate_present)
+    missing = [(system, seed) for system in systems for seed in SEEDS if (system, seed, AUTHORSHIP_PANEL) not in runs]
     if missing:
         raise ValueError(f"missing fresh-authorship scored runs for {missing}")
     per_system = {}
@@ -232,7 +349,7 @@ def analyze_authorship(
     bootstrap_cells: dict[str, dict[tuple[str, int], list[dict[str, Any]]]] = {
         key: {} for key in authorship_bootstrap_metric_rows({"rows": []})
     }
-    for system in REPLICATION_SYSTEMS:
+    for system in systems:
         seed_results = {}
         metric_cells = {key: {} for key in bootstrap_cells}
         for seed in SEEDS:
@@ -261,6 +378,7 @@ def analyze_authorship(
                     "path": str(run["path"]),
                     "sha256": run["sha256"],
                     "model": run["model"],
+                    "adapter": run["adapter"],
                     "decode": run["decode"],
                     "prompt_variant": run["prompt_variant"],
                 }
@@ -271,34 +389,51 @@ def analyze_authorship(
     comparisons = {}
     for metric in bootstrap_cells:
         metric_key = metric
-        for trained_system in ("tail", "candidate"):
+        trained_systems = ("tail", "candidate") if candidate_present else ("tail",)
+        for trained_system in trained_systems:
             for base_system in ("four-shot-base", "constrained-base"):
                 comparisons[f"{trained_system}_{metric}_minus_{base_system}"] = paired_bootstrap_difference(
                     bootstrap_cells[metric], trained_system, metric_key, base_system, metric_key, SEEDS
                 )
-        comparisons[f"candidate_{metric}_minus_tail_{metric}"] = paired_bootstrap_difference(
-            bootstrap_cells[metric], "candidate", metric_key, "tail", metric_key, SEEDS
-        )
-    return {"systems": per_system, "comparisons": comparisons, "artifacts": artifacts}
+        if candidate_present:
+            comparisons[f"candidate_{metric}_minus_tail_{metric}"] = paired_bootstrap_difference(
+                bootstrap_cells[metric], "candidate", metric_key, "tail", metric_key, SEEDS
+            )
+    return {
+        "candidate_present": candidate_present,
+        "systems": per_system,
+        "comparisons": comparisons,
+        "artifacts": artifacts,
+    }
 
 
-def discover_teacher_scores(root: Path) -> list[dict[str, Any]]:
+def discover_teacher_scores(root: Path, candidate_pins: dict[str, dict[str, Any]]) -> list[dict[str, Any]]:
     output = []
+    seen = {}
     for path in discover_artifact_paths(root, "teacher-forced-scores.jsonl"):
         summary_path = path.with_name("teacher-forced-summary.json")
         if not summary_path.is_file():
             continue
         summary = json.loads(summary_path.read_text(encoding="utf-8"))
         rows = list(iter_jsonl(path))
-        system = classify_system(str(summary.get("model", "")), str(summary.get("prompt_variant", "")), "filter")
+        model = str(summary.get("model", ""))
+        adapter = summary_adapter_identity(summary, f"{summary_path} adapter identity")
+        prompt_variant = str(summary.get("prompt_variant", ""))
+        seed = int(summary.get("seed", 0))
+        system = classify_system(model, prompt_variant, "filter", adapter, candidate_pins)
+        key = (system, seed, prompt_variant)
+        if key in seen:
+            raise ValueError(f"duplicate teacher-forced role for {key}: {path} and {seen[key]}")
+        seen[key] = path
         output.append(
             {
                 "path": str(path),
                 "sha256": sha256_file(path),
                 "system": system,
                 "model": summary.get("model", ""),
-                "prompt_variant": summary.get("prompt_variant", ""),
-                "seed": int(summary.get("seed", 0)),
+                "adapter": adapter,
+                "prompt_variant": prompt_variant,
+                "seed": seed,
                 "rows": rows,
                 "metrics": teacher_forced_metrics(rows),
             }
@@ -319,7 +454,9 @@ def discover_memory_summaries(root: Path) -> list[dict[str, Any]]:
 
 def auxiliary_completeness(document: dict[str, Any]) -> dict[str, Any]:
     teacher_systems = {str(row.get("system")) for row in document["authorship_teacher_forced"]}
-    expected = {"tail", "candidate", "four-shot-base"}
+    expected = {"tail", "four-shot-base"}
+    if document.get("candidate_present"):
+        expected.add("candidate")
     return {
         "expected_teacher_forced_systems": sorted(expected),
         "missing_teacher_forced_systems": sorted(expected - teacher_systems),
@@ -340,7 +477,9 @@ def check_manifest_hashes(
 
 
 def analyze(root: Path, fresh_eval_dir: Path, output_path: Path) -> dict[str, Any]:
-    runs = discover_scored_runs(root)
+    candidate_pins = discover_candidate_adapter_pins(root)
+    runs = discover_scored_runs(root, candidate_pins)
+    candidate_present = bool(candidate_pins) or any(system == "candidate" for system, _seed, _panel in runs)
     manifest = json.loads((fresh_eval_dir / "manifest.json").read_text(encoding="utf-8"))
     manifest_problems = check_manifest_hashes(runs, manifest)
     main_answers = load_answer_map(fresh_eval_dir / "main" / "hidden-answers.jsonl")
@@ -348,16 +487,19 @@ def analyze(root: Path, fresh_eval_dir: Path, output_path: Path) -> dict[str, An
     scoring_specs = {
         str(row["id"]): row for row in read_jsonl(fresh_eval_dir / "authorship" / "scoring-input.jsonl")
     }
+    replication = analyze_replication(runs, main_answers, candidate_present)
+    authorship_generation = analyze_authorship(runs, authorship_answers, scoring_specs, candidate_present)
     document = {
         "schema": 1,
         "kind": "sealed-fresh-prospective-analysis",
         "artifact_root": {"path": str(root), "note": "local copy of immutable post-seal run artifacts"},
         "fresh_eval_dir": str(fresh_eval_dir),
+        "candidate_present": candidate_present,
         "manifest_hash_problems": manifest_problems,
         "manifest_hashes_match": not manifest_problems,
-        "replication": analyze_replication(runs, main_answers),
-        "authorship_generation": analyze_authorship(runs, authorship_answers, scoring_specs),
-        "authorship_teacher_forced": discover_teacher_scores(root),
+        "replication": replication,
+        "authorship_generation": authorship_generation,
+        "authorship_teacher_forced": discover_teacher_scores(root, candidate_pins),
         "memory_privacy": discover_memory_summaries(root),
     }
     document["auxiliary_completeness"] = auxiliary_completeness(document)
@@ -380,12 +522,12 @@ def main() -> None:
     strict_rows = replication["subsets"]["strict_unseen_wording"]["systems"]
     print(
         "fresh replication first_raw all-rows: "
-        + ", ".join(f"{system}={100.0 * all_rows[system]['metrics']['first_raw']['rate']:.2f}%" for system in REPLICATION_SYSTEMS)
+        + ", ".join(f"{system}={100.0 * data['metrics']['first_raw']['rate']:.2f}%" for system, data in all_rows.items())
     )
     print(
         "fresh replication first_raw strict-unseen-wording: "
         + ", ".join(
-            f"{system}={100.0 * strict_rows[system]['metrics']['first_raw']['rate']:.2f}%" for system in REPLICATION_SYSTEMS
+            f"{system}={100.0 * data['metrics']['first_raw']['rate']:.2f}%" for system, data in strict_rows.items()
         )
     )
     print(f"wrote {args.output}")

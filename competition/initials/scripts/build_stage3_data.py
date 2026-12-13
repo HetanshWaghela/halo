@@ -235,6 +235,13 @@ def read_exclude_texts(path: Path) -> set[str]:
         return {normalize_words(line.rstrip("\n")) for line in handle if line.strip()}
 
 
+def require_exclude_entries(entries: set[Any], path: Path, label: str) -> None:
+    if not path.is_file():
+        raise FileNotFoundError(f"{label} exclude file is missing: {path}")
+    if not entries:
+        raise ValueError(f"{label} exclude file is empty: {path}")
+
+
 def validation_panel_paths(validation_dir: Path) -> list[Path]:
     return sorted(validation_dir.glob("val-*.jsonl"))
 
@@ -257,6 +264,8 @@ def audit_contamination(rows: list[dict[str, Any]], validation_dir: Path) -> dic
     exclude_dialogue_path = validation_dir / "exclude-dialogue-ids-u.txt"
     excluded_texts = read_exclude_texts(exclude_text_path)
     excluded_dialogues = read_exclude_dialogues(exclude_dialogue_path)
+    require_exclude_entries(excluded_texts, exclude_text_path, "target-text contamination")
+    require_exclude_entries(excluded_dialogues, exclude_dialogue_path, "dialogue-id contamination")
     text_hits = sorted(training_words & excluded_texts)
     dialogue_hits = sorted(training_dialogues & excluded_dialogues)
 

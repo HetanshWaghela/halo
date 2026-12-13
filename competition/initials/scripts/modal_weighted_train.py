@@ -356,6 +356,23 @@ def fresh_volume_dir(path: Path) -> Path:
     return path
 
 
+def check_launch_checkout(allow_dirty: bool) -> bool:
+    dirty = modal_app.repo_is_dirty()
+    if dirty and not allow_dirty:
+        raise ValueError(
+            "stage-3 training requires a clean committed checkout; commit or stash the changes, "
+            "or pass --allow-dirty explicitly"
+        )
+    if dirty:
+        print(
+            "warning: --allow-dirty accepted a dirty checkout; the recorded HEAD is not sufficient provenance",
+            flush=True,
+        )
+    elif allow_dirty:
+        print("note: --allow-dirty was supplied with a clean checkout", flush=True)
+    return dirty
+
+
 def run_stage3_arm(
     run_name: str,
     arm: str,
@@ -372,6 +389,8 @@ def run_stage3_arm(
     smoke_steps: int = SMOKE_STEPS,
     expected_adapter_config_sha256: str = "",
     expected_adapter_weight_sha256: str = "",
+    allow_dirty: bool = False,
+    dirty_checkout: bool = False,
 ) -> dict[str, Any]:
     start = time.time()
     os.chdir("/workspace")
@@ -388,6 +407,8 @@ def run_stage3_arm(
         "files": require_adapter_identity(adapter, expected_adapter_config_sha256, expected_adapter_weight_sha256),
     }
     modal_app.print_identity(commit, digest)
+    if allow_dirty:
+        print(f"allow_dirty=true dirty_checkout={str(dirty_checkout).lower()}", flush=True)
     checkpoint_root = link_checkpoints(commit)
     persist_root = fresh_volume_dir(modal_serve.VOLUME_ROOT / "stage3-ce" / run_name)
     output_name = modal_serve.clean_name(f"{run_name}-{arm}", "training output name")
@@ -440,6 +461,7 @@ def run_stage3_arm(
         "steps": steps,
         "commit": commit,
         "image_digest": digest,
+        "checkout": {"dirty": dirty_checkout, "allow_dirty": allow_dirty},
         "data": dataset_info,
         "initial_adapter": initial_adapter_info,
         "recipe": recipe,
@@ -468,6 +490,7 @@ def run_stage3_arm(
             "arm": arm,
             "commit": commit,
             "image_digest": digest,
+            "checkout": {"dirty": dirty_checkout, "allow_dirty": allow_dirty},
             "billed_seconds": billed,
             "returncode": 2 if training["stopped"] else int(training["returncode"] or 0),
         },
@@ -505,6 +528,8 @@ def stage3_train_arm(
     smoke_steps: int,
     expected_adapter_config_sha256: str = "",
     expected_adapter_weight_sha256: str = "",
+    allow_dirty: bool = False,
+    dirty_checkout: bool = False,
 ) -> dict[str, Any]:
     return run_stage3_arm(
         run_name,
@@ -521,6 +546,8 @@ def stage3_train_arm(
         smoke_steps=smoke_steps,
         expected_adapter_config_sha256=expected_adapter_config_sha256,
         expected_adapter_weight_sha256=expected_adapter_weight_sha256,
+        allow_dirty=allow_dirty,
+        dirty_checkout=dirty_checkout,
     )
 
 
@@ -538,8 +565,10 @@ def main(
     smoke_steps: int = SMOKE_STEPS,
     expected_adapter_config_sha256: str = "",
     expected_adapter_weight_sha256: str = "",
+    allow_dirty: bool = False,
 ) -> None:
     commit = modal_app.repo_commit()
+    dirty_checkout = check_launch_checkout(allow_dirty)
     digest = modal_app.image_digest()
     if mode not in {"train", "smoke"}:
         raise ValueError("mode must be train or smoke")
@@ -568,6 +597,8 @@ def main(
         smoke_steps,
         expected_adapter_config_sha256=expected_adapter_config_sha256,
         expected_adapter_weight_sha256=expected_adapter_weight_sha256,
+        allow_dirty=allow_dirty,
+        dirty_checkout=dirty_checkout,
     )
     document = modal_serve.require_detached_receipt(
         modal_serve.wait_for_detached_call(call, f"stage-3 arm {arm}"), call, f"stage-3 arm {arm}"

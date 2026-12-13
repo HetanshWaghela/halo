@@ -134,6 +134,67 @@ class BuildStage3DataTest(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "exact wording overlaps"):
                 audit_contamination(built, validation)
 
+    def test_contamination_audit_refuses_missing_or_empty_exclude_files(self):
+        control, tail, _incompatible = small_fixture()
+        contract = LayoutContract(rows=32, typing_rows=28, replay_rows=4)
+        built = build_rows(control, tail, {"long_service": 1, "short_service": 1}, contract)
+        with tempfile.TemporaryDirectory() as temporary:
+            validation = Path(temporary)
+            with self.assertRaisesRegex(FileNotFoundError, "target-text contamination.*missing"):
+                audit_contamination(built, validation)
+
+            (validation / "exclude-target-texts-u.txt").write_text("\n", encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "target-text contamination.*empty"):
+                audit_contamination(built, validation)
+
+            (validation / "exclude-target-texts-u.txt").write_text("unrelated excluded text\n", encoding="utf-8")
+            with self.assertRaisesRegex(FileNotFoundError, "dialogue-id contamination.*missing"):
+                audit_contamination(built, validation)
+
+            (validation / "exclude-dialogue-ids-u.txt").write_text("# source\tdialogue_id\n", encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "dialogue-id contamination.*empty"):
+                audit_contamination(built, validation)
+
+    def test_skip_contamination_audit_bypasses_exclude_files_explicitly(self):
+        control, tail, _incompatible = small_fixture()
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            control_path = root / "control.jsonl"
+            tail_path = root / "tail.jsonl"
+            output = root / "proposed.jsonl"
+            write_jsonl(control_path, control)
+            write_jsonl(tail_path, tail)
+            validation = root / "validation"
+            validation.mkdir()
+            args = parse_args(
+                [
+                    "--control",
+                    str(control_path),
+                    "--tail",
+                    str(tail_path),
+                    "--output",
+                    str(output),
+                    "--validation-dir",
+                    str(validation),
+                    "--expected-control-sha256",
+                    "",
+                    "--expected-tail-sha256",
+                    "",
+                    "--quotas-json",
+                    '{"long_service": 1, "short_service": 1}',
+                    "--rows",
+                    "32",
+                    "--typing-rows",
+                    "28",
+                    "--replay-rows",
+                    "4",
+                    "--skip-contamination-audit",
+                ]
+            )
+            manifest = build_and_write(args)
+            self.assertEqual({"skipped": True}, manifest["contamination"])
+            self.assertEqual(32, manifest["summary"]["rows"])
+
     def test_reference_input_hash_constants_are_the_pinned_values(self):
         self.assertEqual("3c452f1465c157af3e05cd3dfa924e33524f021b7565f9d7b1a7b6ba27666d61", CONTROL_SHA256)
         self.assertEqual("cf82ed9b80b9c53e9235dd9b55013e2e0b133e19e1d5d29890488bc57cc7bf73", TAIL_SHA256)
