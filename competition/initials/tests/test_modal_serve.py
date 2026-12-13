@@ -23,7 +23,16 @@ FRESH_GRID_PATH = modal_serve.REPO_ROOT / "competition/initials/evaluation/grids
 FRESH_CANDIDATE_INPUT = {
     "run_name": "r10-winning-arm-v1",
     "adapter_path": "/mnt/halo/stage3-ce/r10-winning-arm-v1/checkpoint-1024",
+    "supplied_adapter_path": "/mnt/halo/stage3-ce/r10-winning-arm-v1/checkpoint-1024",
+    "resolved_adapter_path": "/mnt/halo/stage3-ce/r10-winning-arm-v1/checkpoint-1024",
     "adapter_sha256": "b" * 64,
+    "adapter_config_sha256": "c" * 64,
+    "candidate_standin": False,
+    "run_name_binding": {
+        "mechanism": "checkpoint_parent_run_directory",
+        "checkpoint_parent_run_name": "r10-winning-arm-v1",
+        "standin_override_supplied": False,
+    },
 }
 
 
@@ -902,7 +911,7 @@ class ModalServeTest(unittest.TestCase):
                 expanded = modal_serve.expand_grid_entries([entry])
                 adapters, rank = modal_serve.grid_adapters(expanded)
             self.assertEqual(128, rank)
-            self.assertEqual([("run-checkpoint-10", adapter)], adapters)
+            self.assertEqual([("run-checkpoint-10", adapter.resolve())], adapters)
             command = modal_serve.vllm_launch_command(8123, adapters, max_lora_rank=rank)
             self.assertEqual("128", command[command.index("--max-lora-rank") + 1])
             self.assertEqual(128, modal_serve.supported_lora_rank(100))
@@ -1607,7 +1616,7 @@ class ModalServeTest(unittest.TestCase):
                     self.assertNotIn("adapter", summary)
                 else:
                     adapter = volume / entry["model"]
-                    self.assertEqual(str(adapter), summary["adapter"]["path"])
+                    self.assertEqual(str(adapter.resolve()), summary["adapter"]["path"])
                     self.assertEqual(sha256_file(adapter / "adapter_config.json"), summary["adapter"]["config_sha256"])
                     self.assertEqual(
                         sha256_file(adapter / "adapter_model.safetensors"), summary["adapter"]["weight_sha256"]
@@ -2279,11 +2288,15 @@ class FreshCustomPanelTest(unittest.TestCase):
 
     def test_candidate_adapter_inputs_bind_the_grid_and_name_the_candidate(self):
         candidate = modal_serve.candidate_adapter_input(
-            "winner run!", "stage3-ce/winner/checkpoint-1024", "A" * 64
+            "winner run!", "stage3-ce/winner-run/checkpoint-1024", "A" * 64, "C" * 64
         )
         self.assertEqual("winner-run", candidate["run_name"])
-        self.assertEqual("/mnt/halo/stage3-ce/winner/checkpoint-1024", candidate["adapter_path"])
+        self.assertEqual("/mnt/halo/stage3-ce/winner-run/checkpoint-1024", candidate["adapter_path"])
+        self.assertEqual("stage3-ce/winner-run/checkpoint-1024", candidate["supplied_adapter_path"])
+        self.assertEqual("/mnt/halo/stage3-ce/winner-run/checkpoint-1024", candidate["resolved_adapter_path"])
         self.assertEqual("a" * 64, candidate["adapter_sha256"])
+        self.assertEqual("c" * 64, candidate["adapter_config_sha256"])
+        self.assertEqual("checkpoint_parent_run_directory", candidate["run_name_binding"]["mechanism"])
         entries = modal_serve.load_grid(FRESH_GRID_PATH, candidate=candidate)
         candidate_rows = [entry for entry in entries if "candidate_identity" in entry]
         self.assertEqual(1, len(candidate_rows))
@@ -2295,38 +2308,118 @@ class FreshCustomPanelTest(unittest.TestCase):
         self.assertEqual(3, len(candidate_expanded))
         self.assertTrue(all(entry["output_tag"].startswith("winner-run-") for entry in candidate_expanded))
         with self.assertRaisesRegex(ValueError, "supplied together"):
-            modal_serve.candidate_adapter_input("winner", "", "a" * 64)
+            modal_serve.candidate_adapter_input("winner", "", "a" * 64, "c" * 64)
+        with self.assertRaisesRegex(ValueError, "supplied together"):
+            modal_serve.candidate_adapter_input("winner", "stage3-ce/winner/checkpoint-1024", "a" * 64, "")
+        with self.assertRaisesRegex(ValueError, "--candidate-standin requires"):
+            modal_serve.candidate_adapter_input("", "", "", "", standin=True)
         with self.assertRaisesRegex(ValueError, "64 hexadecimal"):
-            modal_serve.candidate_adapter_input("winner", "checkpoint", "not-a-sha")
+            modal_serve.candidate_adapter_input("winner", "checkpoint", "not-a-sha", "c" * 64)
+        with self.assertRaisesRegex(ValueError, "config-sha256 must be 64 hexadecimal"):
+            modal_serve.candidate_adapter_input("winner", "checkpoint", "a" * 64, "not-a-sha")
         with self.assertRaisesRegex(ValueError, "identical to the pinned tail"):
             modal_serve.candidate_adapter_input(
-                "winner", "checkpoint", modal_serve.PINNED_FRESH_ADAPTER_SHA256["adapter_model.safetensors"]
+                "winner",
+                "stage3-ce/winner/checkpoint-1024",
+                modal_serve.PINNED_FRESH_ADAPTER_SHA256["adapter_model.safetensors"],
+                "c" * 64,
             )
         with self.assertRaisesRegex(ValueError, "requires --candidate-run-name"):
             modal_serve.load_grid(FRESH_GRID_PATH)
 
+    def test_volume_path_rejects_traversal_and_resolves_symlinks_before_containment(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            volume = root / "volume"
+            volume.mkdir()
+            outside = root / "outside"
+            outside.mkdir()
+            real = volume / "real"
+            real.mkdir()
+            (volume / "alias").symlink_to(real, target_is_directory=True)
+            (volume / "escape").symlink_to(outside, target_is_directory=True)
+            with mock.patch.object(modal_serve, "VOLUME_ROOT", volume):
+                with self.assertRaisesRegex(ValueError, "must not contain '..'"):
+                    modal_serve.volume_path("real/../alias")
+                with self.assertRaisesRegex(ValueError, "must not contain '..'"):
+                    modal_serve.volume_path("/mnt/halo/../../workspace/candidate")
+                with self.assertRaisesRegex(ValueError, "must be under"):
+                    modal_serve.volume_path("escape")
+                self.assertEqual(real.resolve(), modal_serve.volume_path("alias"))
+
+    def test_candidate_tail_path_alias_is_refused_after_symlink_resolution(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            volume = root / "volume"
+            tail = volume / "adapters" / "round10" / "friday-instruction-tail" / "checkpoint-1024"
+            tail.mkdir(parents=True)
+            (volume / "tail-alias").symlink_to(tail, target_is_directory=True)
+            with (
+                mock.patch.object(modal_serve, "VOLUME_ROOT", volume),
+                mock.patch.object(modal_serve, "PINNED_FRESH_ADAPTER", tail),
+                self.assertRaisesRegex(ValueError, "must not resolve to the pinned tail"),
+            ):
+                modal_serve.candidate_adapter_input("winner", "tail-alias", "b" * 64, "c" * 64)
+
+    def test_candidate_run_name_mismatch_is_refused_and_standin_override_is_recorded(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            volume = Path(temporary) / "volume"
+            volume.mkdir(parents=True)
+            with mock.patch.object(modal_serve, "VOLUME_ROOT", volume):
+                with self.assertRaisesRegex(ValueError, "parent run directory 'other'.*--candidate-run-name 'winner'"):
+                    modal_serve.candidate_adapter_input(
+                        "winner", "stage3-ce/other/checkpoint-1024", "b" * 64, "c" * 64
+                    )
+                standin = modal_serve.candidate_adapter_input(
+                    "winner", "stage3-ce/other/checkpoint-1024", "b" * 64, "c" * 64, standin=True
+                )
+            self.assertEqual("candidate_standin_override", standin["run_name_binding"]["mechanism"])
+            self.assertTrue(standin["run_name_binding"]["standin_override_supplied"])
+            self.assertEqual("other", standin["run_name_binding"]["checkpoint_parent_run_name"])
+
     def test_candidate_adapter_file_hash_is_verified_before_use(self):
         with tempfile.TemporaryDirectory() as temporary:
-            volume = Path(temporary)
-            adapter = volume / "candidate"
-            adapter.mkdir()
+            volume = Path(temporary) / "volume"
+            adapter = volume / "stage3-ce" / "winner" / "checkpoint-1024"
+            adapter.mkdir(parents=True)
             (adapter / "adapter_config.json").write_text('{"r": 16}\n', encoding="utf-8")
             (adapter / "adapter_model.safetensors").write_bytes(b"candidate weights")
             digest = sha256_file(adapter / "adapter_model.safetensors")
-            identity = {"run_name": "winner", "adapter_path": "candidate", "adapter_sha256": digest}
+            config_digest = sha256_file(adapter / "adapter_config.json")
+            identity = {
+                "run_name": "winner",
+                "adapter_path": "stage3-ce/winner/checkpoint-1024",
+                "supplied_adapter_path": "stage3-ce/winner/checkpoint-1024",
+                "adapter_sha256": digest,
+                "adapter_config_sha256": config_digest,
+                "candidate_standin": False,
+            }
             entries = [{"model": "bound-candidate-path", "candidate_identity": identity}]
             with mock.patch.object(modal_serve, "VOLUME_ROOT", volume):
                 verified = modal_serve.verify_candidate_adapter_file(entries)
                 self.assertEqual("winner", verified["run_name"])
-                self.assertEqual(str(adapter), verified["path"])
+                self.assertEqual(str(adapter.resolve()), verified["path"])
+                self.assertEqual("stage3-ce/winner/checkpoint-1024", verified["supplied_path"])
+                self.assertEqual(str(adapter.resolve()), verified["resolved_path"])
+                self.assertEqual("checkpoint_parent_run_directory", verified["run_name_binding"]["mechanism"])
                 self.assertEqual(16, verified["rank"])
                 self.assertEqual(digest, verified["files"]["adapter_model.safetensors"]["sha256"])
-                self.assertEqual(
-                    sha256_file(adapter / "adapter_config.json"), verified["files"]["adapter_config.json"]["sha256"]
-                )
+                self.assertEqual(config_digest, verified["files"]["adapter_config.json"]["sha256"])
+                self.assertEqual(str(adapter.resolve()), entries[0]["model"])
+                self.assertEqual(str(adapter.resolve()), entries[0]["candidate_identity"]["adapter_path"])
+                bad_config = [dict(entries[0], candidate_identity=dict(identity, adapter_config_sha256="0" * 64))]
+                with self.assertRaisesRegex(ValueError, "candidate adapter config hash mismatch"):
+                    modal_serve.verify_candidate_adapter_file(bad_config)
                 bad = [dict(entries[0], candidate_identity=dict(identity, adapter_sha256="0" * 64))]
                 with self.assertRaisesRegex(ValueError, "candidate adapter hash mismatch"):
                     modal_serve.verify_candidate_adapter_file(bad)
+                with (
+                    mock.patch.dict(
+                        modal_serve.PINNED_FRESH_ADAPTER_SHA256, {"adapter_model.safetensors": digest}
+                    ),
+                    self.assertRaisesRegex(ValueError, "identical to the pinned tail"),
+                ):
+                    modal_serve.verify_candidate_adapter_file(entries)
                 inconsistent = [entries[0], dict(entries[0], candidate_identity=dict(identity, run_name="other"))]
                 with self.assertRaisesRegex(ValueError, "inconsistent candidate"):
                     modal_serve.verify_candidate_adapter_file(inconsistent)
@@ -2341,18 +2434,30 @@ class FreshCustomPanelTest(unittest.TestCase):
             (adapter / "adapter_config.json").write_text('{"r": 16}\n', encoding="utf-8")
             (adapter / "adapter_model.safetensors").write_bytes(b"candidate weights")
             digest = sha256_file(adapter / "adapter_model.safetensors")
+            config_digest = sha256_file(adapter / "adapter_config.json")
             spec = {
                 "adapter": adapter,
                 "tag": "winner",
-                "candidate_identity": {"run_name": "winner", "adapter_path": str(adapter), "adapter_sha256": digest},
+                "candidate_identity": {
+                    "run_name": "winner",
+                    "adapter_path": str(adapter),
+                    "adapter_sha256": digest,
+                    "adapter_config_sha256": config_digest,
+                },
             }
             identity = modal_serve.adapter_identity_for_spec(spec)
             self.assertEqual(digest, identity["weight_sha256"])
             self.assertEqual(digest, identity["expected_weight_sha256"])
-            self.assertEqual(sha256_file(adapter / "adapter_config.json"), identity["config_sha256"])
-            spec["candidate_identity"] = dict(spec["candidate_identity"], adapter_sha256="0" * 64)
+            self.assertEqual(config_digest, identity["config_sha256"])
+            self.assertEqual(config_digest, identity["expected_config_sha256"])
+            weight_bad = dict(spec)
+            weight_bad["candidate_identity"] = dict(spec["candidate_identity"], adapter_sha256="0" * 64)
             with self.assertRaisesRegex(ValueError, "hash mismatch before generation"):
-                modal_serve.adapter_identity_for_spec(spec)
+                modal_serve.adapter_identity_for_spec(weight_bad)
+            config_bad = dict(spec)
+            config_bad["candidate_identity"] = dict(spec["candidate_identity"], adapter_config_sha256="0" * 64)
+            with self.assertRaisesRegex(ValueError, "config hash mismatch before generation"):
+                modal_serve.adapter_identity_for_spec(config_bad)
 
     def test_fresh_tree_verification_rejects_untracked_files(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -2555,6 +2660,10 @@ class FreshSmokeGateTest(unittest.TestCase):
         self.assertEqual(0, evidence["non_empty_letter_valid_draws"])
         self.assertIsNone(evidence["minimum_non_empty_letter_valid_draws"])
         self.assertFalse(evidence["valid_draw_minimum_enforced"])
+        self.assertEqual(0, evidence["seqlogprob_candidate_count"])
+        self.assertIsNone(evidence["minimum_seqlogprob_candidate_count"])
+        self.assertFalse(evidence["seqlogprob_candidate_count_enforced"])
+        self.assertTrue(evidence["seqlogprob_positive_count_exempt"])
         self.assertEqual(128, sum(evidence["finish_reasons"].values()))
 
     def test_base_filter_generation_accepts_the_zero_valid_evidence_row(self):
@@ -2590,6 +2699,23 @@ class FreshSmokeGateTest(unittest.TestCase):
         self.assertEqual(117, evidence["non_empty_letter_valid_draws"])
         self.assertEqual(32, evidence["minimum_non_empty_letter_valid_draws"])
         self.assertTrue(evidence["valid_draw_minimum_enforced"])
+        self.assertEqual(12, evidence["seqlogprob_candidate_count"])
+        self.assertEqual(1, evidence["minimum_seqlogprob_candidate_count"])
+        self.assertTrue(evidence["seqlogprob_candidate_count_enforced"])
+        self.assertFalse(evidence["seqlogprob_positive_count_exempt"])
+
+    def test_non_exempt_seqlogprob_evidence_with_zero_scored_candidates_fails(self):
+        item = self.smoke_evidence_item("fresh-smoke-trained-filter-scored.jsonl")
+        for candidate in item["candidates"]:
+            candidate.pop("seqlogprob", None)
+        options = modal_serve.EvaluationOptions(decode="filter", rank="seqlogprob", draws=128)
+        with tempfile.TemporaryDirectory() as temporary:
+            output = Path(temporary)
+            for system in ("tail-filter-seqlogprob", "candidate-filter-seqlogprob"):
+                with self.subTest(system=system):
+                    write_jsonl(output / "scored-items.jsonl", [item])
+                    with self.assertRaisesRegex(RuntimeError, "zero seqlogprob-scored candidates"):
+                        modal_serve.validate_fresh_smoke_items(output, 1, options, system=system)
 
     def test_trained_filter_evidence_with_31_valid_draws_fails(self):
         item = self.smoke_evidence_item("fresh-smoke-trained-filter-scored.jsonl")
@@ -2770,6 +2896,30 @@ class FreshSmokeGateTest(unittest.TestCase):
             prepare_data.assert_not_called()
             smoke_gate.assert_not_called()
             fresh_input.assert_not_called()
+
+    def test_grid_aborts_before_server_startup_when_candidate_config_verification_fails(self):
+        entries = load_fresh_grid()
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            with (
+                mock.patch.object(modal_serve.os, "chdir"),
+                mock.patch.object(modal_serve, "VOLUME_ROOT", root),
+                mock.patch.object(
+                    modal_serve, "verify_pinned_fresh_adapter_files", return_value={"path": "pinned", "files": {}}
+                ),
+                mock.patch.object(
+                    modal_serve,
+                    "verify_candidate_adapter_file",
+                    side_effect=ValueError("candidate adapter config hash mismatch"),
+                ),
+                mock.patch.object(modal_serve, "vllm_server") as server,
+                mock.patch.object(modal_serve, "prepare_grid_data") as prepare_data,
+                mock.patch.object(modal_serve.volume, "commit"),
+                self.assertRaisesRegex(ValueError, "candidate adapter config hash mismatch"),
+            ):
+                modal_serve.evaluate_grid.local(entries, "candidate-pin-test", "commit", "digest", hard_cap_minutes=1.0)
+            server.assert_not_called()
+            prepare_data.assert_not_called()
 
 
 class FreshRuntimePreflightTest(unittest.TestCase):
@@ -3156,6 +3306,7 @@ class FreshSmokeOnlyTest(unittest.TestCase):
                 candidate_run_name=FRESH_CANDIDATE_INPUT["run_name"],
                 candidate_adapter_path=FRESH_CANDIDATE_INPUT["adapter_path"],
                 candidate_adapter_sha256=FRESH_CANDIDATE_INPUT["adapter_sha256"],
+                candidate_adapter_config_sha256=FRESH_CANDIDATE_INPUT["adapter_config_sha256"],
             )
         ancestry.assert_called_once_with(modal_serve.REPO_ROOT)
         clean_tree.assert_called_once_with(modal_serve.REPO_ROOT)
@@ -3188,6 +3339,7 @@ class FreshSmokeOnlyTest(unittest.TestCase):
                 candidate_run_name=FRESH_CANDIDATE_INPUT["run_name"],
                 candidate_adapter_path=FRESH_CANDIDATE_INPUT["adapter_path"],
                 candidate_adapter_sha256=FRESH_CANDIDATE_INPUT["adapter_sha256"],
+                candidate_adapter_config_sha256=FRESH_CANDIDATE_INPUT["adapter_config_sha256"],
             )
         spawn.assert_not_called()
 

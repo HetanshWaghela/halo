@@ -798,14 +798,16 @@ def parse_pool(value: str) -> str:
 
 
 def volume_path(value: str) -> Path:
-    path = Path(value)
-    if not path.is_absolute():
-        path = VOLUME_ROOT / path
+    supplied = Path(value)
+    if ".." in supplied.parts:
+        raise ValueError(f"volume path must not contain '..': {value}")
+    lexical = supplied if supplied.is_absolute() else VOLUME_ROOT / supplied
+    resolved = lexical.resolve()
     try:
-        path.relative_to(VOLUME_ROOT)
+        resolved.relative_to(VOLUME_ROOT.resolve())
     except ValueError as error:
         raise ValueError(f"volume path must be under {VOLUME_ROOT}: {value}") from error
-    return path
+    return resolved
 
 
 def model_tag(path: Path) -> str:
@@ -839,9 +841,13 @@ def adapter_identity_for_spec(spec: dict[str, Any]) -> dict[str, Any] | None:
     candidate = spec.get("candidate_identity")
     if candidate is not None:
         expected_weight = str(candidate.get("adapter_sha256") or "").lower()
+        expected_config = str(candidate.get("adapter_config_sha256") or "").lower()
         identity["expected_weight_sha256"] = expected_weight
+        identity["expected_config_sha256"] = expected_config
         if identity["weight_sha256"] != expected_weight:
             raise ValueError(f"candidate adapter hash mismatch before generation for {adapter}")
+        if identity["config_sha256"] != expected_config:
+            raise ValueError(f"candidate adapter config hash mismatch before generation for {adapter}")
     return identity
 
 
@@ -875,27 +881,71 @@ def resolve_grid_model(entry: dict[str, Any]) -> dict[str, Any]:
     return {**spec, "tag": tag, "served_model": tag, "candidate_identity": dict(identity)}
 
 
-def candidate_adapter_input(run_name: str, adapter_path: str, adapter_sha256: str) -> dict[str, str] | None:
-    supplied = [bool(run_name), bool(adapter_path), bool(adapter_sha256)]
+def candidate_run_name_binding(adapter: Path, run_name: str, standin: bool) -> dict[str, Any]:
+    checkpoint_parent = adapter.parent.name if adapter.name.startswith("checkpoint-") else ""
+    if standin:
+        mechanism = "candidate_standin_override"
+    elif checkpoint_parent and checkpoint_parent == run_name:
+        mechanism = "checkpoint_parent_run_directory"
+    elif checkpoint_parent:
+        raise ValueError(
+            f"candidate checkpoint parent run directory {checkpoint_parent!r} does not match "
+            f"--candidate-run-name {run_name!r}; pass --candidate-standin for a copied stand-in"
+        )
+    else:
+        raise ValueError(
+            "candidate adapter path must be a checkpoint directory whose parent records the training run; "
+            "pass --candidate-standin for a copied stand-in"
+        )
+    return {
+        "mechanism": mechanism,
+        "checkpoint_parent_run_name": checkpoint_parent,
+        "standin_override_supplied": bool(standin),
+    }
+
+
+def candidate_adapter_input(
+    run_name: str,
+    adapter_path: str,
+    adapter_sha256: str,
+    adapter_config_sha256: str,
+    standin: bool = False,
+) -> dict[str, Any] | None:
+    supplied = [bool(run_name), bool(adapter_path), bool(adapter_sha256), bool(adapter_config_sha256)]
     if not any(supplied):
+        if standin:
+            raise ValueError("--candidate-standin requires the candidate adapter inputs")
         return None
     if not all(supplied):
         raise ValueError(
-            "--candidate-run-name, --candidate-adapter-path and --candidate-adapter-sha256 must be supplied together"
+            "--candidate-run-name, --candidate-adapter-path, --candidate-adapter-sha256 and "
+            "--candidate-adapter-config-sha256 must be supplied together"
         )
     if not re.fullmatch(r"[0-9a-fA-F]{64}", adapter_sha256):
         raise ValueError("--candidate-adapter-sha256 must be 64 hexadecimal characters")
+    if not re.fullmatch(r"[0-9a-fA-F]{64}", adapter_config_sha256):
+        raise ValueError("--candidate-adapter-config-sha256 must be 64 hexadecimal characters")
+    cleaned_run_name = clean_name(run_name, "candidate run name")
+    resolved = volume_path(adapter_path)
     if adapter_sha256.lower() == PINNED_FRESH_ADAPTER_SHA256["adapter_model.safetensors"]:
         raise ValueError("candidate adapter must not be identical to the pinned tail adapter")
+    if resolved == PINNED_FRESH_ADAPTER.resolve():
+        raise ValueError("candidate adapter path must not resolve to the pinned tail adapter")
+    binding = candidate_run_name_binding(resolved, cleaned_run_name, standin)
     return {
-        "run_name": clean_name(run_name, "candidate run name"),
-        "adapter_path": str(volume_path(adapter_path)),
+        "run_name": cleaned_run_name,
+        "adapter_path": str(resolved),
+        "supplied_adapter_path": adapter_path,
+        "resolved_adapter_path": str(resolved),
         "adapter_sha256": adapter_sha256.lower(),
+        "adapter_config_sha256": adapter_config_sha256.lower(),
+        "candidate_standin": bool(standin),
+        "run_name_binding": dict(binding),
     }
 
 
 def bind_candidate_adapter(
-    entries: list[dict[str, Any]], candidate: dict[str, str] | None = None
+    entries: list[dict[str, Any]], candidate: dict[str, Any] | None = None
 ) -> list[dict[str, Any]]:
     uses_candidate = any(entry.get("model") == CANDIDATE_GRID_MODEL for entry in entries)
     if not uses_candidate:
@@ -904,8 +954,8 @@ def bind_candidate_adapter(
         return entries
     if candidate is None:
         raise ValueError(
-            "grid model 'candidate' requires --candidate-run-name, --candidate-adapter-path and "
-            "--candidate-adapter-sha256"
+            "grid model 'candidate' requires --candidate-run-name, --candidate-adapter-path, "
+            "--candidate-adapter-sha256 and --candidate-adapter-config-sha256"
         )
     bound = []
     for entry in entries:
@@ -917,7 +967,7 @@ def bind_candidate_adapter(
     return bound
 
 
-def candidate_identity(entries: list[dict[str, Any]]) -> dict[str, str] | None:
+def candidate_identity(entries: list[dict[str, Any]]) -> dict[str, Any] | None:
     identities = [dict(entry["candidate_identity"]) for entry in entries if "candidate_identity" in entry]
     if not identities:
         return None
@@ -934,20 +984,40 @@ def verify_candidate_adapter_file(entries: list[dict[str, Any]]) -> dict[str, An
     if identity is None:
         return None
     adapter = volume_path(identity["adapter_path"])
+    if adapter == PINNED_FRESH_ADAPTER.resolve():
+        raise ValueError("candidate adapter path must not resolve to the pinned tail adapter")
+    binding = candidate_run_name_binding(
+        adapter, str(identity["run_name"]), bool(identity.get("candidate_standin", False))
+    )
+    expected_config = str(identity.get("adapter_config_sha256") or "").lower()
+    if not re.fullmatch(r"[0-9a-f]{64}", expected_config):
+        raise ValueError("candidate identity is missing a 64-character adapter config SHA-256")
     config = adapter / "adapter_config.json"
     weights = adapter / "adapter_model.safetensors"
     if not config.is_file():
         raise FileNotFoundError(f"candidate adapter config file is missing: {config}")
     if not weights.is_file():
         raise FileNotFoundError(f"candidate adapter weight file is missing: {weights}")
+    config_sha256 = sha256_file(config)
+    if config_sha256 != expected_config:
+        raise ValueError(f"candidate adapter config hash mismatch for {config}")
     actual = sha256_file(weights)
+    if actual == PINNED_FRESH_ADAPTER_SHA256["adapter_model.safetensors"]:
+        raise ValueError("candidate adapter must not be identical to the pinned tail adapter")
     if actual != identity["adapter_sha256"]:
         raise ValueError(f"candidate adapter hash mismatch for {weights}")
-    config_sha256 = sha256_file(config)
+    for entry in entries:
+        if "candidate_identity" in entry:
+            entry["model"] = str(adapter)
+            entry["candidate_identity"]["adapter_path"] = str(adapter)
+            entry["candidate_identity"]["resolved_adapter_path"] = str(adapter)
     return {
         "run_name": identity["run_name"],
         "path": str(adapter),
+        "supplied_path": str(identity.get("supplied_adapter_path") or identity["adapter_path"]),
+        "resolved_path": str(adapter),
         "rank": adapter_rank(adapter),
+        "run_name_binding": binding,
         "files": {
             "adapter_config.json": {"path": str(config), "sha256": config_sha256},
             "adapter_model.safetensors": {"path": str(weights), "sha256": actual},
@@ -2558,12 +2628,26 @@ def validate_fresh_smoke_items(
         invalid_length = [draw for draw in length_draws if not letters_prefix_match(draw, letters)]
         minimum_valid = min(FRESH_SMOKE_MIN_VALID_DRAWS, len(draws))
         required_valid_minimum = None if record_valid_count_only else minimum_valid
+        candidates = item.get("candidates", [])
+        if not isinstance(candidates, list):
+            raise RuntimeError(f"fresh smoke row {row_id} has no candidate list")
+        seqlogprob_scores = [
+            float(candidate.get("seqlogprob"))
+            for candidate in candidates
+            if isinstance(candidate, dict) and "seqlogprob" in candidate
+        ]
+        seqlogprob_row = options.rank in SEQLOGPROB_SMOKE_RANKS
+        seqlogprob_count_exempt = seqlogprob_row and record_valid_count_only
         row_evidence[row_id] = {
             "draws": len(draws),
             "canary": row_id == FRESH_SMOKE_REGEX_CANARY_ROW_ID,
             "non_empty_letter_valid_draws": len(valid_draws),
             "minimum_non_empty_letter_valid_draws": required_valid_minimum,
             "valid_draw_minimum_enforced": required_valid_minimum is not None,
+            "seqlogprob_candidate_count": len(seqlogprob_scores),
+            "minimum_seqlogprob_candidate_count": 1 if seqlogprob_row and not seqlogprob_count_exempt else None,
+            "seqlogprob_candidate_count_enforced": seqlogprob_row and not seqlogprob_count_exempt,
+            "seqlogprob_positive_count_exempt": seqlogprob_count_exempt,
             "finish_reasons": {reason: finish_reason_texts.count(reason) for reason in sorted(set(finish_reason_texts))},
             "finish_reasons_by_draw": finish_reason_texts,
             "finished_draws": len(finished),
@@ -2589,8 +2673,9 @@ def validate_fresh_smoke_items(
         if options.rank in SEQLOGPROB_SMOKE_RANKS:
             if str((item.get("rank") or {}).get("mode")) not in SEQLOGPROB_SMOKE_RANKS:
                 raise RuntimeError(f"fresh smoke row {row_id} did not exercise seqlogprob ranking")
-            scores = [float(candidate.get("seqlogprob")) for candidate in item.get("candidates", []) if "seqlogprob" in candidate]
-            if any(not math.isfinite(value) for value in scores):
+            if not seqlogprob_count_exempt and not seqlogprob_scores:
+                raise RuntimeError(f"fresh smoke row {row_id} has zero seqlogprob-scored candidates")
+            if any(not math.isfinite(value) for value in seqlogprob_scores):
                 raise RuntimeError(f"fresh smoke row {row_id} has a non-finite server sequence logprob")
     return {"row_times": row_times, "row_evidence": row_evidence}
 
@@ -4446,10 +4531,18 @@ def main(
     candidate_run_name: str = "",
     candidate_adapter_path: str = "",
     candidate_adapter_sha256: str = "",
+    candidate_adapter_config_sha256: str = "",
+    candidate_standin: bool = False,
 ) -> None:
     commit = repo_commit()
     digest = image_digest()
-    candidate = candidate_adapter_input(candidate_run_name, candidate_adapter_path, candidate_adapter_sha256)
+    candidate = candidate_adapter_input(
+        candidate_run_name,
+        candidate_adapter_path,
+        candidate_adapter_sha256,
+        candidate_adapter_config_sha256,
+        standin=candidate_standin,
+    )
     if mode == "preflight":
         raise SystemExit(preflight_serve.remote(recipe, commit, digest))
     if mode == "eval":
