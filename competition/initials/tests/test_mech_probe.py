@@ -1,280 +1,494 @@
-"""Unit tests for the mechanistic probe's pure alignment, slicing and schema logic."""
+"""Unit tests for the causal one-letter probe with a tiny KV-sharing toy model."""
 
 import json
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
 
 import torch
-from safetensors.torch import load_file, save_file
 from torch import nn
+from transformers.models.gemma4 import Gemma4Config, Gemma4ForConditionalGeneration, Gemma4TextConfig
 
-from competition.initials.scripts.mech_layer_swap import build_hybrid_adapter, lora_layer
-from competition.initials.scripts.mech_probe import (
-    completion_alignment,
+from competition.initials.evaluation.jsonl import sha256_file
+from competition.initials.scripts.adapter_verify import verify_adapter_weights_hash
+from competition.initials.scripts.mech_causal import (
+    ALL_TRANSPLANT_LAYERS,
+    CONTROL_TOLERANCE,
+    LETTERS,
+    attention_measurements,
+    audit_left_padding,
+    branch_sequence,
+    clustered_interval,
+    edited_source_positions,
     exact_softcap_readout,
-    hidden_state_for_layer,
-    paired_hint_kl_rows,
-    scan_unit_spans,
-    sequence_logprobs_from_scores,
-    stratified_selection,
-    validate_m1_document,
-    validate_m2_document,
-    validate_m2b_document,
-    validate_probe_summary,
+    find_text_model,
+    flip_strata,
+    left_pad_batch,
+    load_prepared_rows,
+    one_token_edit,
+    prediction_position,
+    prediction_positions,
+    preregistered_rules,
+    readout_modules,
+    run_causal_batch,
 )
 
-
-class OffsetTokenizer:
-    def __init__(self, spans):
-        self.spans = spans
-
-    def __call__(self, text, add_special_tokens=False, return_offsets_mapping=True):
-        del add_special_tokens, return_offsets_mapping
-        ids = list(range(1, len(self.spans) + 1))
-        return {"input_ids": ids, "offset_mapping": list(self.spans)}
+REPO_ROOT = Path(__file__).resolve().parents[3]
+CHAT_ROWS = REPO_ROOT / "competition/initials/data/mech_probe_strict.jsonl"
+SERVICE_ROWS = REPO_ROOT / "competition/initials/data/mech_probe_optional_service.jsonl"
+CHAT_SHA256 = "0095f9530051de8344b6b3a7120c6da2314ac98c5e711f186c5c1d66375b1968"
+SERVICE_SHA256 = "36d98634151e232967ae31a12722e2d8b4d1b834602a84f56b7df46cc8386f4c"
 
 
-class ReadoutMathTest(unittest.TestCase):
-    def test_softcap_matches_real_forward_order(self):
-        torch.manual_seed(7)
-        hidden = torch.randn(3, 5, dtype=torch.float32)
-        norm = nn.LayerNorm(5, elementwise_affine=False)
-        head = nn.Linear(5, 11, bias=False)
-        cap = 30.0
-        reference = head(norm(hidden))
-        reference = reference / cap
-        reference = torch.tanh(reference)
-        reference = reference * cap
-        actual = exact_softcap_readout(hidden, norm, head, cap)
-        torch.testing.assert_close(actual, reference, rtol=0.0, atol=0.0)
-        self.assertTrue(torch.all(actual.abs() <= cap))
+class TinyBlock(nn.Module):
+    """Tokenwise block with causal prefix mixing only before the toy KV boundary."""
 
-    def test_hidden_layer_index_accepts_recorded_layers_or_embedding_included(self):
-        states = [torch.full((1, 1, 1), float(index)) for index in range(5)]
-        self.assertEqual(float(hidden_state_for_layer(states, 2, 5).item()), 2.0)
-        embedded = [torch.zeros(1, 1, 1), *states]
-        self.assertEqual(float(hidden_state_for_layer(embedded, 2, 5).item()), 2.0)
-        with self.assertRaises(ValueError):
-            hidden_state_for_layer(states[:3], 2, 5)
+    def __init__(self, dim: int, mixing: bool, seed: int):
+        super().__init__()
+        generator = torch.Generator().manual_seed(seed)
+        self.lin = nn.Linear(dim, dim, bias=False)
+        self.mixlin = nn.Linear(dim, dim, bias=False)
+        with torch.no_grad():
+            self.lin.weight.copy_(torch.randn(dim, dim, generator=generator) * 0.06)
+            self.mixlin.weight.copy_(torch.randn(dim, dim, generator=generator) * 0.06)
+        self.mixing = mixing
 
-
-class WordSlotAlignmentTest(unittest.TestCase):
-    def test_completion_alignment_uses_first_token_overlapping_each_word(self):
-        completion = "I don't go"
-        # I | space+don | apostrophe | t | space+go | <turn|>
-        spans = [(0, 1), (1, 5), (5, 6), (6, 7), (7, 10), (10, 17)]
-        aligned = completion_alignment(OffsetTokenizer(spans), completion)
-        self.assertEqual(aligned["units"], ["I", "don", "t", "go"])
-        self.assertEqual(aligned["unit_token_indices"], [0, 1, 2, 4])
-        self.assertEqual(len(aligned["ids"]), 6)
-
-    def test_scanner_matches_contraction_surface_units(self):
-        spans = scan_unit_spans("I don't have 27th letters.")
-        self.assertEqual([unit for unit, _start, _end in spans], ["I", "don", "'t", "have", "27", "th", "letters"])
+    def forward(self, hidden, *args, **kwargs):
+        del args, kwargs
+        output = hidden + torch.tanh(self.lin(hidden)) * 0.2
+        if self.mixing:
+            counts = torch.arange(1, hidden.shape[1] + 1, device=hidden.device, dtype=hidden.dtype).view(1, -1, 1)
+            prefix = torch.cumsum(hidden, dim=1) / counts
+            output = output + torch.tanh(self.mixlin(prefix)) * 0.2
+        return output
 
 
-def panel_row(target, prompt="Conversation so far: (none)\n\nLetters: x"):
-    return {"target": target, "prompt": prompt}
+class TinyTextModel(nn.Module):
+    def __init__(self, dim: int = 8, vocab: int = 31, layers: int = 16):
+        super().__init__()
+        generator = torch.Generator().manual_seed(11)
+        self.embed_tokens = nn.Embedding(vocab, dim)
+        with torch.no_grad():
+            self.embed_tokens.weight.copy_(torch.randn(vocab, dim, generator=generator) * 0.4)
+        self.layers = nn.ModuleList([TinyBlock(dim, index < 15, 100 + index) for index in range(layers)])
+        self.norm = nn.LayerNorm(dim, elementwise_affine=True)
+        with torch.no_grad():
+            self.norm.weight.copy_(torch.linspace(0.65, 1.35, dim))
+            self.norm.bias.copy_(torch.linspace(-0.05, 0.05, dim))
 
 
-def scored_row(row_id, target, wrong, *, hit=False, in_pool=False):
+class TinyCausalLM(nn.Module):
+    """Tiny eval-only causal model whose first KV-sharing block is block 15."""
+
+    def __init__(self, dim: int = 8, vocab: int = 31, layers: int = 16):
+        super().__init__()
+        self.model = TinyTextModel(dim, vocab, layers)
+        self.lm_head = nn.Linear(dim, vocab, bias=False)
+        generator = torch.Generator().manual_seed(3)
+        with torch.no_grad():
+            self.lm_head.weight.copy_(torch.randn(vocab, dim, generator=generator) * 0.2)
+        self.config = SimpleNamespace(final_logit_softcapping=30.0, pad_token_id=0)
+
+    def forward(
+        self,
+        input_ids,
+        attention_mask=None,
+        position_ids=None,
+        use_cache=False,
+        logits_to_keep=0,
+        **kwargs,
+    ):
+        del attention_mask, position_ids, kwargs
+        if use_cache is not False or logits_to_keep != 0:
+            raise AssertionError("probe forward contract violated")
+        hidden = self.model.embed_tokens(input_ids)
+        for block in self.model.layers:
+            hidden = block(hidden)
+        raw = self.lm_head(self.model.norm(hidden))
+        logits = 30.0 * torch.tanh(raw / 30.0)
+        return SimpleNamespace(logits=logits, attentions=None)
+
+
+def prepared_row(index: int, length: int = 12) -> dict:
+    sequence = [2, 4, 5, 7, 9, 11, 13, 15, 17, 19, 21, 22]
+    if length != 12:
+        sequence = sequence[:length]
     return {
-        "id": row_id,
-        "letters": " ".join(unit[0].lower() for unit in target.split()),
-        "seed": 42,
-        "scores": {"exact_words@3": hit},
-        "pool": {"target_in_pool": hit or in_pool, "letter_valid_samples": 2, "samples": 2},
-        "target_index": 0 if hit else (2 if in_pool else -1),
-        "ranked": [{"text": wrong}],
-        "draws": [wrong],
+        "id": f"row-{index}",
+        "group": f"group-{index // 2}",
+        "domain": "chat" if index % 2 == 0 else "service",
+        "pool": index % 2,
+        "long": 0,
+        "prompt_hash_ok": True,
+        "x": list(sequence),
+        "true": [5, 8],
+        "rival": [5, 6],
+        "sham": [4, 10],
+        "gold_id": 3,
+        "rival_id": 4,
+        "source_position": 5,
+        "sham_position": 4,
+        "prediction_position": len(sequence) - 1,
+        "row_index": index,
     }
 
 
-class ProbeKernelHelperTest(unittest.TestCase):
-    def test_paired_hint_kl_uses_matching_positions_and_full_distribution(self):
-        num_layers = 1
-        # Index zero is the embedding in the recorded tuple; index one is decoder layer zero.
-        gold_states = [torch.zeros(1, 2, 2), torch.tensor([[[0.0, 0.0], [1.0, 0.0]]])]
-        hint_states = [torch.zeros(1, 2, 2), torch.tensor([[[0.0, 0.0], [2.0, 0.0]]])]
-        position = {
-            "batch_index": 0,
-            "row_index": 0,
-            "slot": 0,
-            "prediction_position": 1,
-            "is_first_divergent": True,
-        }
-        rows = paired_hint_kl_rows(
-            gold_states,
-            hint_states,
-            [position],
-            [position],
-            nn.Identity(),
-            nn.Identity(),
-            30.0,
-            torch.device("cpu"),
-            num_layers,
-        )
-        cap = 30.0
-        base = torch.log_softmax(cap * torch.tanh(torch.tensor([1.0, 0.0]) / cap), dim=0)
-        hint = torch.log_softmax(cap * torch.tanh(torch.tensor([2.0, 0.0]) / cap), dim=0)
-        expected = float((torch.exp(hint) * (hint - base)).sum().item())
-        self.assertEqual(len(rows), 1)
-        self.assertAlmostEqual(rows[0]["kl_divergence_nats"], expected, places=6)
-
-    def test_sequence_logprobs_stop_before_end_tokens_and_are_vectorized_by_step(self):
-        scores = (
-            torch.tensor([[1.0, 3.0, 0.0], [2.0, 0.0, 1.0]]),
-            torch.tensor([[0.0, 2.0, 1.0], [0.0, 3.0, 1.0]]),
-            torch.tensor([[5.0, 0.0, 1.0], [0.0, 1.0, 4.0]]),
-        )
-        sequences = torch.tensor(
-            [
-                [99, 98, 1, 2, 0],
-                [99, 98, 1, 1, 2],
-            ]
-        )
-        rows = sequence_logprobs_from_scores(scores, sequences, 2, {2}, 0)
-        first = torch.log_softmax(scores[0], dim=-1)
-        second = torch.log_softmax(scores[1], dim=-1)
-        third = torch.log_softmax(scores[2], dim=-1)
-        self.assertEqual(rows[0]["token_ids"], (1,))
-        self.assertAlmostEqual(rows[0]["seqlogprob"], float(first[0, 1].item()), places=6)
-        self.assertEqual(rows[1]["token_ids"], (1, 1))
-        self.assertAlmostEqual(rows[1]["seqlogprob"], float((first[1, 1] + second[1, 1]).item()), places=6)
-        self.assertEqual(len(rows), 2)
-        del third
-
-
-class StratifiedSamplerTest(unittest.TestCase):
-    def test_sampler_is_deterministic_and_panel_balanced_when_possible(self):
-        scored = {}
-        panels = {}
-        for panel in ("val-long-u", "val-everyday-u"):
-            panel_map = {}
-            rows = []
-            for category in ("hit", "inpool", "absent"):
-                for index in range(3):
-                    row_id = f"{panel}-{category}-{index}"
-                    target = f"hello world{index}"
-                    wrong = target if category == "hit" else f"hello there{index}"
-                    rows.append(scored_row(row_id, target, wrong, hit=category == "hit", in_pool=category == "inpool"))
-                    panel_map[row_id] = panel_row(target)
-            scored[panel] = rows
-            panels[panel] = panel_map
-        first = stratified_selection(scored, panels, seed=42, per_panel_per_category=1)
-        second = stratified_selection(scored, panels, seed=42, per_panel_per_category=1)
-        self.assertEqual(first, second)
-        for category in ("hit", "in_pool_miss", "pool_absent_nonname"):
-            rows = [row for row in first if row["category"] == category]
-            self.assertEqual(len(rows), 2)
-            self.assertEqual({row["panel"] for row in rows}, {"val-long-u", "val-everyday-u"})
-
-
-class HybridAdapterSliceTest(unittest.TestCase):
-    def write_adapter(self, root: Path, offset: float, extra_key: bool = False) -> None:
-        root.mkdir()
-        (root / "adapter_config.json").write_text(json.dumps({"peft_type": "LORA", "r": 2}), encoding="utf-8")
-        tensors = {}
-        for layer in range(3):
-            for matrix in ("lora_A.weight", "lora_B.weight"):
-                key = f"base_model.model.model.language_model.layers.{layer}.self_attn.q_proj.{matrix}"
-                tensors[key] = torch.full((2, 2), offset + layer, dtype=torch.float32)
-        if extra_key:
-            tensors["base_model.model.model.language_model.layers.3.self_attn.q_proj.lora_A.weight"] = torch.ones(2, 2)
-        save_file(tensors, str(root / "adapter_model.safetensors"), metadata={"format": "pt"})
-
-    def test_boundary_slice_key_sets_shapes_and_values(self):
-        with tempfile.TemporaryDirectory() as temporary:
-            root = Path(temporary)
-            lower = root / "lower"
-            upper = root / "upper"
-            output = root / "hybrid"
-            self.write_adapter(lower, 10.0)
-            self.write_adapter(upper, 20.0)
-            receipt = build_hybrid_adapter(lower, upper, output, 1)
-            self.assertEqual(receipt["lower_tensor_count"], 2)
-            self.assertEqual(receipt["upper_tensor_count"], 4)
-            tensors = load_file(str(output / "adapter_model.safetensors"))
-            for key in tensors:
-                layer = lora_layer(key)
-                expected = 10.0 + layer if layer < 1 else 20.0 + layer
-                self.assertEqual(float(tensors[key][0, 0].item()), expected)
-                self.assertEqual(tuple(tensors[key].shape), (2, 2))
-            self.assertIn("adapter_model.safetensors", receipt["output_sha256"])
-
-    def test_mismatched_key_sets_fail(self):
-        with tempfile.TemporaryDirectory() as temporary:
-            root = Path(temporary)
-            lower = root / "lower"
-            upper = root / "upper"
-            self.write_adapter(lower, 10.0)
-            self.write_adapter(upper, 20.0, extra_key=True)
-            with self.assertRaisesRegex(ValueError, "key sets differ"):
-                build_hybrid_adapter(lower, upper, root / "hybrid", 1)
-
-
-class JsonSchemaTest(unittest.TestCase):
-    def test_experiment_document_schemas(self):
-        m1 = {
-            "schema": 1,
-            "experiment": "m1",
-            "base_model": "base",
-            "revision": "rev",
-            "adapters": ["base"],
-            "readout": {"final_norm": "norm", "lm_head": "head", "softcap": 30.0, "formula": "x"},
-            "selection": {},
-            "runtime": {},
-            "decision_inputs": {"m1a": {}, "m1b": {}},
-            "aggregates": [],
-            "first_divergent_records": [],
-        }
-        validate_m1_document(m1)
-        m2 = {
-            "schema": 1,
-            "experiment": "m2",
-            "base_model": "base",
-            "revision": "rev",
-            "attention": {"implementation": "eager", "layers": [4], "first_kv_shared_layer": 15},
-            "selection": {},
-            "runtime": {},
-            "decision_inputs": {"m2b_attention_drift": {}},
-            "aggregates": [],
-        }
-        validate_m2_document(m2)
-        m2b = {
-            "schema": 1,
-            "experiment": "m2b",
-            "base_model": "base",
-            "revision": "rev",
-            "decode": {"draws": 32, "filter": "letters", "ranking": "seqlogprob", "implementation": "test"},
-            "selection": {},
-            "runtime": {},
-            "decision_inputs": {"m2a_kv_boundary": {}},
-            "summaries": [],
-            "rows": [],
-        }
-        validate_m2b_document(m2b)
-        summary = {
-            "schema": 1,
-            "experiment": "summary",
-            "status": "ok",
-            "artifacts": {"m1": "a", "m2_attention": "b", "m2b_layer_swap": "c"},
-            "adapter_sha256": {},
-            "decision_inputs": {},
-            "decision_rules": {"m1a_fires": False, "m1b_fires": False, "m2a_fires": False, "m2b_fires": False},
-            "time": {},
-            "cost": {
-                "h100_hourly_usd": 4.29,
-                "actual_at_wall_time_usd": 0.0,
-                "expected_usd_estimate": 1.29,
-                "hard_cap_usd": 1.79,
-            },
-        }
-        validate_probe_summary(summary)
-        del summary["cost"]["hard_cap_usd"]
+class OneTokenEditTest(unittest.TestCase):
+    def test_branch_prompts_change_exactly_one_token(self):
+        row = prepared_row(0)
+        for branch, position in (("true", 5), ("rival", 5), ("sham", 4)):
+            edited = branch_sequence(row, branch)
+            changed = [index for index, pair in enumerate(zip(row["x"], edited, strict=True)) if pair[0] != pair[1]]
+            self.assertEqual(changed, [position])
+            self.assertEqual(len(edited), len(row["x"]))
         with self.assertRaises(ValueError):
-            validate_probe_summary(summary)
+            one_token_edit(row["x"], 5, row["x"][5])
+        with self.assertRaises(ValueError):
+            one_token_edit(row["x"], len(row["x"]), 3)
+
+
+class TinyTransplantTest(unittest.TestCase):
+    def run_batch(self):
+        model = TinyCausalLM().eval()
+        text_model = find_text_model(model)
+        norm, lm_head = readout_modules(model)
+        rows = [prepared_row(0), prepared_row(1)]
+        return run_causal_batch(
+            model,
+            text_model,
+            rows,
+            0,
+            torch.device("cpu"),
+            norm,
+            lm_head,
+            30.0,
+        )
+
+    def test_transplant_hook_and_block15_null_on_toy_kv_sharing_stack(self):
+        result = self.run_batch()
+        self.assertTrue(result["validity"]["passed"])
+        for control in result["controls"].values():
+            self.assertLessEqual(control["max_abs_logit_diff"], CONTROL_TOLERANCE)
+            self.assertLessEqual(control["max_abs_margin_diff"], CONTROL_TOLERANCE)
+        clean = result["outputs"]["clean"]["margins"]
+        for key in ("p15_true", "p15_rival"):
+            torch.testing.assert_close(result["outputs"][key]["margins"], clean, rtol=0.0, atol=0.0)
+        difference = result["outputs"]["p14_true"]["margins"] - result["outputs"]["p14_rival"]["margins"]
+        self.assertGreater(float(difference.abs().max().item()), 0.0005)
+        self.assertEqual(set(result["outputs"]["true"]["captures"]), set(ALL_TRANSPLANT_LAYERS))
+        self.assertEqual(tuple(result["outputs"]["true"]["captures"][14].shape), (2, 8))
+
+    def test_readout_parity_applies_final_norm_exactly_once(self):
+        result = self.run_batch()
+        self.assertTrue(result["readout_parity"]["passed"])
+        self.assertLess(result["readout_parity"]["max_abs_logit_diff"], 0.0001)
+        model = TinyCausalLM().eval()
+        _text_model = find_text_model(model)
+        norm, lm_head = readout_modules(model)
+        hidden = torch.randn(2, 8, generator=torch.Generator().manual_seed(19))
+        once = exact_softcap_readout(hidden, norm, lm_head, 30.0)
+        raw_twice = lm_head(norm(norm(hidden)))
+        twice = 30.0 * torch.tanh(raw_twice / 30.0)
+        self.assertGreater(float((once - twice).abs().max().item()), 0.001)
+
+
+def tiny_gemma_model() -> Gemma4ForConditionalGeneration:
+    torch.manual_seed(17)
+    layer_types = ["sliding_attention" if index not in {4, 9, 14, 15} else "full_attention" for index in range(16)]
+    text_config = Gemma4TextConfig(
+        vocab_size=64,
+        hidden_size=32,
+        intermediate_size=64,
+        num_hidden_layers=16,
+        num_attention_heads=2,
+        num_key_value_heads=1,
+        head_dim=16,
+        global_head_dim=16,
+        hidden_size_per_layer_input=8,
+        vocab_size_per_layer_input=64,
+        num_kv_shared_layers=1,
+        layer_types=layer_types,
+        sliding_window=8,
+        final_logit_softcapping=30.0,
+        pad_token_id=0,
+        enable_moe_block=False,
+        use_double_wide_mlp=False,
+        attn_implementation="eager",
+    )
+    config = Gemma4Config(text_config=text_config, vision_config=None, audio_config=None)
+    return Gemma4ForConditionalGeneration(config).eval()
+
+
+def gemma_row(index: int, length: int = 12) -> dict:
+    sequence = [2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13][:length]
+    return {
+        "id": f"gemma-{index}",
+        "group": "gemma-group",
+        "domain": "chat",
+        "pool": 0,
+        "long": 0,
+        "x": list(sequence),
+        "true": [5, 16],
+        "rival": [5, 17],
+        "sham": [4, 18],
+        "gold_id": 20,
+        "rival_id": 21,
+        "source_position": 5,
+        "sham_position": 4,
+        "prediction_position": len(sequence) - 1,
+        "row_index": index,
+    }
+
+
+class TinyRealArchitectureTest(unittest.TestCase):
+    def test_real_decoder_hooks_readout_parity_and_block15_null(self):
+        model = tiny_gemma_model()
+        text_model = find_text_model(model)
+        self.assertEqual(int(text_model.first_kv_shared_layer_idx), 15)
+        norm, lm_head = readout_modules(model)
+        result = run_causal_batch(
+            model,
+            text_model,
+            [gemma_row(0), gemma_row(1)],
+            0,
+            torch.device("cpu"),
+            norm,
+            lm_head,
+            30.0,
+        )
+        self.assertTrue(result["validity"]["passed"])
+        self.assertTrue(result["readout_parity"]["passed"])
+        self.assertLess(result["readout_parity"]["max_abs_logit_diff"], 0.0001)
+        difference = result["outputs"]["p14_true"]["margins"] - result["outputs"]["p14_rival"]["margins"]
+        self.assertGreater(float(difference.abs().max().item()), 0.00001)
+
+    def test_real_decoder_left_padding_audit_passes(self):
+        model = tiny_gemma_model()
+        rows = [gemma_row(0, 12), gemma_row(1, 9), gemma_row(2, 12)]
+        audit = audit_left_padding(model, rows, 0, torch.device("cpu"))
+        self.assertTrue(audit["passed"])
+        self.assertLess(audit["max_abs_logit_diff"], 0.0001)
+        self.assertEqual(audit["lengths"], [12, 9])
+
+
+class PeftAdapterContextTest(unittest.TestCase):
+    def test_base_and_tail_contexts_drive_real_wrapped_decoder(self):
+        from peft import LoraConfig, get_peft_model  # noqa: PLC0415
+
+        from competition.initials.scripts.mech_causal import adapter_context  # noqa: PLC0415
+
+        torch.manual_seed(23)
+        config = LoraConfig(
+            r=2,
+            lora_alpha=4,
+            target_modules=["q_proj", "v_proj"],
+            lora_dropout=0.0,
+            bias="none",
+            task_type="CAUSAL_LM",
+        )
+        model = get_peft_model(tiny_gemma_model(), config, adapter_name="tail").eval()
+        for parameter in model.parameters():
+            if parameter.ndim == 2 and parameter.shape[0] == 32 and parameter.shape[1] == 2:
+                torch.nn.init.normal_(parameter, std=0.1)
+        text_model = find_text_model(model)
+        norm, lm_head = readout_modules(model)
+        rows = [gemma_row(0), gemma_row(1)]
+        outputs = {}
+        for adapter in ("base", "tail"):
+            with adapter_context(model, adapter):
+                outputs[adapter] = run_causal_batch(
+                    model,
+                    text_model,
+                    rows,
+                    0,
+                    torch.device("cpu"),
+                    norm,
+                    lm_head,
+                    30.0,
+                )
+            self.assertTrue(outputs[adapter]["validity"]["passed"])
+        self.assertGreater(
+            float((outputs["base"]["outputs"]["clean"]["logits"] - outputs["tail"]["outputs"]["clean"]["logits"]).abs().max()),
+            0.00001,
+        )
+
+
+class PositionAndPaddingTest(unittest.TestCase):
+    def test_prediction_position_is_before_the_competing_token(self):
+        self.assertEqual(prediction_position(20, 3), 22)
+        row = prepared_row(0)
+        prompt_length = len(row["x"]) - 3
+        token_index = 3
+        self.assertEqual(prediction_position(prompt_length, token_index), len(row["x"]) - 1)
+
+    def test_left_padding_preserves_real_token_positions_and_adjusts_hooks(self):
+        rows = [prepared_row(0, length=12), prepared_row(1, length=9)]
+        encoded, pads = left_pad_batch([row["x"] for row in rows], 0, torch.device("cpu"))
+        self.assertEqual(pads, [0, 3])
+        self.assertEqual(encoded["position_ids"][0].tolist(), list(range(12)))
+        self.assertEqual(encoded["position_ids"][1].tolist(), [0, 0, 0, *range(9)])
+        self.assertEqual(encoded["attention_mask"][1].tolist(), [0, 0, 0, *([1] * 9)])
+        self.assertEqual(edited_source_positions(rows, pads), [5, 8])
+        self.assertEqual(prediction_positions(rows, pads), [11, 11])
+
+    def test_attention_measurement_reads_the_prediction_position(self):
+        rows = [prepared_row(0), prepared_row(1)]
+        width = 12
+        attentions = [torch.zeros(2, 1, width, width) for _layer in range(16)]
+        attentions[14][0, 0, 11, 5] = 0.7
+        attentions[14][0, 0, 11, 4] = 0.2
+        attentions[14][1, 0, 11, 5] = 0.6
+        attentions[14][1, 0, 11, 4] = 0.3
+        rows_out = attention_measurements(attentions, rows, [0, 0], [14])
+        self.assertAlmostEqual(rows_out[0]["edited_source_mass"], 0.7, places=6)
+        self.assertAlmostEqual(rows_out[0]["sham_source_mass"], 0.2, places=6)
+        self.assertAlmostEqual(rows_out[1]["edited_source_mass"], 0.6, places=6)
+        self.assertEqual(rows_out[1]["prediction_position"], 11)
+
+
+class RuleMathTest(unittest.TestCase):
+    def make_records(self, adapter: str) -> list[dict]:
+        rows = []
+        for index in range(12):
+            base_effect = 0.5
+            tail_effect = 2.0
+            effect = base_effect if adapter == "base" else tail_effect
+            rows.append(
+                {
+                    "id": f"r{index}",
+                    "group": f"g{index // 3}",
+                    "domain": "chat" if index % 2 == 0 else "service",
+                    "pool": index % 2,
+                    "margins": {
+                        "clean": -0.2,
+                        "true": effect,
+                        "sham": 0.0,
+                        "rival": -0.7,
+                        "p14_true": 2.0,
+                        "p14_rival": 1.0,
+                    }
+                }
+            )
+        return rows
+
+    def test_preregistered_rule_math_and_booleans(self):
+        causal = {"base": self.make_records("base"), "tail": self.make_records("tail")}
+        rules = preregistered_rules(causal, resamples=200, seed=7)
+        tail = rules["per_adapter"]["tail"]
+        self.assertEqual(tail["hint_true_minus_sham"]["point"], 2.0)
+        self.assertTrue(tail["hint_true_minus_sham"]["median_above_1_nat"])
+        self.assertTrue(tail["hint_true_minus_sham"]["positive_lower_bound"])
+        self.assertTrue(tail["rival_minus_sham"]["negative_upper_bound"])
+        self.assertTrue(tail["causal_one_letter_fires"])
+        self.assertTrue(tail["block14_route_fires"])
+        treatment = rules["tail_minus_base_treatment"]
+        self.assertEqual(treatment["median"]["point"], 1.5)
+        self.assertTrue(treatment["fires"])
+        repeat = preregistered_rules(causal, resamples=200, seed=7)
+        self.assertEqual(repeat, rules)
+
+    def test_clustered_interval_respects_dialogue_clusters(self):
+        interval = clustered_interval([1.0, 1.1, -2.0], ["a", "a", "b"], "mean", resamples=100, seed=3)
+        self.assertEqual(interval["clusters"], 2)
+        self.assertEqual(interval["rows"], 3)
+        self.assertAlmostEqual(interval["point"], (1.0 + 1.1 - 2.0) / 3.0)
+
+    def test_flip_strata_report_chat_service_and_absent_present(self):
+        rows = self.make_records("tail")
+        flips = flip_strata({"tail": rows})
+        true_rows = [row for row in flips if row["condition"] == "true"]
+        self.assertEqual({(row["domain"], row["stratum"]) for row in true_rows}, {
+            ("chat", "absent"),
+            ("service", "present"),
+        })
+        self.assertTrue(all(row["flips_to_gold"] == row["rows"] for row in true_rows))
+
+
+class ProbeDocumentsOrchestrationTest(unittest.TestCase):
+    def test_tiny_end_to_end_documents_include_supplement_lens_and_attention(self):
+        from peft import LoraConfig, get_peft_model  # noqa: PLC0415
+
+        from competition.initials.scripts import mech_probe  # noqa: PLC0415
+
+        class TinyTokenizer:
+            def decode(self, token, **kwargs):
+                del token, kwargs
+                return " h"
+
+            def convert_ids_to_tokens(self, ids):
+                if isinstance(ids, int):
+                    return "a"
+                return ["a" for _id in ids]
+
+        def rows():
+            result = []
+            for index in range(4):
+                row = gemma_row(index, 12)
+                row["domain"] = "chat" if index < 2 else "service"
+                row["pool"] = index % 2
+                row["group"] = f"orchestration-{index}"
+                result.append(row)
+            return result
+
+        def adapters():
+            config = LoraConfig(
+                r=2,
+                lora_alpha=4,
+                target_modules=["q_proj", "v_proj"],
+                lora_dropout=0.0,
+                bias="none",
+                task_type="CAUSAL_LM",
+            )
+            model = get_peft_model(tiny_gemma_model(), config, adapter_name="tail")
+            model.add_adapter("ce", config)
+            return model.eval()
+
+        with tempfile.TemporaryDirectory() as temporary:
+            with (
+                patch.object(mech_probe, "input_rows", side_effect=lambda **kwargs: rows()),
+                patch.object(mech_probe, "verify_adapter_hashes", side_effect=lambda path, expected: dict(expected)),
+                patch.object(
+                    mech_probe,
+                    "load_model_and_tokenizer",
+                    side_effect=lambda *args: (TinyTokenizer(), tiny_gemma_model()),
+                ),
+                patch.object(mech_probe, "attach_adapters", side_effect=lambda base, optional: adapters()),
+            ):
+                summary = mech_probe.probe_documents(Path(temporary), batch_size=2, bootstrap_resamples=20)
+            self.assertEqual(summary["status"], "ok")
+            self.assertIsNone(summary["priority2"]["lens_error"])
+            self.assertIsNone(summary["priority2"]["attention_error"])
+            self.assertTrue((Path(temporary) / "causal-one-letter.json").is_file())
+            self.assertTrue((Path(temporary) / "exploratory-logit-lens.json").is_file())
+            self.assertTrue((Path(temporary) / "exploratory-attention.json").is_file())
+
+
+class InputAndAdapterVerificationTest(unittest.TestCase):
+    def test_prepared_inputs_are_pinned_and_valid(self):
+        chat = load_prepared_rows(CHAT_ROWS, "chat", CHAT_SHA256)
+        service = load_prepared_rows(SERVICE_ROWS, "service", SERVICE_SHA256)
+        self.assertEqual(len(chat), 253)
+        self.assertEqual(len(service), 48)
+        self.assertEqual(len({row["group"] for row in chat}), 253)
+        self.assertEqual(len({row["group"] for row in service}), 48)
+        self.assertTrue(all(row["true"][0] == row["rival"][0] != row["sham"][0] for row in chat + service))
+        self.assertTrue(all(row["true"][0] < len(row["x"]) - 1 for row in chat + service))
+
+    def test_optional_adapter_weight_hash_is_enforced(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            (root / "adapter_config.json").write_text(json.dumps({"peft_type": "LORA"}), encoding="utf-8")
+            (root / "adapter_model.safetensors").write_bytes(b"weights")
+            expected = sha256_file(root / "adapter_model.safetensors")
+            actual = verify_adapter_weights_hash(root, expected)
+            self.assertEqual(actual["adapter_model.safetensors"], expected)
+            with self.assertRaisesRegex(ValueError, "weight hash mismatch"):
+                verify_adapter_weights_hash(root, "0" * 64)
+
+    def test_letter_vocab_is_the_preregistered_ascii_alphabet(self):
+        self.assertEqual(LETTERS, "abcdefghijklmnopqrstuvwxyz")
 
 
 if __name__ == "__main__":
