@@ -741,16 +741,16 @@ def verify_canonical_prospective_inputs(root: Path, seed: int = DEFAULT_FRESH_SE
     from .run import load_rows  # noqa: PLC0415 - keep the canonical verifier isolated from the runner's startup imports
 
     loader_rows = {}
-    regex_letters = set()
+    compiled_regexes = 0
     for panel in ("main", "authorship"):
         loaded = load_rows(eval_dir / panel / "model-input.jsonl", eval_dir / panel / "hidden-answers.jsonl")
         expected_ids = [str(row["id"]) for row in records[f"{panel}_model"]]
         if [str(row["id"]) for row in loaded] != expected_ids:
             raise ValueError(f"real loader row order mismatch for fresh-{panel}")
-        regex_letters.update(str(row["letters"]) for row in loaded)
+        for row in loaded:
+            re.compile(letters_regex(str(row["letters"])))
+            compiled_regexes += 1
         loader_rows[f"fresh-{panel}"] = len(loaded)
-    for letters in sorted(regex_letters):
-        re.compile(letters_regex(letters))
     return {
         "schema": 1,
         "kind": "canonical-fresh-derived-input-rebinding",
@@ -759,7 +759,7 @@ def verify_canonical_prospective_inputs(root: Path, seed: int = DEFAULT_FRESH_SE
         "derived_sha256": digests,
         "row_groups": row_groups,
         "loader_rows": loader_rows,
-        "compiled_regexes": len(regex_letters),
+        "compiled_regexes": compiled_regexes,
     }
 
 

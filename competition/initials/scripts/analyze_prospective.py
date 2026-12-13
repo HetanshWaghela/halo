@@ -1151,7 +1151,9 @@ def analyze(
     manifest = json.loads((fresh_eval_dir / "manifest.json").read_text(encoding="utf-8"))
     eval_file_hashes = verify_eval_dir_manifest_files(fresh_eval_dir, manifest)
     seal_verification = (
-        verify_analysis_seal_pin(fresh_eval_dir, manifest, fresh_seal_sha256) if reporting["no_nominee"] else None
+        verify_analysis_seal_pin(fresh_eval_dir, manifest, fresh_seal_sha256)
+        if reporting["no_nominee"] or fresh_seal_sha256
+        else None
     )
     manifest_problems = check_manifest_hashes(runs, manifest)
     main_answer_path = fresh_eval_dir / "main" / "hidden-answers.jsonl"
