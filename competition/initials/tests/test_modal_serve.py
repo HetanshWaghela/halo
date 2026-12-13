@@ -2909,6 +2909,10 @@ class FreshSmokeGateTest(unittest.TestCase):
             self.assertFalse(document["failure"]["fresh_generation_started"])
             self.assertTrue((root / "grid-smoke-failed.json").is_file())
             self.assertTrue((root / "grid-summary.json").is_file())
+            written = json.loads((root / "grid-summary.json").read_text(encoding="utf-8"))
+            self.assertEqual(
+                {"run_name": "winner", "path": "candidate", "files": {}}, written["adapter_pin"]["candidate"]
+            )
 
     def test_grid_aborts_before_smoke_and_fresh_panels_when_adapter_pin_verification_fails(self):
         entries = load_fresh_grid()
@@ -3257,6 +3261,9 @@ class FreshSmokeOnlyTest(unittest.TestCase):
             summary_path = root / "run" / "smoke-only-summary.json"
             self.assertTrue(summary_path.is_file())
             written = json.loads(summary_path.read_text(encoding="utf-8"))
+            self.assertEqual(
+                {"run_name": "winner", "path": "candidate", "files": {}}, written["adapter_pin"]["candidate"]
+            )
             regex_smoke = written["smoke"]["generation"][0]
             self.assertEqual(modal_serve.FRESH_SMOKE_REGEX_CANARY_ROW_ID, regex_smoke["canary_row"]["id"])
             canary_evidence = regex_smoke["row_evidence"][modal_serve.FRESH_SMOKE_REGEX_CANARY_ROW_ID]
