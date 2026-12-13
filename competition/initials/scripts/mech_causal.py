@@ -5,7 +5,7 @@ import math
 import random
 import time
 from collections import defaultdict
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from pathlib import Path
 from statistics import median
 from typing import Any
@@ -204,6 +204,48 @@ def exact_softcap_readout(hidden: torch.Tensor, norm: Any, lm_head: Any, softcap
         return logits * softcap
 
 
+def full_shape_softcap_readout(
+    hidden: torch.Tensor,
+    positions: list[int],
+    norm: Any,
+    lm_head: Any,
+    softcap: float,
+) -> torch.Tensor:
+    """Project the full sequence once, then select the prediction rows."""
+    if hidden.ndim != 3 or hidden.shape[0] != len(positions):
+        raise ValueError("full-shape readout requires batch, time and feature dimensions")
+    logits = exact_softcap_readout(hidden, norm, lm_head, softcap)
+    return select_prediction_logits(logits, positions)
+
+
+def sliced_softcap_readout(
+    hidden: torch.Tensor,
+    positions: list[int],
+    norm: Any,
+    lm_head: Any,
+    softcap: float,
+) -> torch.Tensor:
+    """Select hidden rows before projection for comparison with the native shape."""
+    if hidden.ndim != 3 or hidden.shape[0] != len(positions):
+        raise ValueError("sliced readout requires batch, time and feature dimensions")
+    batch_indices = torch.arange(len(positions), device=hidden.device)
+    position_indices = torch.tensor(positions, device=hidden.device, dtype=torch.long)
+    sliced = hidden[batch_indices, position_indices]
+    return exact_softcap_readout(sliced, norm, lm_head, softcap)
+
+
+def readout_shape_difference(
+    hidden: torch.Tensor,
+    positions: list[int],
+    norm: Any,
+    lm_head: Any,
+    softcap: float,
+) -> float:
+    full = full_shape_softcap_readout(hidden, positions, norm, lm_head, softcap)
+    sliced = sliced_softcap_readout(hidden, positions, norm, lm_head, softcap)
+    return float((full.float() - sliced.float()).abs().max().detach().cpu().item())
+
+
 def left_pad_batch(
     sequences: list[list[int]],
     pad_token_id: int,
@@ -331,6 +373,34 @@ class PositionOutputCapture:
         self.captured = tensor[batch_indices, position_indices].detach().clone()
 
 
+class FullSequenceCapture:
+    """Capture a decoder block's complete output before the final norm."""
+
+    def __init__(self):
+        self.calls = 0
+        self.captured: torch.Tensor | None = None
+
+    def __call__(self, module: Any, args: tuple[Any, ...], output: Any) -> None:
+        del module, args
+        self.calls += 1
+        if self.calls != 1:
+            raise RuntimeError("full-sequence capture fired more than once in one forward")
+        tensor = output if isinstance(output, torch.Tensor) else output[0]
+        if not isinstance(tensor, torch.Tensor) or tensor.ndim != 3:
+            raise ValueError("decoder block full output has an unexpected shape")
+        self.captured = tensor.detach().clone()
+
+
+@contextmanager
+def full_sequence_capture_context(text_model: Any, layer: int):
+    record = FullSequenceCapture()
+    handle = text_model.layers[int(layer)].register_forward_hook(record)
+    try:
+        yield record
+    finally:
+        handle.remove()
+
+
 @contextmanager
 def residual_hook_context(
     text_model: Any,
@@ -432,19 +502,21 @@ def run_single_forward(
     residual_layers = tuple(capture_layers) if patch_layer is None else (int(patch_layer),)
     donors_by_layer = None if patch_layer is None else {int(patch_layer): patch_donors}
     capture = patch_layer is None and bool(capture_layers)
-    output_layers = () if capture_output_layer is None else (int(capture_output_layer),)
+    capture_context = (
+        full_sequence_capture_context(text_model, int(capture_output_layer))
+        if capture_output_layer is not None
+        else nullcontext(None)
+    )
     with residual_hook_context(
         text_model,
         residual_layers,
         positions,
         donors_by_layer=donors_by_layer,
         capture=capture,
-    ) as residual_records, output_capture_context(text_model, output_layers, pred_positions) as output_records:
+    ) as residual_records, capture_context as full_record:
         output = causal_forward(model, encoded, output_attentions=output_attentions)
     if residual_layers:
         require_one_hook_call(residual_records, "residual probe")
-    if output_layers:
-        require_one_hook_call(output_records, "output capture")
     prediction_logits = select_prediction_logits(output.logits, pred_positions)
     margins, gold, rival = margin_and_pair(prediction_logits, rows)
     captures = {}
@@ -454,8 +526,14 @@ def run_single_forward(
                 raise HookCallError(f"capture at block {layer} has {len(record.captured)} rows for batch {len(rows)}")
             captures[layer] = torch.stack(record.captured)
     final_hidden = None
-    if output_layers:
-        final_hidden = output_records[int(capture_output_layer)].captured
+    final_hidden_full = None
+    if capture_output_layer is not None:
+        if full_record.calls != 1 or full_record.captured is None:
+            raise HookCallError("full-sequence output capture must fire exactly once")
+        final_hidden_full = full_record.captured
+        batch_indices = torch.arange(len(pred_positions), device=final_hidden_full.device)
+        position_indices = torch.tensor(pred_positions, device=final_hidden_full.device, dtype=torch.long)
+        final_hidden = final_hidden_full[batch_indices, position_indices].detach().clone()
     del output
     return {
         "logits": prediction_logits,
@@ -464,6 +542,7 @@ def run_single_forward(
         "rival_logits": rival,
         "captures": captures,
         "final_hidden": final_hidden,
+        "final_hidden_full": final_hidden_full,
         "pads": pads,
         "source_positions": positions,
         "prediction_positions": pred_positions,
@@ -555,8 +634,26 @@ def run_causal_batch(
     worst_control_logit = max((value["max_abs_logit_diff"] for value in controls.values()), default=0.0)
     worst_control_margin = max((value["max_abs_margin_diff"] for value in controls.values()), default=0.0)
 
-    manual_logits = exact_softcap_readout(outputs["clean"]["final_hidden"], norm, lm_head, float(softcap))
+    full_hidden = outputs["clean"].pop("final_hidden_full")
+    if full_hidden is None:
+        raise HookCallError("clean forward did not capture the final block output")
+    manual_logits = full_shape_softcap_readout(
+        full_hidden,
+        outputs["clean"]["prediction_positions"],
+        norm,
+        lm_head,
+        float(softcap),
+    )
+    sliced_logits = sliced_softcap_readout(
+        full_hidden,
+        outputs["clean"]["prediction_positions"],
+        norm,
+        lm_head,
+        float(softcap),
+    )
     parity_diff = float((manual_logits.float() - outputs["clean"]["logits"].float()).abs().max().detach().cpu().item())
+    shape_diff = float((manual_logits.float() - sliced_logits.float()).abs().max().detach().cpu().item())
+    del full_hidden, manual_logits, sliced_logits
     return {
         "outputs": outputs,
         "controls": controls,
@@ -569,6 +666,7 @@ def run_causal_batch(
         "readout_parity": {
             "final_layer": final_layer,
             "max_abs_logit_diff": parity_diff,
+            "sliced_vs_full_max_abs_logit_diff": shape_diff,
             "tolerance_bf16": BF16_PARITY_TOLERANCE,
             "passed": parity_diff <= BF16_PARITY_TOLERANCE,
         },
@@ -679,6 +777,7 @@ def run_causal_adapter(
     capture_layers: tuple[int, ...] = ALL_TRANSPLANT_LAYERS,
     transplant_layers: tuple[int, ...] = CORE_TRANSPLANT_LAYERS,
     deadline_exceeded: Any = None,
+    store_donors: bool = True,
 ) -> dict[str, Any]:
     adapter_started = time.monotonic()
     batches = make_length_sorted_batches(rows, batch_size)
@@ -749,17 +848,18 @@ def run_causal_adapter(
             forward_conditions = len(outputs)
             aggregate["batch_forwards"] += forward_conditions
             aggregate["example_forwards"] += forward_conditions * len(batch_rows)
-            for donor_branch in DONOR_BRANCHES:
-                for layer, captured in outputs[donor_branch]["captures"].items():
-                    key = (int(layer), donor_branch)
-                    if key not in donor_store:
-                        donor_store[key] = torch.empty(
-                            (len(rows), captured.shape[1]),
-                            dtype=captured.dtype,
-                            device=torch.device("cpu"),
-                        )
-                    for local_index, row in enumerate(batch_rows):
-                        donor_store[key][int(row["row_index"])] = captured[local_index].detach().cpu()
+            if store_donors:
+                for donor_branch in DONOR_BRANCHES:
+                    for layer, captured in outputs[donor_branch]["captures"].items():
+                        key = (int(layer), donor_branch)
+                        if key not in donor_store:
+                            donor_store[key] = torch.empty(
+                                (len(rows), captured.shape[1]),
+                                dtype=captured.dtype,
+                                device=torch.device("cpu"),
+                            )
+                        for local_index, row in enumerate(batch_rows):
+                            donor_store[key][int(row["row_index"])] = captured[local_index].detach().cpu()
             del result, outputs
     ordered_records = [records[index] for index in sorted(records)]
     aggregate["records"] = ordered_records

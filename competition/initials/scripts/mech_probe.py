@@ -6,14 +6,23 @@ import math
 import os
 import time
 import traceback
+from contextlib import contextmanager
+from importlib.metadata import PackageNotFoundError
+from importlib.metadata import version as package_version
 from pathlib import Path
 from typing import Any
 
 import modal
 import torch
 
-from competition.initials.evaluation.jsonl import write_json
+from competition.initials.evaluation.jsonl import read_jsonl, sha256_file, write_json
 from competition.initials.scripts.adapter_verify import verify_adapter_hashes, verify_adapter_weights_hash
+from competition.initials.scripts.analyze_mech_reader import (
+    CORE_STAT_KEYS,
+    INPUT_STAT_KEYS,
+    RECEIPT_SCHEMA,
+    validate_receipt_document,
+)
 from competition.initials.scripts.beam_eval import BASE_MODEL, REVISION, load_model_and_tokenizer
 from competition.initials.scripts.mech_causal import (
     ALL_TRANSPLANT_LAYERS,
@@ -24,6 +33,7 @@ from competition.initials.scripts.mech_causal import (
     attach_source_letters,
     attention_setter,
     build_letter_masks,
+    causal_forward,
     find_text_model,
     flip_strata,
     load_prepared_rows,
@@ -40,6 +50,16 @@ from competition.initials.scripts.mech_causal import (
     validate_causal_document,
     validate_complete_paired_records,
     validate_probe_summary,
+)
+from competition.initials.scripts.mech_reader import (
+    ALL_CONDITIONS,
+    CORE_CONDITIONS,
+    INTERVENTION_STATE_NAMES,
+    PAIR49_INPUT_SHA256,
+    pack_intervention_state,
+    run_position_match,
+    unpack_intervention_state,
+    validate_pair_row,
 )
 from competition.initials.scripts.modal_app import image, image_digest, print_identity, repo_commit
 
@@ -70,6 +90,16 @@ LENS_BATCH_SIZE = 32
 ATTENTION_BATCH_SIZE = 4
 ATTENTION_ROWS = 64
 BOOTSTRAP_RESAMPLES = 10000
+R50_DATA_DIR = Path("/workspace/competition/initials/data/mech_r50")
+R50_HARD_CAP_SECONDS = 24 * 60
+R50_INTERNAL_STOP_SECONDS = 22 * 60 + 30
+R50_PROJECTION_MARGIN = 1.25
+R50_TEST_ROWS = 126
+R50_HISTORICAL_ROWS = 253
+R50_EXPECTED_LORA_TARGETS = 205
+R50_CORE_FORWARDS_PER_ROW = len(CORE_CONDITIONS)
+R50_FULL_FORWARDS_PER_ROW = len(ALL_CONDITIONS)
+R50_HISTORICAL_FORWARDS_PER_ROW = 12
 
 app = modal.App(APP_NAME)
 volume = modal.Volume.from_name(VOLUME_NAME, create_if_missing=True, version=2)
@@ -147,6 +177,678 @@ def adapter_validity(result: dict[str, Any]) -> dict[str, Any]:
         },
         "padding_fallback": bool(result["padding_fallback"]),
     }
+
+class AdapterContextError(RuntimeError):
+    pass
+
+
+def _pinned_jsonl(path: Path, expected_sha256: str) -> list[dict[str, Any]]:
+    actual = sha256_file(path)
+    if actual != expected_sha256:
+        raise ValueError(f"locked input hash mismatch for {path}: expected {expected_sha256}, got {actual}")
+    return read_jsonl(path)
+
+
+def load_locked_pairs(data_dir: str | Path = R50_DATA_DIR) -> dict[str, Any]:
+    root = Path(data_dir)
+    files = {
+        "preflight_rows": root / "pair49-preflight-rows.jsonl",
+        "preflight_audit": root / "pair49-preflight-audit.jsonl",
+        "test_rows": root / "pair49-test-rows.jsonl",
+        "test_audit": root / "pair49-test-audit.jsonl",
+    }
+    loaded = {key: _pinned_jsonl(path, PAIR49_INPUT_SHA256[key]) for key, path in files.items()}
+    if len(loaded["preflight_rows"]) != 16 or len(loaded["preflight_audit"]) != 16:
+        raise ValueError("preflight cohort must contain exactly 16 rows")
+    if len(loaded["test_rows"]) != R50_TEST_ROWS or len(loaded["test_audit"]) != R50_TEST_ROWS:
+        raise ValueError("test cohort must contain exactly 126 rows")
+
+    def pair(rows: list[dict[str, Any]], audits: list[dict[str, Any]], label: str) -> list[tuple[dict[str, Any], dict[str, Any]]]:
+        pairs = list(zip(rows, audits, strict=True))
+        ids = [str(row["id"]) for row, _audit in pairs]
+        groups = [str(row["group"]) for row, _audit in pairs]
+        if len(ids) != len(set(ids)) or len(groups) != len(set(groups)):
+            raise ValueError(f"{label}: row ids and dialogue groups must be unique")
+        for row, audit in pairs:
+            validate_pair_row(row, audit)
+        return pairs
+
+    mask_path = root / "testmask49.json"
+    mask_actual = sha256_file(mask_path)
+    if mask_actual != PAIR49_INPUT_SHA256["test_no_near_mask"]:
+        raise ValueError(f"no-near sensitivity mask hash mismatch: expected {PAIR49_INPUT_SHA256['test_no_near_mask']}, got {mask_actual}")
+    inputs = {
+        key: {"path": str(path), "sha256": PAIR49_INPUT_SHA256[key]}
+        for key, path in files.items()
+    }
+    inputs["test_no_near_mask"] = {"path": str(mask_path), "sha256": mask_actual}
+    return {
+        "preflight": pair(loaded["preflight_rows"], loaded["preflight_audit"], "preflight"),
+        "test": pair(loaded["test_rows"], loaded["test_audit"], "test"),
+        "inputs": inputs,
+    }
+
+
+def lora_target_modules(model: Any) -> list[Any]:
+    return [
+        module
+        for module in model.modules()
+        if hasattr(module, "lora_A") and isinstance(module.lora_A, torch.nn.ModuleDict)
+    ]
+
+
+def _active_adapter_names(module: Any) -> list[str]:
+    active = getattr(module, "active_adapters", [])
+    if isinstance(active, str):
+        return [active]
+    return list(active)
+
+
+def _module_is_merged(module: Any) -> bool:
+    merged = getattr(module, "merged", False)
+    return bool(merged) if isinstance(merged, bool) else False
+
+
+def checked_lora_modules(model: Any, expected_targets: int = R50_EXPECTED_LORA_TARGETS) -> list[Any]:
+    modules = lora_target_modules(model)
+    if len(modules) != int(expected_targets):
+        raise AdapterContextError(f"expected {expected_targets} LoRA target modules, found {len(modules)}")
+    merged = [index for index, module in enumerate(modules) if _module_is_merged(module)]
+    if merged:
+        raise AdapterContextError(f"merged LoRA modules are forbidden in the isolated study: {merged}")
+    return modules
+
+
+@contextmanager
+def checked_adapter_context(model: Any, adapter: str, expected_targets: int = R50_EXPECTED_LORA_TARGETS):
+    modules = checked_lora_modules(model, expected_targets=expected_targets)
+    if adapter == "base":
+        disable = getattr(model, "disable_adapter", None)
+        if not callable(disable):
+            raise AdapterContextError("base adapter context requires a working disable_adapter method")
+        with disable():
+            if not all(bool(getattr(module, "disable_adapters", False)) for module in modules):
+                raise AdapterContextError("disable_adapter did not disable every LoRA module")
+            yield
+        if any(bool(getattr(module, "disable_adapters", True)) for module in modules):
+            raise AdapterContextError("disable_adapter did not restore the active adapter")
+        return
+    if adapter != "tail":
+        raise AdapterContextError(f"unregistered adapter {adapter!r}")
+    set_adapter = getattr(model, "set_adapter", None)
+    if not callable(set_adapter):
+        raise AdapterContextError("tail adapter context requires set_adapter")
+    set_adapter(adapter)
+    if any(bool(getattr(module, "disable_adapters", True)) for module in modules) or not all(
+        adapter in _active_adapter_names(module) for module in modules
+    ):
+        raise AdapterContextError("tail adapter is not active on every LoRA module")
+    yield
+
+
+def verify_r50_adapter_machine(model: Any, text_model: Any, expected_targets: int = R50_EXPECTED_LORA_TARGETS) -> dict[str, Any]:
+    modules = checked_lora_modules(model, expected_targets=expected_targets)
+    output_embeddings = model.get_output_embeddings() if callable(getattr(model, "get_output_embeddings", None)) else None
+    if output_embeddings is None or not hasattr(output_embeddings, "weight"):
+        raise AdapterContextError("model does not expose a tied output embedding")
+    tied = output_embeddings.weight.data_ptr() == text_model.embed_tokens.weight.data_ptr()
+    if not tied:
+        raise AdapterContextError("output head is not tied to the input embedding")
+    return {
+        "lora_target_modules": len(modules),
+        "merged_modules": 0,
+        "tied_head": True,
+        "active_adapters": sorted({name for module in modules for name in _active_adapter_names(module)}),
+    }
+
+
+def attach_r50_adapter(base: Any) -> Any:
+    from peft import PeftModel  # noqa: PLC0415 - only present in the training image
+
+    model = PeftModel.from_pretrained(base, str(TAIL_ADAPTER), adapter_name="tail")
+    model.set_adapter("tail")
+    model.eval()
+    return model
+
+
+def _anchor_logits(model: Any, tokens: torch.Tensor) -> torch.Tensor:
+    encoded = {"input_ids": tokens, "attention_mask": torch.ones_like(tokens)}
+    return causal_forward(model, encoded).logits.detach().clone()
+
+
+def verify_r50_adapter_anchor(
+    bare_logits: torch.Tensor,
+    model: Any,
+    tokens: torch.Tensor,
+    expected_targets: int = R50_EXPECTED_LORA_TARGETS,
+) -> dict[str, Any]:
+    with checked_adapter_context(model, "base", expected_targets=expected_targets):
+        disabled_before = _anchor_logits(model, tokens)
+    with checked_adapter_context(model, "tail", expected_targets=expected_targets):
+        enabled = _anchor_logits(model, tokens)
+    with checked_adapter_context(model, "base", expected_targets=expected_targets):
+        disabled_after = _anchor_logits(model, tokens)
+    if not torch.equal(bare_logits, disabled_before) or not torch.equal(bare_logits, disabled_after):
+        raise AdapterContextError("disabled adapter does not exactly reproduce the bare-base anchor")
+    if torch.equal(bare_logits, enabled):
+        raise AdapterContextError("positive adapter control is vacuous")
+    return {
+        "disabled_before_max_abs": float((bare_logits.float() - disabled_before.float()).abs().max().item()),
+        "disabled_after_max_abs": float((bare_logits.float() - disabled_after.float()).abs().max().item()),
+        "enabled_max_abs_difference": float((bare_logits.float() - enabled.float()).abs().max().item()),
+        "passed": True,
+    }
+
+
+def fp32_readout_difference(hidden: torch.Tensor, norm: Any, lm_head: Any, softcap: float) -> float:
+    if hidden.ndim != 3:
+        raise ValueError("FP32 readout check requires a full hidden tensor")
+    if not hasattr(norm, "weight") or not hasattr(norm, "eps") or getattr(norm, "bias", None) is not None:
+        raise ValueError("FP32 readout check requires the Gemma RMS final norm")
+    if getattr(lm_head, "bias", None) is not None:
+        raise ValueError("FP32 readout check requires an unbiased tied head")
+    old_matmul = torch.backends.cuda.matmul.allow_tf32
+    old_cudnn = torch.backends.cudnn.allow_tf32
+    torch.backends.cuda.matmul.allow_tf32 = False
+    torch.backends.cudnn.allow_tf32 = False
+    try:
+        hidden32 = hidden.float()
+        module_normed = norm(hidden32)
+        weight32 = lm_head.weight.float()
+        module_pre = torch.matmul(module_normed, weight32.T)
+        mean_squared = hidden32.pow(2).mean(-1, keepdim=True) + float(norm.eps)
+        manual_normed = hidden32 * torch.rsqrt(mean_squared) * norm.weight.float()
+        manual_pre = torch.einsum("bsh,vh->bsv", manual_normed, weight32)
+        module_logits = float(softcap) * torch.tanh(module_pre / float(softcap))
+        manual_logits = float(softcap) * torch.tanh(manual_pre / float(softcap))
+        return float((module_logits - manual_logits).abs().max().detach().cpu().item())
+    finally:
+        torch.backends.cuda.matmul.allow_tf32 = old_matmul
+        torch.backends.cudnn.allow_tf32 = old_cudnn
+
+
+def run_preflight(
+    model: Any,
+    text_model: Any,
+    pairs: list[tuple[dict[str, Any], dict[str, Any]]],
+    adapter: str,
+    norm: Any,
+    lm_head: Any,
+    softcap: float,
+    deadline_exceeded: Any = None,
+) -> dict[str, Any]:
+    started = time.monotonic()
+    rows = []
+    fp32_diffs = []
+    max_control = 0.0
+    max_parity = 0.0
+    max_shape_difference = 0.0
+    for index, (row, audit) in enumerate(pairs):
+        if callable(deadline_exceeded) and bool(deadline_exceeded()):
+            raise ProbeDeadlineExceeded("internal stop reached before a preflight row")
+        debug: dict[str, Any] | None = {} if index < 8 else None
+        result = run_position_match(model, text_model, row, audit, include_input_factorial=True, debug=debug)
+        if debug is not None:
+            hidden = debug["clean"]["last"]
+            fp32_diffs.append(fp32_readout_difference(hidden, norm, lm_head, softcap))
+            debug.clear()
+        rows.append(result)
+        max_control = max(max_control, *(value for key, value in result["controls"].items() if not key.endswith("-parity") and not key.endswith("-shape-diff")), 0.0)
+        max_parity = max(max_parity, float(result["controls"]["clean-parity"]))
+        max_shape_difference = max(max_shape_difference, float(result["controls"]["clean-shape-diff"]))
+    if len(fp32_diffs) != 8:
+        raise RuntimeError("preflight did not run eight FP32 readout checks")
+    fp32_max = max(fp32_diffs)
+    if fp32_max > 0.0001:
+        raise RuntimeError(f"independent FP32 readout difference {fp32_max} exceeds 0.0001")
+    return {
+        "adapter": adapter,
+        "rows": rows,
+        "wall_seconds": time.monotonic() - started,
+        "example_forwards": len(rows) * len(ALL_CONDITIONS),
+        "max_control_abs_diff": max_control,
+        "max_full_shape_parity_diff": max_parity,
+        "max_sliced_vs_full_diff": max_shape_difference,
+        "fp32_readout": {"cases": 8, "max_abs_diff": fp32_max, "tolerance": 0.0001, "passed": True},
+    }
+
+
+def pack_debug_states(debug: dict[str, Any]) -> dict[str, dict[Any, Any]]:
+    return {
+        name: pack_intervention_state(debug[name], include_vector=name != "clean")
+        for name in INTERVENTION_STATE_NAMES
+    }
+
+
+def run_position_core(
+    model: Any,
+    text_model: Any,
+    pairs: list[tuple[dict[str, Any], dict[str, Any]]],
+    adapter: str,
+    deadline_exceeded: Any = None,
+) -> dict[str, Any]:
+    started = time.monotonic()
+    rows = []
+    states = []
+    for row, audit in pairs:
+        if callable(deadline_exceeded) and bool(deadline_exceeded()):
+            raise ProbeDeadlineExceeded("internal stop reached before a core position row")
+        debug: dict[str, Any] = {}
+        result = run_position_match(model, text_model, row, audit, include_input_factorial=False, debug=debug)
+        rows.append(result)
+        states.append(pack_debug_states(debug))
+        debug.clear()
+    return {
+        "adapter": adapter,
+        "rows": rows,
+        "states": states,
+        "wall_seconds": time.monotonic() - started,
+        "example_forwards": len(rows) * len(CORE_CONDITIONS),
+    }
+
+
+def run_input_factorial(
+    model: Any,
+    text_model: Any,
+    pairs: list[tuple[dict[str, Any], dict[str, Any]]],
+    adapter: str,
+    core_rows: list[dict[str, Any]],
+    packed_states: list[dict[str, dict[Any, Any]]],
+    deadline_exceeded: Any = None,
+) -> dict[str, Any]:
+    started = time.monotonic()
+    rows = []
+    device = text_model.embed_tokens.weight.device
+    for index, (row, audit) in enumerate(pairs):
+        if callable(deadline_exceeded) and bool(deadline_exceeded()):
+            raise ProbeDeadlineExceeded("internal stop reached before an input-factorial row")
+        states = {name: unpack_intervention_state(packed_states[index][name], device) for name in packed_states[index]}
+        rows.append(
+            run_position_match(
+                model,
+                text_model,
+                row,
+                audit,
+                include_input_factorial=True,
+                prior_result=core_rows[index],
+                captured_states=states,
+            )
+        )
+    return {
+        "adapter": adapter,
+        "rows": rows,
+        "wall_seconds": time.monotonic() - started,
+        "example_forwards": len(rows) * (len(ALL_CONDITIONS) - len(CORE_CONDITIONS)),
+    }
+
+
+def run_position_study(
+    model: Any,
+    text_model: Any,
+    pairs: list[tuple[dict[str, Any], dict[str, Any]]],
+    adapters: tuple[str, ...] = ("tail", "base"),
+    deadline_exceeded: Any = None,
+    expected_targets: int = R50_EXPECTED_LORA_TARGETS,
+) -> dict[str, Any]:
+    core = {}
+    states = {}
+    for adapter in adapters:
+        with checked_adapter_context(model, adapter, expected_targets=expected_targets):
+            result = run_position_core(model, text_model, pairs, adapter, deadline_exceeded=deadline_exceeded)
+        core[adapter] = result["rows"]
+        states[adapter] = result["states"]
+    return {"core": core, "states": states}
+
+
+def subset_position_row(row: dict[str, Any], input_factorial: bool) -> dict[str, Any]:
+    if input_factorial:
+        condition_names = ALL_CONDITIONS
+        stat_names = tuple(CORE_STAT_KEYS) + tuple(INPUT_STAT_KEYS)
+    else:
+        condition_names = CORE_CONDITIONS
+        stat_names = tuple(CORE_STAT_KEYS)
+    result = dict(row)
+    result["conditions"] = {name: dict(row["conditions"][name]) for name in condition_names}
+    result["stats"] = {name: float(row["stats"][name]) for name in stat_names}
+    return result
+
+
+def software_versions() -> dict[str, str]:
+    names = ("torch", "transformers", "peft", "modal")
+    versions = {}
+    for name in names:
+        try:
+            versions[name] = package_version(name)
+        except PackageNotFoundError:
+            versions[name] = "not-installed"
+    return versions
+
+
+def make_position_receipt(
+    item: str,
+    rows_by_adapter: dict[str, list[dict[str, Any]]],
+    locked: dict[str, Any],
+    adapter_hashes: dict[str, Any],
+    runtime: dict[str, Any],
+    commit: str,
+    digest: str,
+) -> dict[str, Any]:
+    input_factorial = item in {"input-factorial", "preflight"}
+    return {
+        "schema": RECEIPT_SCHEMA,
+        "item": item,
+        "status": "complete",
+        "base_model": BASE_MODEL,
+        "revision": REVISION,
+        "commit": commit,
+        "image_digest": digest,
+        "software": software_versions(),
+        "inputs": locked["inputs"],
+        "adapters": adapter_hashes,
+        "runtime": runtime,
+        "results": {
+            adapter: [subset_position_row(row, input_factorial) for row in rows]
+            for adapter, rows in rows_by_adapter.items()
+        },
+    }
+
+
+def verify_receipt(receipt: str | Path | dict[str, Any]) -> dict[str, list[dict[str, Any]]]:
+    if isinstance(receipt, str | Path):
+        receipt = json.loads(Path(receipt).read_text(encoding="utf-8"))
+    return validate_receipt_document(receipt)
+
+
+def write_position_receipt(path: Path, document: dict[str, Any]) -> None:
+    validate_receipt_document(document)
+    write_json(path, document)
+
+
+def r50_projection_plan(seconds_per_forward: float, elapsed_seconds: float) -> dict[str, Any]:
+    remaining = R50_INTERNAL_STOP_SECONDS - elapsed_seconds
+    core_examples = R50_TEST_ROWS * R50_CORE_FORWARDS_PER_ROW * 2
+    full_examples = R50_TEST_ROWS * R50_FULL_FORWARDS_PER_ROW * 2
+    input_extra_examples = full_examples - core_examples
+    historical_examples = R50_HISTORICAL_ROWS * R50_HISTORICAL_FORWARDS_PER_ROW * 2
+    core_seconds = seconds_per_forward * core_examples * R50_PROJECTION_MARGIN
+    full_core_seconds = seconds_per_forward * full_examples * R50_PROJECTION_MARGIN
+    input_seconds = seconds_per_forward * input_extra_examples * R50_PROJECTION_MARGIN
+    historical_seconds = seconds_per_forward * historical_examples * R50_PROJECTION_MARGIN
+    return {
+        "seconds_per_forward": seconds_per_forward,
+        "elapsed_seconds": elapsed_seconds,
+        "remaining_seconds": remaining,
+        "core_projected_seconds": core_seconds,
+        "core_with_input_projected_seconds": full_core_seconds,
+        "input_extra_projected_seconds": input_seconds,
+        "historical_projected_seconds": historical_seconds,
+        "core_feasible": core_seconds <= remaining,
+        "input_feasible": input_seconds <= remaining,
+        "margin": R50_PROJECTION_MARGIN,
+    }
+
+
+def run_historical_replication(
+    model: Any,
+    text_model: Any,
+    pad_token_id: int,
+    device: torch.device,
+    norm: Any,
+    lm_head: Any,
+    softcap: float,
+    deadline_exceeded: Any = None,
+    expected_targets: int = R50_EXPECTED_LORA_TARGETS,
+) -> dict[str, Any]:
+    rows = load_prepared_rows(CHAT_INPUT, "chat", CHAT_INPUT_SHA256)
+    if len(rows) != R50_HISTORICAL_ROWS:
+        raise ValueError("historical replication cohort must contain exactly 253 rows")
+    for index, row in enumerate(rows):
+        row["row_index"] = index
+    results = {}
+    for adapter in ("tail", "base"):
+        with checked_adapter_context(model, adapter, expected_targets=expected_targets):
+            result = run_causal_adapter(
+                model,
+                text_model,
+                rows,
+                adapter,
+                pad_token_id,
+                device,
+                norm,
+                lm_head,
+                softcap,
+                1,
+                deadline_exceeded=deadline_exceeded,
+                store_donors=False,
+            )
+        if result["incomplete"]:
+            raise ProbeDeadlineExceeded(result["incomplete_reason"])
+        result = {key: value for key, value in result.items() if key not in {"donors", "batches"}}
+        results[adapter] = result
+    return results
+
+
+def probe_r50_documents(
+    output_dir: Path,
+    commit: str = "",
+    digest: str = "",
+    expected_targets: int = R50_EXPECTED_LORA_TARGETS,
+) -> dict[str, Any]:
+    started = time.monotonic()
+    output_dir.mkdir(parents=True, exist_ok=True)
+    locked = load_locked_pairs()
+    adapter_hashes = {"tail": verify_adapter_hashes(TAIL_ADAPTER, dict(TAIL_ADAPTER_SHA256))}
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    _tokenizer, bare = load_model_and_tokenizer(BASE_MODEL, REVISION, None, device)
+    bare.eval()
+    anchor_row = locked["preflight"][0][0]
+    tokens = torch.tensor([anchor_row["x"]], device=device, dtype=torch.long)
+    bare_logits = _anchor_logits(bare, tokens)
+    model = attach_r50_adapter(bare)
+    text_model = find_text_model(model)
+    adapter_machine = verify_r50_adapter_machine(model, text_model, expected_targets=expected_targets)
+    adapter_anchor = verify_r50_adapter_anchor(bare_logits, model, tokens, expected_targets=expected_targets)
+    del bare_logits
+    text_config = model_text_config(model)
+    softcap = float(text_config.final_logit_softcapping)
+    pad_token_id = int(getattr(text_config, "pad_token_id", 0) or 0)
+    norm, lm_head = readout_modules(model)
+
+    def deadline_exceeded() -> bool:
+        return time.monotonic() - started > R50_INTERNAL_STOP_SECONDS
+
+    preflight_started = time.monotonic()
+    preflight = {}
+    for adapter in ("tail", "base"):
+        with checked_adapter_context(model, adapter, expected_targets=expected_targets):
+            preflight[adapter] = run_preflight(
+                model,
+                text_model,
+                locked["preflight"],
+                adapter,
+                norm,
+                lm_head,
+                softcap,
+                deadline_exceeded=deadline_exceeded,
+            )
+    preflight_wall = time.monotonic() - preflight_started
+    preflight_forwards = sum(int(result["example_forwards"]) for result in preflight.values())
+    preflight_rate = preflight_wall / max(1, preflight_forwards)
+    runtime = {
+        "wall_seconds": preflight_wall,
+        "example_forwards": preflight_forwards,
+        "seconds_per_forward": preflight_rate,
+        "adapter_machine": adapter_machine,
+        "adapter_anchor": adapter_anchor,
+    }
+    preflight_document = make_position_receipt(
+        "preflight",
+        {adapter: result["rows"] for adapter, result in preflight.items()},
+        locked,
+        adapter_hashes,
+        runtime,
+        commit,
+        digest,
+    )
+    write_position_receipt(output_dir / "r50-preflight.json", preflight_document)
+
+    elapsed = time.monotonic() - started
+    plan = r50_projection_plan(preflight_rate, elapsed)
+    if not plan["core_feasible"]:
+        raise ProbeDeadlineExceeded("measured preflight rate cannot complete the uncut core inside the internal stop")
+
+    def study_deadline() -> bool:
+        return deadline_exceeded()
+
+    core_started = time.monotonic()
+    core_results = {}
+    packed_states = {}
+    core_forwards = 0
+    for adapter in ("tail", "base"):
+        with checked_adapter_context(model, adapter, expected_targets=expected_targets):
+            result = run_position_core(model, text_model, locked["test"], adapter, deadline_exceeded=study_deadline)
+        core_results[adapter] = result["rows"]
+        packed_states[adapter] = result["states"]
+        core_forwards += int(result["example_forwards"])
+    core_wall = time.monotonic() - core_started
+    core_rate = core_wall / max(1, core_forwards)
+    core_runtime = {
+        "wall_seconds": core_wall,
+        "example_forwards": core_forwards,
+        "seconds_per_forward": core_rate,
+        "projection_before_core": plan,
+    }
+    core_document = make_position_receipt("core", core_results, locked, adapter_hashes, core_runtime, commit, digest)
+    write_position_receipt(output_dir / "r50-core.json", core_document)
+
+    elapsed = time.monotonic() - started
+    conservative_rate = max(preflight_rate, core_rate)
+    input_plan = r50_projection_plan(conservative_rate, elapsed)
+    artifacts = {
+        "preflight": str(output_dir / "r50-preflight.json"),
+        "core": str(output_dir / "r50-core.json"),
+    }
+    input_decision = {
+        "ran": False,
+        "reason": "cut as a unit by the measured-rate projection",
+        "projection": input_plan,
+    }
+    input_wall = 0.0
+    input_forwards = 0
+    if input_plan["input_feasible"]:
+        input_started = time.monotonic()
+        input_results = {}
+        for adapter in ("tail", "base"):
+            with checked_adapter_context(model, adapter, expected_targets=expected_targets):
+                result = run_input_factorial(
+                    model,
+                    text_model,
+                    locked["test"],
+                    adapter,
+                    core_results[adapter],
+                    packed_states[adapter],
+                    deadline_exceeded=study_deadline,
+                )
+            input_results[adapter] = result["rows"]
+            input_forwards += int(result["example_forwards"])
+        input_wall = time.monotonic() - input_started
+        input_runtime = {
+            "wall_seconds": input_wall,
+            "example_forwards": input_forwards,
+            "seconds_per_forward": input_wall / max(1, input_forwards),
+            "projection_before_input": input_plan,
+        }
+        input_document = make_position_receipt(
+            "input-factorial", input_results, locked, adapter_hashes, input_runtime, commit, digest
+        )
+        write_position_receipt(output_dir / "r50-input-factorial.json", input_document)
+        artifacts["input_factorial"] = str(output_dir / "r50-input-factorial.json")
+        input_decision = {"ran": True, "projection": input_plan, "receipt": artifacts["input_factorial"]}
+
+    historical_decision = {"ran": False, "reason": "cut first by the measured-rate projection"}
+    if input_decision["ran"]:
+        elapsed = time.monotonic() - started
+        remaining = R50_INTERNAL_STOP_SECONDS - elapsed
+        measured_rate = max(conservative_rate, input_wall / max(1, input_forwards) if input_forwards else 0.0)
+        historical_projected = (
+            measured_rate * R50_HISTORICAL_ROWS * R50_HISTORICAL_FORWARDS_PER_ROW * 2 * R50_PROJECTION_MARGIN
+        )
+        historical_decision["projected_seconds"] = historical_projected
+        historical_decision["remaining_seconds"] = remaining
+        if historical_projected <= remaining:
+            historical_started = time.monotonic()
+            historical = run_historical_replication(
+                model,
+                text_model,
+                pad_token_id,
+                device,
+                norm,
+                lm_head,
+                softcap,
+                deadline_exceeded=study_deadline,
+                expected_targets=expected_targets,
+            )
+            historical_document = {
+                "schema": "mech-r50-historical-v1",
+                "item": "historical-replication",
+                "status": "complete",
+                "base_model": BASE_MODEL,
+                "revision": REVISION,
+                "commit": commit,
+                "image_digest": digest,
+                "software": software_versions(),
+                "inputs": {
+                    "chat": {"path": str(CHAT_INPUT), "sha256": CHAT_INPUT_SHA256, "rows": R50_HISTORICAL_ROWS}
+                },
+                "adapters": adapter_hashes,
+                "runtime": {
+                    "wall_seconds": time.monotonic() - historical_started,
+                    "example_forwards": sum(int(result["example_forwards"]) for result in historical.values()),
+                },
+                "results": historical,
+                "separate_receipt": True,
+                "cannot_revise_prior_receipt": True,
+            }
+            write_json(output_dir / "r50-historical-replication.json", historical_document)
+            artifacts["historical_replication"] = str(output_dir / "r50-historical-replication.json")
+            historical_decision = {"ran": True, "receipt": artifacts["historical_replication"]}
+
+    wall = time.monotonic() - started
+    summary = {
+        "schema": "mech-r50-summary-v1",
+        "status": "ok",
+        "base_model": BASE_MODEL,
+        "revision": REVISION,
+        "commit": commit,
+        "image_digest": digest,
+        "artifacts": artifacts,
+        "adapter_sha256": adapter_hashes,
+        "adapter_machine": adapter_machine,
+        "adapter_anchor": adapter_anchor,
+        "preflight": {
+            "wall_seconds": preflight_wall,
+            "example_forwards": preflight_forwards,
+            "seconds_per_forward": preflight_rate,
+            "max_full_shape_parity_diff": max(result["max_full_shape_parity_diff"] for result in preflight.values()),
+            "max_sliced_vs_full_diff": max(result["max_sliced_vs_full_diff"] for result in preflight.values()),
+            "fp32_max_abs_diff": max(float(result["fp32_readout"]["max_abs_diff"]) for result in preflight.values()),
+        },
+        "core": {"wall_seconds": core_wall, "example_forwards": core_forwards, "seconds_per_forward": core_rate},
+        "input_factorial": input_decision,
+        "historical_replication": historical_decision,
+        "time": {
+            "wall_seconds": wall,
+            "internal_stop_seconds": R50_INTERNAL_STOP_SECONDS,
+            "remote_timeout_seconds": R50_HARD_CAP_SECONDS,
+        },
+        "cost": {
+            "h100_hourly_usd": H100_HOURLY_COST_USD,
+            "actual_at_wall_time_usd": H100_HOURLY_COST_USD * wall / 3600.0,
+            "hard_cap_usd": H100_HOURLY_COST_USD * R50_HARD_CAP_SECONDS / 3600.0,
+        },
+    }
+    write_json(output_dir / "r50-summary.json", summary)
+    return summary
 
 
 def supplement_early_layers_if_cheap(
@@ -787,6 +1489,65 @@ def probe(
     return returncode
 
 
+@app.function(image=image, gpu="H100", volumes={"/mnt/halo": volume}, timeout=R50_HARD_CAP_SECONDS)
+def probe_r50(output_dir: str, commit: str, digest: str) -> int:
+    started = time.time()
+    for subdir in ("hf", "hf/datasets", "tmp", "billing", "mech-probe"):
+        (Path("/mnt/halo") / subdir).mkdir(parents=True, exist_ok=True)
+    os.chdir("/workspace")
+    print_identity(commit, digest)
+    destination = Path(output_dir)
+    try:
+        summary = probe_r50_documents(destination, commit=commit, digest=digest)
+        returncode = 0
+        error = None
+    except Exception as exc:  # noqa: BLE001 - partial atomic receipts must survive a failed gate or stop
+        traceback.print_exc()
+        returncode = 2
+        error = {"type": type(exc).__name__, "message": str(exc)}
+        summary = {
+            "schema": "mech-r50-summary-v1",
+            "status": "failed",
+            "error": error,
+            "time": {"wall_seconds": time.time() - started, "remote_timeout_seconds": R50_HARD_CAP_SECONDS},
+        }
+        artifacts = {
+            name: str(destination / filename)
+            for name, filename in {
+                "preflight": "r50-preflight.json",
+                "core": "r50-core.json",
+                "input_factorial": "r50-input-factorial.json",
+                "historical_replication": "r50-historical-replication.json",
+            }.items()
+            if (destination / filename).is_file()
+        }
+        if artifacts:
+            summary["artifacts"] = artifacts
+        try:
+            destination.mkdir(parents=True, exist_ok=True)
+            write_json(destination / "r50-summary.json", summary)
+        except Exception:
+            traceback.print_exc()
+    elapsed = time.time() - started
+    billed = math.ceil(elapsed)
+    record = {
+        "job": "mech-probe-r50",
+        "output_dir": output_dir,
+        "commit": commit,
+        "image_digest": digest,
+        "billed_seconds": billed,
+        "returncode": returncode,
+    }
+    if error:
+        record["error"] = error
+    name = time.strftime("mech-probe-r50-%Y%m%dT%H%M%SZ", time.gmtime()) + ".json"
+    Path("/mnt/halo/billing", name).write_text(json.dumps(record, sort_keys=True) + "\n")
+    volume.commit()
+    print(f"modal_billed_seconds={billed}", flush=True)
+    print(f"mech_r50_status={summary.get('status')}", flush=True)
+    return returncode
+
+
 @app.local_entrypoint()
 def main(
     output_dir: str = "/mnt/halo/mech-probe/results/latest",
@@ -797,19 +1558,25 @@ def main(
     optional_adapter_sha256: str = "",
     run_priority2: bool = True,
     bootstrap_resamples: int = BOOTSTRAP_RESAMPLES,
+    mode: str = "legacy",
 ) -> None:
     commit = repo_commit()
     digest = image_digest()
-    rc = probe.remote(
-        output_dir,
-        commit,
-        digest,
-        smoke,
-        batch_size,
-        row_limit,
-        optional_adapter_path,
-        optional_adapter_sha256,
-        run_priority2,
-        bootstrap_resamples,
-    )
+    if mode == "mech-r50":
+        rc = probe_r50.remote(output_dir, commit, digest)
+    elif mode == "legacy":
+        rc = probe.remote(
+            output_dir,
+            commit,
+            digest,
+            smoke,
+            batch_size,
+            row_limit,
+            optional_adapter_path,
+            optional_adapter_sha256,
+            run_priority2,
+            bootstrap_resamples,
+        )
+    else:
+        raise ValueError(f"unknown mechanistic probe mode {mode!r}")
     raise SystemExit(rc)
