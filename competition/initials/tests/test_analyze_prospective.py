@@ -11,6 +11,28 @@ TRAINED_TAG = "friday-instruction-tail-checkpoint-1024"
 CANDIDATE_TAG = "r10-stage3-ce-v1-checkpoint-1024"
 FILTER_TAG_OPTIONS = "filter-draws128-temperature1-topp1-rank-seqlogprob"
 REGEX_TAG_OPTIONS = "regex-draws128-temperature1-topp1-prompt-instructed"
+TAIL_ADAPTER_CONFIG_SHA256 = "d2c239523cb0ab5078e6471693dacc006b721c01f434493d7e1fa30c49557410"
+TAIL_ADAPTER_WEIGHT_SHA256 = "7e8c17b0174984f89546de06d92321bf6c29f2ef606317065b1d6a0250cd8560"
+CANDIDATE_ADAPTER_CONFIG_SHA256 = "c" * 64
+CANDIDATE_ADAPTER_WEIGHT_SHA256 = "b" * 64
+TAIL_ADAPTER_PATH = "/mnt/halo/adapters/round10/friday-instruction-tail/checkpoint-1024"
+CANDIDATE_ADAPTER_PATH = "/mnt/halo/stage3-ce/r10-stage3-ce-v1/checkpoint-1024"
+
+
+def adapter_identity(path, tag, config_sha256, weight_sha256):
+    return {
+        "path": path,
+        "tag": tag,
+        "config_sha256": config_sha256,
+        "weight_file": "adapter_model.safetensors",
+        "weight_sha256": weight_sha256,
+    }
+
+
+TAIL_ADAPTER = adapter_identity(TAIL_ADAPTER_PATH, TRAINED_TAG, TAIL_ADAPTER_CONFIG_SHA256, TAIL_ADAPTER_WEIGHT_SHA256)
+CANDIDATE_ADAPTER = adapter_identity(
+    CANDIDATE_ADAPTER_PATH, CANDIDATE_TAG, CANDIDATE_ADAPTER_CONFIG_SHA256, CANDIDATE_ADAPTER_WEIGHT_SHA256
+)
 
 
 def scored_item(row_id, letters, target, first_text=None, wording="new", near_duplicate=False):
@@ -40,24 +62,22 @@ def output_tag(system, seed):
     return f"{tag}-data-v3"
 
 
-def write_run(root, system, seed, panel, rows, model, prompt_variant, decode, input_sha256, answers_sha256):
+def write_run(root, system, seed, panel, rows, model, prompt_variant, decode, input_sha256, answers_sha256, adapter=None):
     out = root / output_tag(system, seed) / panel
     out.mkdir(parents=True)
     write_jsonl(out / "scored-items.jsonl", rows)
-    (out / "summary.json").write_text(
-        json.dumps(
-            {
-                "model": model,
-                "seed": seed,
-                "split": panel,
-                "prompt": {"variant": prompt_variant},
-                "decode": {"mode": decode},
-                "input": {"sha256": input_sha256},
-                "answers": {"sha256": answers_sha256},
-            }
-        ),
-        encoding="utf-8",
-    )
+    summary = {
+        "model": model,
+        "seed": seed,
+        "split": panel,
+        "prompt": {"variant": prompt_variant},
+        "decode": {"mode": decode},
+        "input": {"sha256": input_sha256},
+        "answers": {"sha256": answers_sha256},
+    }
+    if adapter is not None:
+        summary["adapter"] = dict(adapter)
+    (out / "summary.json").write_text(json.dumps(summary), encoding="utf-8")
 
 
 def teacher_score_row(target_score=-1.0, counterpart_score=-2.0):
@@ -73,21 +93,21 @@ def teacher_score_row(target_score=-1.0, counterpart_score=-2.0):
     }
 
 
-def write_teacher_output(root, system, model, prompt_variant, smoke=False, smoke_key=""):
+def write_teacher_output(root, system, model, prompt_variant, smoke=False, smoke_key="", adapter=None):
     out = root / "smoke" / smoke_key / "teacher-forced" if smoke else root / "auxiliary" / "teacher-forced" / system
     out.mkdir(parents=True, exist_ok=True)
     write_jsonl(out / "teacher-forced-scores.jsonl", [teacher_score_row()])
-    write_json(
-        out / "teacher-forced-summary.json",
-        {
-            "schema": 1,
-            "kind": "fresh-authorship-teacher-forced-scores",
-            "model": model,
-            "prompt_variant": prompt_variant,
-            "seed": 42,
-            "rows": 1,
-        },
-    )
+    summary = {
+        "schema": 1,
+        "kind": "fresh-authorship-teacher-forced-scores",
+        "model": model,
+        "prompt_variant": prompt_variant,
+        "seed": 42,
+        "rows": 1,
+    }
+    if adapter is not None:
+        summary["adapter"] = dict(adapter)
+    write_json(out / "teacher-forced-summary.json", summary)
 
 
 def write_smoke_outputs(root):
@@ -123,7 +143,42 @@ def write_smoke_outputs(root):
     )
 
 
-def write_analysis_fixture(root: Path):
+def write_grid_summary(root, include_candidate=True):
+    tail_path = Path(TAIL_ADAPTER_PATH)
+    adapter_pin = {
+        "path": TAIL_ADAPTER_PATH,
+        "files": {
+            "adapter_config.json": {
+                "path": str(tail_path / "adapter_config.json"),
+                "sha256": TAIL_ADAPTER_CONFIG_SHA256,
+            },
+            "adapter_model.safetensors": {
+                "path": str(tail_path / "adapter_model.safetensors"),
+                "sha256": TAIL_ADAPTER_WEIGHT_SHA256,
+            },
+        },
+    }
+    if include_candidate:
+        candidate_path = Path(CANDIDATE_ADAPTER_PATH)
+        adapter_pin["candidate"] = {
+            "run_name": "r10-stage3-ce-v1",
+            "path": CANDIDATE_ADAPTER_PATH,
+            "rank": 16,
+            "files": {
+                "adapter_config.json": {
+                    "path": str(candidate_path / "adapter_config.json"),
+                    "sha256": CANDIDATE_ADAPTER_CONFIG_SHA256,
+                },
+                "adapter_model.safetensors": {
+                    "path": str(candidate_path / "adapter_model.safetensors"),
+                    "sha256": CANDIDATE_ADAPTER_WEIGHT_SHA256,
+                },
+            },
+        }
+    write_json(root / "grid-summary.json", {"schema": 1, "kind": "evaluation-grid", "adapter_pin": adapter_pin})
+
+
+def write_analysis_fixture(root: Path, include_candidate=True):
     fresh = root / "fresh-eval"
     (fresh / "main").mkdir(parents=True)
     (fresh / "authorship").mkdir(parents=True)
@@ -164,8 +219,14 @@ def write_analysis_fixture(root: Path):
     write_json(fresh / "manifest.json", manifest)
 
     artifacts = root / "artifacts"
-    for system in ("tail", "candidate", "four-shot-base", "constrained-base"):
+    systems = ("tail", "candidate", "four-shot-base", "constrained-base") if include_candidate else (
+        "tail",
+        "four-shot-base",
+        "constrained-base",
+    )
+    for system in systems:
         model = {"tail": TRAINED_TAG, "candidate": CANDIDATE_TAG}.get(system, BASE_MODEL)
+        adapter = {"tail": TAIL_ADAPTER, "candidate": CANDIDATE_ADAPTER}.get(system)
         prompt = "plain" if system in {"tail", "candidate"} else "instructed"
         decode = "regex" if system == "constrained-base" else "filter"
         for seed in SEEDS:
@@ -187,6 +248,7 @@ def write_analysis_fixture(root: Path):
                 prompt,
                 decode,
                 *hashes["fresh-main"],
+                adapter=adapter,
             )
             items = []
             for spec in scoring:
@@ -194,12 +256,36 @@ def write_analysis_fixture(root: Path):
                 if spec["condition"] == "swapped":
                     text = spec["counterpart_target"]
                 items.append(scored_item(spec["id"], spec["letters"], spec["target"], first_text=text))
-            write_run(artifacts, system, seed, "fresh-authorship", items, model, prompt, decode, *hashes["fresh-authorship"])
-    write_teacher_output(artifacts, "tail", TRAINED_TAG, "plain")
-    write_teacher_output(artifacts, "candidate", CANDIDATE_TAG, "plain")
+            write_run(
+                artifacts,
+                system,
+                seed,
+                "fresh-authorship",
+                items,
+                model,
+                prompt,
+                decode,
+                *hashes["fresh-authorship"],
+                adapter=adapter,
+            )
+    write_teacher_output(artifacts, "tail", TRAINED_TAG, "plain", adapter=TAIL_ADAPTER)
+    if include_candidate:
+        write_teacher_output(artifacts, "candidate", CANDIDATE_TAG, "plain", adapter=CANDIDATE_ADAPTER)
     write_teacher_output(artifacts, "four-shot-base", BASE_MODEL, "instructed")
     write_smoke_outputs(artifacts)
+    write_grid_summary(artifacts, include_candidate=include_candidate)
     return artifacts, fresh
+
+
+def rewrite_non_smoke_summaries(artifacts, system_tag, edit):
+    for path in artifacts.rglob("summary.json"):
+        if "smoke" in path.parts:
+            continue
+        summary = json.loads(path.read_text(encoding="utf-8"))
+        if summary.get("model") != system_tag:
+            continue
+        edit(summary)
+        path.write_text(json.dumps(summary), encoding="utf-8")
 
 
 class AnalyzeProspectiveTest(unittest.TestCase):
@@ -211,6 +297,9 @@ class AnalyzeProspectiveTest(unittest.TestCase):
             self.assertEqual(
                 {"tail", "candidate", "four-shot-base", "constrained-base"}, set(output["replication"]["systems"])
             )
+            self.assertTrue(output["candidate_present"])
+            self.assertTrue(output["replication"]["candidate_present"])
+            self.assertTrue(output["authorship_generation"]["candidate_present"])
             self.assertEqual(0.5, output["replication"]["systems"]["tail"]["first_raw"]["rate"])
             self.assertEqual(0.0, output["replication"]["systems"]["candidate"]["first_raw"]["rate"])
             candidate_tail = output["replication"]["comparisons"]["candidate_first_raw_minus_tail_first_raw"]
@@ -229,6 +318,8 @@ class AnalyzeProspectiveTest(unittest.TestCase):
                 "candidate_own_context_recovery_top1_minus_tail_own_context_recovery_top1",
                 output["authorship_generation"]["comparisons"],
             )
+            tail_artifact = next(row for row in output["replication"]["artifacts"] if row["system"] == "tail")
+            self.assertEqual(TAIL_ADAPTER_WEIGHT_SHA256, tail_artifact["adapter"]["weight_sha256"])
             self.assertTrue(output["manifest_hashes_match"])
             self.assertTrue(output["auxiliary_completeness"]["complete"])
             self.assertEqual({"tail", "candidate", "four-shot-base"}, {row["system"] for row in output["authorship_teacher_forced"]})
@@ -248,6 +339,124 @@ class AnalyzeProspectiveTest(unittest.TestCase):
             document = json.loads((root / "analysis.json").read_text(encoding="utf-8"))
             self.assertFalse(document["manifest_hashes_match"])
             self.assertTrue(document["manifest_hash_problems"])
+
+    def test_tail_only_analysis_writes_tail_and_base_evidence_without_candidate_comparisons(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            artifacts, fresh = write_analysis_fixture(root, include_candidate=False)
+            output = analyze(artifacts, fresh, root / "analysis.json")
+            self.assertFalse(output["candidate_present"])
+            self.assertFalse(output["replication"]["candidate_present"])
+            self.assertFalse(output["authorship_generation"]["candidate_present"])
+            self.assertEqual({"tail", "four-shot-base", "constrained-base"}, set(output["replication"]["systems"]))
+            self.assertEqual({"tail", "four-shot-base", "constrained-base"}, set(output["authorship_generation"]["systems"]))
+            self.assertIn("tail_first_raw_minus_four-shot-base_pool_valid", output["replication"]["comparisons"])
+            self.assertFalse(any(key.startswith("candidate_") for key in output["replication"]["comparisons"]))
+            self.assertFalse(any(key.startswith("candidate_") for key in output["authorship_generation"]["comparisons"]))
+            self.assertEqual(["four-shot-base", "tail"], output["auxiliary_completeness"]["expected_teacher_forced_systems"])
+            self.assertTrue(output["auxiliary_completeness"]["complete"])
+            self.assertTrue((root / "analysis.json").is_file())
+
+    def test_candidate_rows_restore_strict_completeness_requirement(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            artifacts, fresh = write_analysis_fixture(root)
+            for path in artifacts.rglob("scored-items.jsonl"):
+                if "smoke" in path.parts or path.parent.name != "fresh-authorship":
+                    continue
+                summary = json.loads((path.parent / "summary.json").read_text(encoding="utf-8"))
+                if summary.get("model") == CANDIDATE_TAG and int(summary.get("seed")) == 42:
+                    path.unlink()
+            with self.assertRaisesRegex(ValueError, "missing fresh-authorship scored runs"):
+                analyze(artifacts, fresh, root / "analysis.json")
+
+
+    def test_a_candidate_pin_without_candidate_rows_is_not_relabeled_tail_only(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            artifacts, fresh = write_analysis_fixture(root)
+            for path in artifacts.rglob("scored-items.jsonl"):
+                if "smoke" in path.parts:
+                    continue
+                summary = json.loads((path.parent / "summary.json").read_text(encoding="utf-8"))
+                if summary.get("model") == CANDIDATE_TAG:
+                    path.unlink()
+            with self.assertRaisesRegex(ValueError, "missing fresh-main scored runs"):
+                analyze(artifacts, fresh, root / "analysis.json")
+
+    def test_model_string_is_display_only_when_the_candidate_fingerprint_is_correct(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            artifacts, fresh = write_analysis_fixture(root)
+
+            def use_tail_tag(summary):
+                summary["model"] = TRAINED_TAG
+
+            rewrite_non_smoke_summaries(artifacts, CANDIDATE_TAG, use_tail_tag)
+            output = analyze(artifacts, fresh, root / "analysis.json")
+            self.assertIn("candidate", output["replication"]["systems"])
+            candidate_artifact = next(row for row in output["replication"]["artifacts"] if row["system"] == "candidate")
+            self.assertEqual(TRAINED_TAG, candidate_artifact["model"])
+            self.assertEqual(CANDIDATE_ADAPTER_WEIGHT_SHA256, candidate_artifact["adapter"]["weight_sha256"])
+
+    def test_tail_weights_under_a_candidate_alias_are_not_classified_as_candidate(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            artifacts, fresh = write_analysis_fixture(root)
+
+            def use_tail_fingerprint(summary):
+                summary["adapter"] = dict(TAIL_ADAPTER)
+
+            rewrite_non_smoke_summaries(artifacts, CANDIDATE_TAG, use_tail_fingerprint)
+            with self.assertRaisesRegex(ValueError, "duplicate scored run"):
+                analyze(artifacts, fresh, root / "analysis.json")
+
+    def test_unknown_trained_adapter_weight_sha_is_refused(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            artifacts, fresh = write_analysis_fixture(root)
+
+            def use_unknown_weight(summary):
+                summary["adapter"]["weight_sha256"] = "e" * 64
+
+            rewrite_non_smoke_summaries(artifacts, CANDIDATE_TAG, use_unknown_weight)
+            with self.assertRaisesRegex(ValueError, "unknown trained adapter fingerprint"):
+                analyze(artifacts, fresh, root / "analysis.json")
+
+    def test_candidate_config_sha_must_match_the_launch_pin(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            artifacts, fresh = write_analysis_fixture(root)
+
+            def use_wrong_config(summary):
+                summary["adapter"]["config_sha256"] = "e" * 64
+
+            rewrite_non_smoke_summaries(artifacts, CANDIDATE_TAG, use_wrong_config)
+            with self.assertRaisesRegex(ValueError, "unknown trained adapter fingerprint"):
+                analyze(artifacts, fresh, root / "analysis.json")
+
+    def test_trained_adapter_without_a_fingerprint_is_refused(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            artifacts, fresh = write_analysis_fixture(root)
+
+            def remove_fingerprint(summary):
+                summary.pop("adapter")
+
+            rewrite_non_smoke_summaries(artifacts, TRAINED_TAG, remove_fingerprint)
+            with self.assertRaisesRegex(ValueError, "missing an adapter fingerprint"):
+                analyze(artifacts, fresh, root / "analysis.json")
+
+    def test_a_candidate_identical_to_the_tail_is_refused(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            artifacts, fresh = write_analysis_fixture(root)
+            grid_path = artifacts / "grid-summary.json"
+            grid = json.loads(grid_path.read_text(encoding="utf-8"))
+            grid["adapter_pin"]["candidate"]["files"]["adapter_model.safetensors"]["sha256"] = TAIL_ADAPTER_WEIGHT_SHA256
+            grid_path.write_text(json.dumps(grid), encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "identical to the tail"):
+                analyze(artifacts, fresh, root / "analysis.json")
 
 
 if __name__ == "__main__":

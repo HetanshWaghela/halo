@@ -1429,6 +1429,7 @@ class ModalServeTest(unittest.TestCase):
             adapter = volume / v3_model
             adapter.mkdir(parents=True)
             (adapter / "adapter_config.json").write_text(json.dumps({"r": 16}), encoding="utf-8")
+            (adapter / "adapter_model.safetensors").write_bytes(b"weights-v3")
             common = {"general": False, "repeats": 1, "draws": 8, "temperature": 1.0, "top-p": 1.0}
             document = {
                 "schema": 1,
@@ -1510,6 +1511,7 @@ class ModalServeTest(unittest.TestCase):
                 adapter = volume / model
                 adapter.mkdir(parents=True)
                 (adapter / "adapter_config.json").write_text(json.dumps({"r": 16}), encoding="utf-8")
+                (adapter / "adapter_model.safetensors").write_bytes(f"weights-{model}".encode())
             document = {
                 "schema": 1,
                 "runs": [
@@ -1601,6 +1603,15 @@ class ModalServeTest(unittest.TestCase):
                 self.assertEqual(version, summary["data"]["version"])
                 self.assertEqual(expected_files, [row["path"] for row in summary["training_labels"]["files"]])
                 self.assertEqual(1, summary["input"]["rows"])
+                if entry["model"] == "base":
+                    self.assertNotIn("adapter", summary)
+                else:
+                    adapter = volume / entry["model"]
+                    self.assertEqual(str(adapter), summary["adapter"]["path"])
+                    self.assertEqual(sha256_file(adapter / "adapter_config.json"), summary["adapter"]["config_sha256"])
+                    self.assertEqual(
+                        sha256_file(adapter / "adapter_model.safetensors"), summary["adapter"]["weight_sha256"]
+                    )
 
     def test_processed_cache_key_is_content_based_across_commits(self):
         root = modal_serve.workspace_root()
@@ -2277,6 +2288,8 @@ class FreshCustomPanelTest(unittest.TestCase):
         candidate_rows = [entry for entry in entries if "candidate_identity" in entry]
         self.assertEqual(1, len(candidate_rows))
         self.assertEqual(candidate["adapter_path"], candidate_rows[0]["model"])
+        resolved = modal_serve.resolve_grid_model(candidate_rows[0])
+        self.assertEqual(candidate, resolved["candidate_identity"])
         expanded = modal_serve.expand_grid_entries(entries)
         candidate_expanded = [entry for entry in expanded if "candidate_identity" in entry]
         self.assertEqual(3, len(candidate_expanded))
@@ -2285,6 +2298,10 @@ class FreshCustomPanelTest(unittest.TestCase):
             modal_serve.candidate_adapter_input("winner", "", "a" * 64)
         with self.assertRaisesRegex(ValueError, "64 hexadecimal"):
             modal_serve.candidate_adapter_input("winner", "checkpoint", "not-a-sha")
+        with self.assertRaisesRegex(ValueError, "identical to the pinned tail"):
+            modal_serve.candidate_adapter_input(
+                "winner", "checkpoint", modal_serve.PINNED_FRESH_ADAPTER_SHA256["adapter_model.safetensors"]
+            )
         with self.assertRaisesRegex(ValueError, "requires --candidate-run-name"):
             modal_serve.load_grid(FRESH_GRID_PATH)
 
@@ -2304,6 +2321,9 @@ class FreshCustomPanelTest(unittest.TestCase):
                 self.assertEqual(str(adapter), verified["path"])
                 self.assertEqual(16, verified["rank"])
                 self.assertEqual(digest, verified["files"]["adapter_model.safetensors"]["sha256"])
+                self.assertEqual(
+                    sha256_file(adapter / "adapter_config.json"), verified["files"]["adapter_config.json"]["sha256"]
+                )
                 bad = [dict(entries[0], candidate_identity=dict(identity, adapter_sha256="0" * 64))]
                 with self.assertRaisesRegex(ValueError, "candidate adapter hash mismatch"):
                     modal_serve.verify_candidate_adapter_file(bad)
@@ -2312,6 +2332,27 @@ class FreshCustomPanelTest(unittest.TestCase):
                     modal_serve.verify_candidate_adapter_file(inconsistent)
             with self.assertRaisesRegex(ValueError, "inputs were not bound"):
                 modal_serve.verify_candidate_adapter_file([{"model": "candidate"}])
+
+
+    def test_generation_identity_rechecks_the_candidate_weight_pin(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            adapter = Path(temporary) / "candidate"
+            adapter.mkdir()
+            (adapter / "adapter_config.json").write_text('{"r": 16}\n', encoding="utf-8")
+            (adapter / "adapter_model.safetensors").write_bytes(b"candidate weights")
+            digest = sha256_file(adapter / "adapter_model.safetensors")
+            spec = {
+                "adapter": adapter,
+                "tag": "winner",
+                "candidate_identity": {"run_name": "winner", "adapter_path": str(adapter), "adapter_sha256": digest},
+            }
+            identity = modal_serve.adapter_identity_for_spec(spec)
+            self.assertEqual(digest, identity["weight_sha256"])
+            self.assertEqual(digest, identity["expected_weight_sha256"])
+            self.assertEqual(sha256_file(adapter / "adapter_config.json"), identity["config_sha256"])
+            spec["candidate_identity"] = dict(spec["candidate_identity"], adapter_sha256="0" * 64)
+            with self.assertRaisesRegex(ValueError, "hash mismatch before generation"):
+                modal_serve.adapter_identity_for_spec(spec)
 
     def test_fresh_tree_verification_rejects_untracked_files(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -3114,8 +3155,20 @@ class FreshAuxiliaryTest(unittest.TestCase):
                 (target / "teacher-forced-summary.json").write_text("{}\n", encoding="utf-8")
                 return {"rows": 1}
 
+            def fake_identity(spec):
+                if spec.get("adapter") is None:
+                    return None
+                return {
+                    "path": str(spec["adapter"]),
+                    "tag": spec["tag"],
+                    "config_sha256": "c" * 64,
+                    "weight_file": "adapter_model.safetensors",
+                    "weight_sha256": "b" * 64,
+                }
+
             with (
                 mock.patch.object(modal_serve, "workspace_root", return_value=root),
+                mock.patch.object(modal_serve, "adapter_identity_for_spec", side_effect=fake_identity),
                 mock.patch.object(modal_serve, "score_file", side_effect=fake_score),
             ):
                 output = modal_serve.run_fresh_auxiliary_outputs(entries, "http://127.0.0.1:8123", root / "grid", deadline=10**12)
@@ -3126,6 +3179,12 @@ class FreshAuxiliaryTest(unittest.TestCase):
             self.assertTrue(all(call[1]["deadline"] == 10**12 for call in scoring_calls))
             self.assertFalse((root / "grid" / "auxiliary" / "memory-privacy").exists())
             self.assertTrue((root / "grid" / "auxiliary" / "fresh-auxiliary-status.json").is_file())
+            teacher_summary = json.loads(
+                (root / "grid" / "auxiliary" / "teacher-forced" / "tail" / "teacher-forced-summary.json").read_text(
+                    encoding="utf-8"
+                )
+            )
+            self.assertEqual("b" * 64, teacher_summary["adapter"]["weight_sha256"])
 
     def test_auxiliary_error_or_missing_output_marks_the_grid_status_failed(self):
         with tempfile.TemporaryDirectory() as temporary:

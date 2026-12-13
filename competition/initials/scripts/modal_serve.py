@@ -164,6 +164,7 @@ PINNED_FRESH_ADAPTER_SHA256 = {
     "adapter_config.json": "d2c239523cb0ab5078e6471693dacc006b721c01f434493d7e1fa30c49557410",
     "adapter_model.safetensors": "7e8c17b0174984f89546de06d92321bf6c29f2ef606317065b1d6a0250cd8560",
 }
+ADAPTER_WEIGHT_NAMES = ("adapter_model.safetensors", "adapter_model.bin")
 REQUIRED_FRESH_FIX_COMMIT = "23189f572f9bc2e59482af8960749d03a45b5f38"
 FRESH_LAUNCH_CLEAN_PATHS = ("competition/initials", "submission/fresh")
 PINNED_FRESH_TAIL_FILE = Path("/mnt/halo/instruction-tail/friday-instruction-tail/tail.jsonl")
@@ -814,6 +815,44 @@ def model_tag(path: Path) -> str:
     return clean_name(path.name, "model tag")
 
 
+def adapter_file_identity(adapter: Path, tag: str = "") -> dict[str, Any]:
+    config = adapter / "adapter_config.json"
+    if not config.is_file():
+        raise FileNotFoundError(f"adapter config file is missing: {config}")
+    weights = next((adapter / name for name in ADAPTER_WEIGHT_NAMES if (adapter / name).is_file()), None)
+    if weights is None:
+        raise FileNotFoundError(f"adapter weight file is missing under {adapter}")
+    return {
+        "path": str(adapter),
+        "tag": tag or model_tag(adapter),
+        "config_sha256": sha256_file(config),
+        "weight_file": weights.name,
+        "weight_sha256": sha256_file(weights),
+    }
+
+
+def adapter_identity_for_spec(spec: dict[str, Any]) -> dict[str, Any] | None:
+    adapter = spec.get("adapter")
+    if adapter is None:
+        return None
+    identity = adapter_file_identity(Path(adapter), str(spec.get("tag") or ""))
+    candidate = spec.get("candidate_identity")
+    if candidate is not None:
+        expected_weight = str(candidate.get("adapter_sha256") or "").lower()
+        identity["expected_weight_sha256"] = expected_weight
+        if identity["weight_sha256"] != expected_weight:
+            raise ValueError(f"candidate adapter hash mismatch before generation for {adapter}")
+    return identity
+
+
+def write_adapter_identity(summary_path: Path, identity: dict[str, Any] | None) -> None:
+    if identity is None:
+        return
+    summary = json.loads(summary_path.read_text(encoding="utf-8"))
+    summary["adapter"] = dict(identity)
+    write_json(summary_path, summary)
+
+
 def resolve_model(value: str) -> dict[str, Any]:
     if value == "base":
         return {"kind": "base", "tag": "base", "served_model": BASE_MODEL, "adapter": None, "spec": value}
@@ -833,7 +872,7 @@ def resolve_grid_model(entry: dict[str, Any]) -> dict[str, Any]:
     if identity is None:
         return spec
     tag = clean_name(str(identity["run_name"]), "candidate run name")
-    return {**spec, "tag": tag, "served_model": tag}
+    return {**spec, "tag": tag, "served_model": tag, "candidate_identity": dict(identity)}
 
 
 def candidate_adapter_input(run_name: str, adapter_path: str, adapter_sha256: str) -> dict[str, str] | None:
@@ -846,6 +885,8 @@ def candidate_adapter_input(run_name: str, adapter_path: str, adapter_sha256: st
         )
     if not re.fullmatch(r"[0-9a-fA-F]{64}", adapter_sha256):
         raise ValueError("--candidate-adapter-sha256 must be 64 hexadecimal characters")
+    if adapter_sha256.lower() == PINNED_FRESH_ADAPTER_SHA256["adapter_model.safetensors"]:
+        raise ValueError("candidate adapter must not be identical to the pinned tail adapter")
     return {
         "run_name": clean_name(run_name, "candidate run name"),
         "adapter_path": str(volume_path(adapter_path)),
@@ -893,17 +934,24 @@ def verify_candidate_adapter_file(entries: list[dict[str, Any]]) -> dict[str, An
     if identity is None:
         return None
     adapter = volume_path(identity["adapter_path"])
+    config = adapter / "adapter_config.json"
     weights = adapter / "adapter_model.safetensors"
+    if not config.is_file():
+        raise FileNotFoundError(f"candidate adapter config file is missing: {config}")
     if not weights.is_file():
         raise FileNotFoundError(f"candidate adapter weight file is missing: {weights}")
     actual = sha256_file(weights)
     if actual != identity["adapter_sha256"]:
         raise ValueError(f"candidate adapter hash mismatch for {weights}")
+    config_sha256 = sha256_file(config)
     return {
         "run_name": identity["run_name"],
         "path": str(adapter),
         "rank": adapter_rank(adapter),
-        "files": {"adapter_model.safetensors": {"path": str(weights), "sha256": actual}},
+        "files": {
+            "adapter_config.json": {"path": str(config), "sha256": config_sha256},
+            "adapter_model.safetensors": {"path": str(weights), "sha256": actual},
+        },
     }
 
 
@@ -2184,7 +2232,9 @@ def run_evaluation_panels(
             **deadline_timeout_kwargs(deadline),
         )
         require_success(result, f"{panel_name} evaluation")
-        panel_results[panel_name] = summarize_panel(panel, panel_dir / "summary.json")
+        summary_path = panel_dir / "summary.json"
+        write_adapter_identity(summary_path, adapter_identity_for_spec(spec))
+        panel_results[panel_name] = summarize_panel(panel, summary_path)
     return panel_results
 
 
@@ -2820,6 +2870,7 @@ def run_fresh_auxiliary_outputs(
                     300.0,
                     deadline=deadline,
                 )
+                write_adapter_identity(target / "teacher-forced-summary.json", adapter_identity_for_spec(spec))
                 output["teacher_forced"].append({"system": system, "model": spec["spec"], "summary": document})
             except Exception as error:  # noqa: BLE001 - preserve completed paid generation artifacts
                 traceback.print_exc()
