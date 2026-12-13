@@ -14,6 +14,7 @@ from competition.initials.scripts.beam_eval import base_scores, candidate_rows, 
 from ._compat import replace_prompt_letters
 from .beam_search import constrained_beam_search
 from .corrections import simulate_monotone_correction, summarize_correction_items
+from .deadline import EvaluationDeadlineExceeded, reject_evaluation_deadline_passed
 from .decoding import decode_counts, max_tokens_for_letters
 from .jsonl import sha256_file, sha256_text, write_json, write_jsonl
 from .letter_fsa import LetterFSA
@@ -44,14 +45,6 @@ from .text_units import normalize_words
 BASE_MODEL = "nvidia/NVIDIA-Nemotron-3.5-Bolt-E2B-BF16"
 BASE_REVISION = "a72c56a64fbff24246ca8ffb44e7e445c1d08631"
 
-
-class EvaluationDeadlineExceeded(RuntimeError):
-    """The job-level evaluation deadline fired."""
-
-
-def reject_evaluation_deadline_passed(deadline: float | None, phase: str) -> None:
-    if deadline is not None and time.monotonic() >= deadline:
-        raise EvaluationDeadlineExceeded(f"evaluation hard time cap fired before {phase}")
 
 
 @dataclass(frozen=True)

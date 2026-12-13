@@ -2126,6 +2126,129 @@ class FreshCustomPanelTest(unittest.TestCase):
             modal_serve.panel_input("fresh-main")
 
 
+
+class FreshSmokeGateTest(unittest.TestCase):
+    @staticmethod
+    def fresh_entries(draws=2):
+        entries = modal_serve.expand_grid_entries(
+            modal_serve.load_grid(modal_serve.REPO_ROOT / "competition/initials/evaluation/grids/fresh-prospective-replication-authorship.grid.json")
+        )
+        for entry in entries:
+            entry["options"]["draws"] = draws
+        return entries
+
+    def test_smoke_entry_selection_covers_all_required_server_paths(self):
+        selected = modal_serve.select_fresh_smoke_entries(self.fresh_entries())
+        self.assertEqual(set(modal_serve.FRESH_SMOKE_SYSTEMS), set(selected))
+        regex_rows = modal_serve.fresh_smoke_row_specs("regex")
+        self.assertEqual("su w c g", regex_rows[1]["letters"])
+
+    def test_smoke_selection_rejects_a_fresh_grid_missing_a_required_leg(self):
+        entries = [dict(entry) for entry in self.fresh_entries() if entry["options"]["decode"] != "regex"]
+        with self.assertRaisesRegex(ValueError, "missing grid systems"):
+            modal_serve.select_fresh_smoke_entries(entries)
+
+    def test_smoke_gate_passes_against_mock_server_and_records_row_times(self):
+        entries = self.fresh_entries()
+        server = serve("127.0.0.1", 0)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+
+        def fake_run_logged(command, log_stem, cwd="/workspace", timeout=None):
+            local_command = [sys.executable if command[0] == "python" else command[0], *command[1:]]
+            env = os.environ.copy()
+            env["PYTHONPATH"] = str(modal_serve.REPO_ROOT)
+            result = subprocess.run(
+                local_command,
+                cwd=modal_serve.REPO_ROOT,
+                env=env,
+                text=True,
+                capture_output=True,
+                timeout=timeout,
+            )
+            log_stem.parent.mkdir(parents=True, exist_ok=True)
+            log_stem.with_suffix(".stdout.log").write_text(result.stdout, encoding="utf-8")
+            log_stem.with_suffix(".stderr.log").write_text(result.stderr, encoding="utf-8")
+            return result
+
+        try:
+            endpoint = f"http://127.0.0.1:{server.server_address[1]}"
+            with tempfile.TemporaryDirectory() as temporary, mock.patch.object(modal_serve, "run_logged", side_effect=fake_run_logged):
+                document = modal_serve.run_fresh_smoke_gate(entries, endpoint, Path(temporary) / "smoke")
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=5)
+        self.assertTrue(document["enabled"])
+        self.assertEqual(3, len(document["generation"]))
+        self.assertEqual(2, len(document["teacher_forced"]))
+        regex = next(row for row in document["generation"] if row["system"] == "base-regex")
+        self.assertEqual({"smoke-regex", "smoke-regex-override"}, set(regex["row_times"]))
+        self.assertTrue(all(value > 0.0 for row in document["generation"] for value in row["row_times"].values()))
+
+    def test_smoke_item_validation_rejects_missing_timing_and_regex_violation(self):
+        options = modal_serve.EvaluationOptions(decode="regex", rank="freq", draws=2)
+        base_item = {
+            "id": "smoke-regex",
+            "draws": ["Surely we.", "Surely we."],
+            "wall_seconds": 0.1,
+            "draw_request": {"usage": {"completion_tokens": 2, "total_tokens": 4}},
+            "decode": {"letter_mismatches": 0},
+            "rank": {"mode": "freq"},
+            "candidates": [],
+        }
+        with tempfile.TemporaryDirectory() as temporary:
+            output = Path(temporary)
+            for label, update, message in (
+                ("missing-time", {"wall_seconds": 0.0}, "wall time"),
+                ("regex-violation", {"decode": {"letter_mismatches": 1}}, "letter mismatch"),
+            ):
+                with self.subTest(label):
+                    write_jsonl(output / "scored-items.jsonl", [{**base_item, **update}])
+                    with self.assertRaisesRegex(RuntimeError, message):
+                        modal_serve.validate_fresh_smoke_items(output, 1, options)
+
+    def test_grid_aborts_before_fresh_panels_when_smoke_fails(self):
+        entries = modal_serve.load_grid(
+            modal_serve.REPO_ROOT / "competition/initials/evaluation/grids/fresh-prospective-replication-authorship.grid.json"
+        )
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+
+            @contextmanager
+            def fake_server(*_args, **_kwargs):
+                yield "http://127.0.0.1:8123"
+
+            def fake_resolve_model(value):
+                if value == "base":
+                    return {"kind": "base", "tag": "base", "served_model": modal_serve.BASE_MODEL, "adapter": None, "spec": value}
+                return {
+                    "kind": "adapter",
+                    "tag": "trained",
+                    "served_model": "trained",
+                    "adapter": root / "adapter",
+                    "spec": value,
+                }
+
+            with (
+                mock.patch.object(modal_serve.os, "chdir"),
+                mock.patch.object(modal_serve, "VOLUME_ROOT", root),
+                mock.patch.object(modal_serve, "resolve_model", side_effect=fake_resolve_model),
+                mock.patch.object(modal_serve, "create_fresh_result_root", return_value=root),
+                mock.patch.object(modal_serve, "prepare_grid_data", return_value={"v3": root}),
+                mock.patch.object(modal_serve, "grid_adapters", return_value=([], 64)),
+                mock.patch.object(modal_serve, "vllm_server", side_effect=fake_server),
+                mock.patch.object(modal_serve, "run_fresh_smoke_gate", side_effect=RuntimeError("regex smoke failed")),
+                mock.patch.object(modal_serve, "run_grid_entries") as run_entries,
+                mock.patch.object(modal_serve, "panel_input") as fresh_input,
+                mock.patch.object(modal_serve.volume, "commit"),
+                self.assertRaisesRegex(RuntimeError, "regex smoke failed"),
+            ):
+                modal_serve.evaluate_grid.local(entries, "smoke-test", "commit", "digest", hard_cap_minutes=1.0)
+            run_entries.assert_not_called()
+            fresh_input.assert_not_called()
+
+
 class FreshAuxiliaryTest(unittest.TestCase):
     def test_auxiliary_outputs_run_once_for_trained_and_four_shot_base(self):
         with tempfile.TemporaryDirectory() as temporary:

@@ -697,6 +697,7 @@ def _generate_one(
         item["target_index"] = repaired["target_index"] if rounds else result["target_index"]
         item["pool"] = repaired["pool"] if rounds else result["pool"]
         item["agreement"] = _agreement(current_draws, current_ranked)
+    item["wall_seconds"] = time.monotonic() - generation_start
     return item
 
 

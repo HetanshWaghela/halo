@@ -9,6 +9,7 @@ from typing import Any
 
 from competition.initials.evaluation._compat import build_instructed_messages, build_prompt
 from competition.initials.evaluation.client import ChatClient
+from competition.initials.evaluation.deadline import reject_evaluation_deadline_passed, timeout_before_deadline
 from competition.initials.evaluation.jsonl import iter_jsonl, sha256_file, write_json, write_jsonl
 from competition.initials.evaluation.rerank import score_candidates
 from competition.initials.evaluation.run import _payload, load_instructed_examples
@@ -42,7 +43,9 @@ def score_authorship_row(
     prompt_variant: str,
     examples: list[dict[str, str]],
     seed: int,
+    deadline: float | None = None,
 ) -> dict[str, Any]:
+    reject_evaluation_deadline_passed(deadline, f"teacher-forced scoring for {row.get('id', 'row')}")
     messages = scoring_messages(row, prompt_variant, examples)
     prompt_text, prompt_token_ids, render_usage = rendered_prompt(client, model, messages, seed)
     candidates = [
@@ -55,7 +58,7 @@ def score_authorship_row(
         prompt_text,
         prompt_token_ids,
         candidates,
-        client.timeout,
+        timeout_before_deadline(client.timeout, deadline),
         batch_size=2,
         field="seqlogprob",
     )
@@ -87,16 +90,17 @@ def score_file(
     seed: int,
     workers: int,
     timeout: float,
+    deadline: float | None = None,
 ) -> dict[str, Any]:
     rows = list(iter_jsonl(input_path))
     if not rows:
         raise ValueError(f"{input_path} has no rows")
-    client = ChatClient(endpoint, timeout=timeout)
+    client = ChatClient(endpoint, timeout=timeout, deadline=deadline)
     examples = load_instructed_examples() if prompt_variant == "instructed" else []
     start = time.monotonic()
 
     def score(row: dict[str, Any]) -> dict[str, Any]:
-        return score_authorship_row(row, client, model, prompt_variant, examples, seed)
+        return score_authorship_row(row, client, model, prompt_variant, examples, seed, deadline=deadline)
 
     with ThreadPoolExecutor(max_workers=max(1, min(workers, len(rows)))) as pool:
         scored = list(pool.map(score, rows))

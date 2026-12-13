@@ -6,6 +6,8 @@ import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 
+from .deadline import reject_evaluation_deadline_passed, timeout_before_deadline
+
 
 class ChatServerError(RuntimeError):
     def __init__(self, message: str, *, status: int | None = None, transient: bool = False) -> None:
@@ -15,9 +17,10 @@ class ChatServerError(RuntimeError):
 
 
 class ChatClient:
-    def __init__(self, base_url: str, timeout: float = 300.0) -> None:
+    def __init__(self, base_url: str, timeout: float = 300.0, deadline: float | None = None) -> None:
         self.base_url = base_url.rstrip("/")
         self.timeout = timeout
+        self.deadline = deadline
         if self.base_url.endswith("/chat/completions"):
             self.completions_url = self.base_url
         elif self.base_url.endswith("/v1"):
@@ -34,7 +37,9 @@ class ChatClient:
             method="POST",
         )
         try:
-            with urllib.request.urlopen(request, timeout=self.timeout) as response:
+            reject_evaluation_deadline_passed(self.deadline, "server request")
+            request_timeout = timeout_before_deadline(self.timeout, self.deadline)
+            with urllib.request.urlopen(request, timeout=request_timeout) as response:
                 return json.loads(response.read().decode("utf-8"))
         except urllib.error.HTTPError as error:
             body = error.read().decode("utf-8", errors="replace")

@@ -27,6 +27,7 @@ REPO_ROOT = _HERE.parents[3] if len(_HERE.parents) > 3 else Path("/workspace")
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
+from competition.initials.evaluation._compat import build_prompt, letters_for  # noqa: E402
 from competition.initials.evaluation.beam_runtime import (  # noqa: E402
     BeamOptions,
     BeamSession,
@@ -2133,6 +2134,230 @@ def prepare_grid_data(
     return processed_dirs
 
 
+FRESH_SMOKE_SYSTEMS = ("trained-filter-seqlogprob", "base-filter-seqlogprob", "base-regex")
+SEQLOGPROB_SMOKE_RANKS = ("seqlogprob", "seqlogprob-mix")
+
+
+def select_fresh_smoke_entries(expanded: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
+    if not grid_has_fresh_panels(expanded):
+        return {}
+    selected: dict[str, dict[str, Any]] = {}
+    for entry in expanded:
+        options = EvaluationOptions(**entry["options"])
+        spec = resolve_model(entry["model"])
+        key = ""
+        if (
+            options.decode == "filter"
+            and options.rank in SEQLOGPROB_SMOKE_RANKS
+            and options.prompt_variant == "plain"
+            and spec.get("adapter") is not None
+        ):
+            key = "trained-filter-seqlogprob"
+        elif (
+            options.decode == "filter"
+            and options.rank in SEQLOGPROB_SMOKE_RANKS
+            and options.prompt_variant == "instructed"
+            and spec.get("adapter") is None
+        ):
+            key = "base-filter-seqlogprob"
+        elif options.decode == "regex" and options.prompt_variant == "instructed" and spec.get("adapter") is None:
+            key = "base-regex"
+        if key and key not in selected:
+            selected[key] = entry
+    missing = [key for key in FRESH_SMOKE_SYSTEMS if key not in selected]
+    if missing:
+        raise ValueError(f"fresh evaluation smoke gate cannot run; missing grid systems: {', '.join(missing)}")
+    return selected
+
+
+def fresh_smoke_row_specs(decode: str) -> list[dict[str, str]]:
+    if decode == "regex":
+        target = "surely we can go"
+        return [
+            {"id": "smoke-regex", "target": target, "letters": letters_for(target)},
+            {"id": "smoke-regex-override", "target": target, "letters": "su w c g"},
+        ]
+    target = "I need water"
+    return [{"id": "smoke-filter", "target": target, "letters": letters_for(target)}]
+
+
+def write_fresh_smoke_panel(smoke_dir: Path, label: str, row_specs: list[dict[str, str]]) -> dict[str, Any]:
+    panel_dir = smoke_dir / label
+    panel_dir.mkdir(parents=True, exist_ok=True)
+    input_rows = []
+    answers = []
+    for spec in row_specs:
+        meta = {
+            "source": "fresh-smoke-synthetic",
+            "license": "synthetic",
+            "group": spec["id"],
+            "split": f"smoke-{label}",
+            "letters": spec["letters"],
+            "noise": "clean",
+            "wording": "new",
+        }
+        input_rows.append(
+            {"id": spec["id"], "messages": [{"role": "user", "content": build_prompt([], spec["letters"])}], "meta": meta}
+        )
+        answers.append({"id": spec["id"], "answer": spec["target"]})
+    input_path = panel_dir / "model-input.jsonl"
+    answers_path = panel_dir / "hidden-answers.jsonl"
+    write_jsonl(input_path, input_rows)
+    write_jsonl(answers_path, answers)
+    return {
+        "panel": f"smoke-{label}",
+        "path": input_path,
+        "sha256": sha256_file(input_path),
+        "rows": len(input_rows),
+        "answers_path": answers_path,
+        "answers_sha256": sha256_file(answers_path),
+    }
+
+
+def validate_fresh_smoke_items(output_dir: Path, expected_rows: int, options: EvaluationOptions) -> dict[str, float]:
+    items = read_jsonl(output_dir / "scored-items.jsonl")
+    if len(items) != expected_rows:
+        raise RuntimeError(f"fresh smoke produced {len(items)} scored rows, expected {expected_rows}")
+    row_times = {}
+    for item in items:
+        row_id = str(item.get("id") or "")
+        wall = float(item.get("wall_seconds", 0.0) or 0.0)
+        if not math.isfinite(wall) or wall <= 0.0:
+            raise RuntimeError(f"fresh smoke row {row_id} has no positive measured wall time")
+        row_times[row_id] = wall
+        draws = item.get("draws")
+        if not isinstance(draws, list) or len(draws) != int(options.draws) or any(not str(draw) for draw in draws):
+            raise RuntimeError(f"fresh smoke row {row_id} did not return {options.draws} non-empty server draws")
+        usage = (item.get("draw_request") or {}).get("usage") or {}
+        if int(usage.get("completion_tokens", 0) or 0) < 1 or int(usage.get("total_tokens", 0) or 0) < 1:
+            raise RuntimeError(f"fresh smoke row {row_id} has no server usage evidence")
+        if options.rank in SEQLOGPROB_SMOKE_RANKS:
+            if str((item.get("rank") or {}).get("mode")) not in SEQLOGPROB_SMOKE_RANKS:
+                raise RuntimeError(f"fresh smoke row {row_id} did not exercise seqlogprob ranking")
+            scores = [float(candidate.get("seqlogprob")) for candidate in item.get("candidates", []) if "seqlogprob" in candidate]
+            if any(not math.isfinite(value) for value in scores):
+                raise RuntimeError(f"fresh smoke row {row_id} has a non-finite server sequence logprob")
+        if options.decode == "regex" and int((item.get("decode") or {}).get("letter_mismatches", 1) or 0) != 0:
+            raise RuntimeError(f"fresh smoke row {row_id} produced a letter mismatch under server-side regex decoding")
+    return row_times
+
+
+def run_fresh_smoke_generation(
+    key: str,
+    entry: dict[str, Any],
+    endpoint: str,
+    smoke_dir: Path,
+    deadline: float | None = None,
+) -> dict[str, Any]:
+    options = validate_evaluation_options(EvaluationOptions(**entry["options"]))
+    spec = resolve_model(entry["model"])
+    row_specs = fresh_smoke_row_specs(options.decode)
+    panel = write_fresh_smoke_panel(smoke_dir, key, row_specs)
+    output_dir = smoke_dir / key / "output"
+    result = run_logged(
+        evaluation_command(
+            panel,
+            spec["served_model"],
+            endpoint,
+            output_dir,
+            decode=options.decode,
+            draws=options.draws,
+            temperature=float(options.temperature),
+            top_k=options.top_k,
+            top_p=float(options.top_p),
+            min_p=float(options.min_p),
+            prompt_variant=options.prompt_variant,
+            seed=int(entry["seed"]),
+            rank=options.rank,
+            mix_weight=float(options.mix_weight),
+            data_version=validate_data_version(str(entry.get("data_version", "v1"))),
+        ),
+        smoke_dir / key / "run",
+        **deadline_timeout_kwargs(deadline),
+    )
+    require_success(result, f"fresh smoke {key}")
+    row_times = validate_fresh_smoke_items(output_dir, len(row_specs), options)
+    return {"system": key, "rows": len(row_specs), "draws_per_row": int(options.draws), "row_times": row_times}
+
+
+def write_teacher_smoke_input(path: Path) -> None:
+    write_jsonl(
+        path,
+        [
+            {
+                "id": "smoke-teacher-forced",
+                "pair": "smoke-pair",
+                "side": "left",
+                "condition": "own",
+                "letters": "s w c g",
+                "typed_prefix": "su",
+                "history": [],
+                "target": "surely we can go",
+                "counterpart_target": "speak with care going",
+            }
+        ],
+    )
+
+
+def validate_teacher_smoke(output_dir: Path) -> None:
+    scores = read_jsonl(output_dir / "teacher-forced-scores.jsonl")
+    if len(scores) != 1:
+        raise RuntimeError(f"fresh smoke teacher-forced scoring produced {len(scores)} rows, expected 1")
+    row = scores[0]
+    for role in ("target", "counterpart"):
+        value = float((row.get(role) or {}).get("seqlogprob", float("nan")))
+        if not math.isfinite(value):
+            raise RuntimeError(f"fresh smoke teacher-forced {role} seqlogprob is not finite")
+    if int((row.get("cost") or {}).get("scoring", {}).get("requests", 0) or 0) < 1:
+        raise RuntimeError("fresh smoke teacher-forced scoring made no server scoring request")
+
+
+def run_fresh_smoke_gate(
+    expanded: list[dict[str, Any]], endpoint: str, smoke_dir: Path, deadline: float | None = None
+) -> dict[str, Any]:
+    selected = select_fresh_smoke_entries(expanded)
+    if not selected:
+        return {"enabled": False}
+    started = time.monotonic()
+    smoke_dir.mkdir(parents=True, exist_ok=True)
+    generation = []
+    for key in FRESH_SMOKE_SYSTEMS:
+        reject_evaluation_deadline_passed(deadline, f"fresh smoke generation {key}")
+        generation.append(run_fresh_smoke_generation(key, selected[key], endpoint, smoke_dir, deadline))
+    teacher_input = smoke_dir / "teacher-forced-input.jsonl"
+    write_teacher_smoke_input(teacher_input)
+    teacher_forced = []
+    for key in ("trained-filter-seqlogprob", "base-filter-seqlogprob"):
+        reject_evaluation_deadline_passed(deadline, f"fresh smoke teacher-forced scoring {key}")
+        entry = selected[key]
+        spec = resolve_model(entry["model"])
+        output_dir = smoke_dir / key / "teacher-forced"
+        summary = score_file(
+            teacher_input,
+            output_dir,
+            endpoint,
+            spec["served_model"],
+            str(EvaluationOptions(**entry["options"]).prompt_variant),
+            int(entry["seed"]),
+            1,
+            300.0,
+            deadline=deadline,
+        )
+        validate_teacher_smoke(output_dir)
+        teacher_forced.append({"system": key, "rows": int(summary["rows"]), "wall_seconds": float(summary["wall_seconds"])})
+    document = {
+        "schema": 1,
+        "kind": "fresh-smoke-gate",
+        "enabled": True,
+        "generation": generation,
+        "teacher_forced": teacher_forced,
+        "wall_seconds": time.monotonic() - started,
+    }
+    write_json(smoke_dir / "fresh-smoke-gate.json", document)
+    print(f"fresh_smoke_gate=passed rows={sum(row['rows'] for row in generation)}", flush=True)
+    return document
+
+
 def run_grid_entries(
     expanded: list[dict[str, Any]],
     endpoint: str,
@@ -3156,6 +3381,10 @@ def evaluate_grid(
                     adapters, grid_root / "vllm.server.log", max_lora_rank=max_rank, deadline=deadline
                 ) as endpoint:
                     stage_times["vllm_ready"] = print_timing("vllm-ready", server_start)
+                    smoke_start = time.monotonic()
+                    smoke = run_fresh_smoke_gate(server_entries, endpoint, grid_root / "smoke", deadline)
+                    if smoke.get("enabled"):
+                        stage_times["fresh_smoke"] = print_timing("fresh-smoke", smoke_start)
                     entry_times.extend(
                         run_grid_entries(
                             server_entries,
