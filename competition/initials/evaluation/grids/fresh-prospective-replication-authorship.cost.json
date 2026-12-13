@@ -7,7 +7,7 @@
   "model": "/mnt/halo/adapters/round10/friday-instruction-tail/checkpoint-1024",
   "preconditions": [
     "use /Users/Hetansh/halo-comp/research-r10/eval-prep/repo for conversion, sealing, input preparation and launch; the coordinator fast-forwards r10-eval-prep there to the reviewed fixed commit",
-    "git -C /Users/Hetansh/halo-comp/research-r10/eval-prep/repo merge-base --is-ancestor 23189f572f9bc2e59482af8960749d03a45b5f38 HEAD must exit 0 before launch",
+    "git -C /Users/Hetansh/halo-comp/research-r10/eval-prep/repo merge-base --is-ancestor 9113e4a1e940f32e6ac7edb14ddae56952cec423 HEAD must exit 0 before launch",
     "commit the completed submission/fresh/ENTRIES.txt and submission/fresh/build outputs in that checkout",
     "run bash submission/fresh/seal.sh before any fresh model output exists",
     "run python -m competition.initials.scripts.prepare_prospective_inputs --root . in that checkout",
@@ -105,8 +105,8 @@
   },
   "launch_checkout": "/Users/Hetansh/halo-comp/research-r10/eval-prep/repo",
   "launch_commit_precondition": {
-    "required_ancestor": "23189f572f9bc2e59482af8960749d03a45b5f38",
-    "check": "git -C /Users/Hetansh/halo-comp/research-r10/eval-prep/repo merge-base --is-ancestor 23189f572f9bc2e59482af8960749d03a45b5f38 HEAD",
+    "required_ancestor": "9113e4a1e940f32e6ac7edb14ddae56952cec423",
+    "check": "git -C /Users/Hetansh/halo-comp/research-r10/eval-prep/repo merge-base --is-ancestor 9113e4a1e940f32e6ac7edb14ddae56952cec423 HEAD",
     "behavior": "the launcher verifies the same ancestry before spawn and refuses a pre-fix checkout"
   },
   "smoke_only_rehearsal": {

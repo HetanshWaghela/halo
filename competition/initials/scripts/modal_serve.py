@@ -165,7 +165,7 @@ PINNED_FRESH_ADAPTER_SHA256 = {
     "adapter_model.safetensors": "7e8c17b0174984f89546de06d92321bf6c29f2ef606317065b1d6a0250cd8560",
 }
 ADAPTER_WEIGHT_NAMES = ("adapter_model.safetensors", "adapter_model.bin")
-REQUIRED_FRESH_FIX_COMMIT = "23189f572f9bc2e59482af8960749d03a45b5f38"
+REQUIRED_FRESH_FIX_COMMIT = "9113e4a1e940f32e6ac7edb14ddae56952cec423"
 FRESH_LAUNCH_CLEAN_PATHS = ("competition/initials", "submission/fresh")
 PINNED_FRESH_TAIL_FILE = Path("/mnt/halo/instruction-tail/friday-instruction-tail/tail.jsonl")
 PINNED_FRESH_TRAINING_EXPOSURE_SHA256 = {

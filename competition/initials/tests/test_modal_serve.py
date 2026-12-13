@@ -2515,6 +2515,40 @@ class FreshCustomPanelTest(unittest.TestCase):
             modal_serve.verify_fresh_launch_preconditions(root)
         seal.assert_not_called()
 
+    def test_required_fix_commit_contains_candidate_binding_and_excludes_pre_binding_checkout(self):
+        required = modal_serve.REQUIRED_FRESH_FIX_COMMIT
+        self.assertNotEqual("23189f572f9bc2e59482af8960749d03a45b5f38", required)
+        show = subprocess.run(
+            [
+                "git",
+                "-C",
+                str(modal_serve.REPO_ROOT),
+                "show",
+                f"{required}:competition/initials/scripts/modal_serve.py",
+            ],
+            check=False,
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(0, show.returncode, show.stderr)
+        self.assertIn("candidate_adapter_config_sha256", show.stdout)
+        self.assertIn("candidate_standin", show.stdout)
+        pre_binding = subprocess.run(
+            [
+                "git",
+                "-C",
+                str(modal_serve.REPO_ROOT),
+                "merge-base",
+                "--is-ancestor",
+                required,
+                "04f463a9bb0be2456495c12e5a13eb8d70798fc5",
+            ],
+            check=False,
+            capture_output=True,
+            text=True,
+        )
+        self.assertNotEqual(0, pre_binding.returncode)
+
     def test_missing_fresh_input_explains_preparation(self):
         with (
             tempfile.TemporaryDirectory() as temporary,
