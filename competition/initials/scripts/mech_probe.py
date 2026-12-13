@@ -580,6 +580,16 @@ def build_letter_masks(tokenizer: Any, vocab_size: int, device: torch.device) ->
     return matrix.to(device)
 
 
+
+def attention_setter(model: Any) -> Any:
+    direct = getattr(model, "set_attn_implementation", None)
+    if callable(direct):
+        return direct
+    get_base = getattr(model, "get_base_model", None)
+    if callable(get_base):
+        return getattr(get_base(), "set_attn_implementation", None)
+    return None
+
 def adapter_context(model: Any, adapter: str):
     if adapter == "base":
         disable = getattr(model, "disable_adapter", None)
@@ -1398,7 +1408,7 @@ def run_m2_attention(
     for row in selected:
         row["prompt_layout"] = prompt_layout(tokenizer, row["prompt"], row["letters"])
     previous_attention_implementation = getattr(text_config, "_attn_implementation", None) or "sdpa"
-    set_attention = getattr(model, "set_attn_implementation", None)
+    set_attention = attention_setter(model)
     if callable(set_attention):
         set_attention("eager")
     measurements: list[dict[str, Any]] = []
