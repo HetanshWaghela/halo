@@ -3,7 +3,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from competition.initials.evaluation.jsonl import sha256_file, write_json, write_jsonl
+from competition.initials.evaluation.jsonl import sha256_file, sha256_text, write_json, write_jsonl
 from competition.initials.evaluation.prospective import authorship_rows
 from competition.initials.scripts.analyze_prospective import BASE_MODEL, SEEDS, analyze, build_exposure_report
 
@@ -35,15 +35,51 @@ CANDIDATE_ADAPTER = adapter_identity(
 )
 
 
-def scored_item(row_id, letters, target, first_text=None, wording="new", near_duplicate=False):
+def prompt_for_letters(letters):
+    return f"Conversation so far: (none)\n\nLetters: {letters}"
+
+
+def declared_sampler(seed):
+    return {
+        "draws": 128,
+        "temperature": 1.0,
+        "top_p": 1.0,
+        "top_k": 0,
+        "seed": seed,
+        "extra_body": {"chat_template_kwargs": {"enable_thinking": False}},
+    }
+
+
+def declared_request(seed):
+    return {
+        "requests": 1,
+        "batched": False,
+        "batch_size": 128,
+        "seed": seed,
+        "requested_draws": 128,
+        "temperature": 1.0,
+        "top_p": 1.0,
+        "thinking_off": True,
+        "usage": {"prompt_tokens": 10, "completion_tokens": 128, "total_tokens": 138},
+        "finish_reasons": ["stop"] * 128,
+    }
+
+
+def scored_item(row_id, letters, target, first_text=None, wording="new", near_duplicate=False, seed=42, group=None, pair=""):
     first = first_text or target
     draws = [first, target] + [f" filler draw {index}" for index in range(126)]
+    group = group or row_id
     return {
         "id": row_id,
-        "group": row_id.split("-")[0],
+        "group": group,
+        "pair": pair,
         "letters": letters,
         "wording": wording,
         "near_duplicate": near_duplicate,
+        "prompt_sha256": sha256_text(prompt_for_letters(letters)),
+        "target_sha256": sha256_text(target),
+        "sampler": declared_sampler(seed),
+        "draw_request": declared_request(seed),
         "draws": draws,
         "ranked": [{"text": first}, {"text": target}],
         "scores": {
@@ -55,6 +91,13 @@ def scored_item(row_id, letters, target, first_text=None, wording="new", near_du
             "exact_punctuation@5": False,
         },
     }
+
+
+def input_row(row_id, letters, group=None, pair=""):
+    meta = {"group": group or row_id, "letters": letters, "wording": "new", "noise": "clean"}
+    if pair:
+        meta["pair"] = pair
+    return {"id": row_id, "messages": [{"role": "user", "content": prompt_for_letters(letters)}], "meta": meta}
 
 
 def output_tag(system, seed):
@@ -81,9 +124,14 @@ def write_run(root, system, seed, panel, rows, model, prompt_variant, decode, in
         "split": panel,
         "prompt": {"variant": prompt_variant},
         "decode": {"mode": decode},
+        "rank": {"mode": "freq" if decode == "regex" else "seqlogprob"},
         "input": {"sha256": input_sha256},
         "answers": {"sha256": answers_sha256},
-        "sampler": {"draws": 128},
+        "sampler": declared_sampler(seed),
+        "base_model": {
+            "model": BASE_MODEL,
+            "revision": "a72c56a64fbff24246ca8ffb44e7e445c1d08631",
+        },
     }
     if adapter is not None:
         summary["adapter"] = dict(adapter)
@@ -262,6 +310,12 @@ def write_grid_summary(root, include_candidate=True):
             "adapter_pin": adapter_pin,
             "nominee": nominee,
             "promotion_endpoint": "candidate_minus_tail" if include_candidate else "not_applicable",
+            "status": "ok",
+            "exit_code": 0,
+            "failed_entries": [],
+            "stopped": None,
+            "failure": None,
+            "auxiliary": {"ok": True, "problems": [], "errors": []},
         },
     )
 
@@ -270,7 +324,10 @@ def write_analysis_fixture(root: Path, include_candidate=True):
     fresh = root / "fresh-eval"
     (fresh / "main").mkdir(parents=True)
     (fresh / "authorship").mkdir(parents=True)
-    write_jsonl(fresh / "main" / "model-input.jsonl", [{"id": "main-row", "messages": []}, {"id": "generic-row", "messages": []}])
+    write_jsonl(
+        fresh / "main" / "model-input.jsonl",
+        [input_row("main-row", "h t"), input_row("generic-row", "h t f")],
+    )
     write_jsonl(
         fresh / "main" / "hidden-answers.jsonl",
         [{"id": "main-row", "answer": "hello there"}, {"id": "generic-row", "answer": "hello there friend"}],
@@ -282,7 +339,10 @@ def write_analysis_fixture(root: Path, include_candidate=True):
         "right": {"id": "r", "sentence": "speak with care going", "history": [{"speaker": "A", "text": "right"}]},
     }
     authorship, scoring = authorship_rows([pair])
-    write_jsonl(fresh / "authorship" / "model-input.jsonl", [{"id": row["id"], "messages": []} for row in authorship])
+    write_jsonl(
+        fresh / "authorship" / "model-input.jsonl",
+        [input_row(row["id"], row["letters"], group=row["pair"], pair=row["pair"]) for row in authorship],
+    )
     write_jsonl(
         fresh / "authorship" / "hidden-answers.jsonl", [{"id": row["id"], "answer": row["sentence"]} for row in authorship]
     )
@@ -329,8 +389,17 @@ def write_analysis_fixture(root: Path, include_candidate=True):
                         "h t",
                         "hello there",
                         first_text="wrong words" if system == "candidate" else None,
+                        seed=seed,
                     ),
-                    scored_item("generic-row", "h t f", "hello there friend", first_text="wrong words", wording="repeated", near_duplicate=True),
+                    scored_item(
+                        "generic-row",
+                        "h t f",
+                        "hello there friend",
+                        first_text="wrong words",
+                        wording="repeated",
+                        near_duplicate=True,
+                        seed=seed,
+                    ),
                 ],
                 model,
                 prompt,
@@ -343,7 +412,17 @@ def write_analysis_fixture(root: Path, include_candidate=True):
                 text = spec["target"]
                 if spec["condition"] == "swapped":
                     text = spec["counterpart_target"]
-                items.append(scored_item(spec["id"], spec["letters"], spec["target"], first_text=text))
+                items.append(
+                    scored_item(
+                        spec["id"],
+                        spec["letters"],
+                        spec["target"],
+                        first_text=text,
+                        seed=seed,
+                        group=spec["pair"],
+                        pair=spec["pair"],
+                    )
+                )
             write_run(
                 artifacts,
                 system,
@@ -433,9 +512,7 @@ class AnalyzeProspectiveTest(unittest.TestCase):
             summary_path.write_text(json.dumps(summary), encoding="utf-8")
             with self.assertRaisesRegex(ValueError, "do not match the eval manifest"):
                 analyze_with_exposure(artifacts, fresh, root / "analysis.json")
-            document = json.loads((root / "analysis.json").read_text(encoding="utf-8"))
-            self.assertFalse(document["manifest_hashes_match"])
-            self.assertTrue(document["manifest_hash_problems"])
+            self.assertFalse((root / "analysis.json").exists())
 
     def test_tail_only_analysis_writes_tail_and_base_evidence_without_candidate_comparisons(self):
         with tempfile.TemporaryDirectory() as temporary:

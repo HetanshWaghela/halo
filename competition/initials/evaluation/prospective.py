@@ -585,28 +585,25 @@ def paired_bootstrap_difference(
                 hits[index] += int(bool(row[metric]))
                 items[index] += 1
             stats[(system, metric, seed)] = (hits, items)
-    point_trained = []
-    point_base = []
+    cluster_items = stats[(trained_system, trained_metric, seeds[0])][1].astype(np.int64)
+    signed_differences = np.zeros(cluster_count, dtype=np.int64)
     for seed in seeds:
-        trained_rows = cells[(trained_system, seed)]
-        base_rows = cells[(base_system, seed)]
-        point_trained.append(sum(bool(row[trained_metric]) for row in trained_rows) / len(trained_rows))
-        point_base.append(sum(bool(row[base_metric]) for row in base_rows) / len(base_rows))
-    point_difference = float(np.mean(point_trained) - np.mean(point_base))
+        trained_hits, trained_items = stats[(trained_system, trained_metric, seed)]
+        base_hits, base_items = stats[(base_system, base_metric, seed)]
+        if not np.array_equal(trained_items, cluster_items) or not np.array_equal(base_items, cluster_items):
+            raise ValueError("paired bootstrap cluster sizes differ across systems or seeds")
+        signed_differences += trained_hits.astype(np.int64) - base_hits.astype(np.int64)
+    denominator = len(seeds) * int(cluster_items.sum())
+    point_difference = float(int(signed_differences.sum()) / denominator)
     rng = np.random.default_rng(bootstrap_seed)
     differences = np.zeros(replicates, dtype=np.float64)
     offset = 0
     while offset < replicates:
         size = min(1000, replicates - offset)
         sample = rng.integers(0, cluster_count, size=(size, cluster_count))
-        trained_rates = np.zeros(size, dtype=np.float64)
-        base_rates = np.zeros(size, dtype=np.float64)
-        for seed in seeds:
-            trained_hits, trained_items = stats[(trained_system, trained_metric, seed)]
-            base_hits, base_items = stats[(base_system, base_metric, seed)]
-            trained_rates += trained_hits[sample].sum(axis=1) / trained_items[sample].sum(axis=1)
-            base_rates += base_hits[sample].sum(axis=1) / base_items[sample].sum(axis=1)
-        differences[offset : offset + size] = (trained_rates - base_rates) / len(seeds)
+        numerators = signed_differences[sample].sum(axis=1)
+        denominators = len(seeds) * cluster_items[sample].sum(axis=1)
+        differences[offset : offset + size] = numerators / denominators
         offset += size
     return {
         "valid": True,

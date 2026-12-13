@@ -30,6 +30,8 @@ from competition.initials.evaluation.prospective import (
 )
 
 BASE_MODEL = "nvidia/NVIDIA-Nemotron-3.5-Bolt-E2B-BF16"
+BASE_MODEL_REVISION = "a72c56a64fbff24246ca8ffb44e7e445c1d08631"
+TAIL_ADAPTER_PATH = "/mnt/halo/adapters/round10/friday-instruction-tail/checkpoint-1024"
 SEEDS = [42, 17, 73]
 REPLICATION_SYSTEMS = ("tail", "candidate", "four-shot-base", "constrained-base")
 REQUIRED_REPLICATION_SYSTEMS = ("tail", "four-shot-base", "constrained-base")
@@ -178,6 +180,13 @@ def discover_candidate_adapter_pins(root: Path) -> dict[str, dict[str, Any]]:
 
 
 def grid_reporting_mode(document: dict[str, Any], candidate_pins: dict[str, dict[str, Any]]) -> dict[str, Any]:
+    if document.get("status") != "ok":
+        raise ValueError(f"grid summary status is {document.get('status')!r}, expected 'ok'")
+    if document.get("stopped") is not None or document.get("failure") is not None or document.get("failed_entries"):
+        raise ValueError("grid summary is incomplete or failed; withhold confirmatory fresh analysis")
+    auxiliary = document.get("auxiliary")
+    if isinstance(auxiliary, dict) and not auxiliary.get("ok", True):
+        raise ValueError("grid summary auxiliary teacher-forced checks failed")
     if "nominee" not in document or "promotion_endpoint" not in document:
         raise ValueError("grid summary is missing nominee and promotion_endpoint records")
     nominee = document.get("nominee")
@@ -478,12 +487,142 @@ def discover_scored_runs(
             "adapter": adapter,
             "prompt_variant": prompt_variant,
             "decode": decode,
+            "rank": str((summary.get("rank") or {}).get("mode") or ""),
+            "sampler": dict(summary.get("sampler") or {}),
+            "base_model": dict(summary.get("base_model") or {}),
             "items": list(iter_jsonl(path)),
             "input_sha256": str((summary.get("input") or {}).get("sha256") or ""),
             "answers_sha256": str((summary.get("answers") or {}).get("sha256") or ""),
             "expected_draws": int((summary.get("sampler") or {}).get("draws") or 128),
         }
     return found
+
+
+def validate_declared_system_configuration(run: dict[str, Any], system: str, seed: int, panel: str) -> None:
+    expected = {
+        "tail": ("plain", "filter", "seqlogprob", True),
+        "candidate": ("plain", "filter", "seqlogprob", True),
+        "four-shot-base": ("instructed", "filter", "seqlogprob", False),
+        "constrained-base": ("instructed", "regex", "freq", False),
+    }.get(system)
+    if expected is None:
+        raise ValueError(f"{panel} {system} seed {seed} is not a declared fresh system")
+    prompt_variant, decode, rank, uses_adapter = expected
+    if (run["prompt_variant"], run["decode"], run["rank"]) != (prompt_variant, decode, rank):
+        raise ValueError(f"{panel} {system} seed {seed} does not match the declared prompt, decode and rank configuration")
+    if (run["adapter"] is not None) != uses_adapter:
+        raise ValueError(f"{panel} {system} seed {seed} does not match the declared adapter configuration")
+    if uses_adapter:
+        adapter = run["adapter"]
+        if system == "tail" and (
+            adapter["weight_sha256"] != TAIL_ADAPTER_WEIGHT_SHA256
+            or adapter["config_sha256"] != TAIL_ADAPTER_CONFIG_SHA256
+            or adapter.get("path") != TAIL_ADAPTER_PATH
+        ):
+            raise ValueError(f"{panel} tail seed {seed} does not carry the pinned tail adapter fingerprint")
+    elif run["model"] != BASE_MODEL:
+        raise ValueError(f"{panel} {system} seed {seed} does not use the pinned base model")
+    base_model = run.get("base_model") or {}
+    if base_model.get("model") != BASE_MODEL or base_model.get("revision") != BASE_MODEL_REVISION:
+        raise ValueError(f"{panel} {system} seed {seed} does not record the pinned base model revision")
+    if seed not in SEEDS:
+        raise ValueError(f"{panel} {system} seed {seed} is not one of the declared repeat seeds")
+    sampler = run.get("sampler") or {}
+    extra_body = sampler.get("extra_body") if isinstance(sampler.get("extra_body"), dict) else {}
+    template_kwargs = extra_body.get("chat_template_kwargs") if isinstance(extra_body.get("chat_template_kwargs"), dict) else {}
+    if (
+        int(sampler.get("seed", 0) or 0) != seed
+        or int(sampler.get("draws", 0) or 0) != 128
+        or float(sampler.get("temperature", 0.0) or 0.0) != 1.0
+        or float(sampler.get("top_p", 0.0) or 0.0) != 1.0
+        or int(sampler.get("top_k", 0) or 0) != 0
+        or template_kwargs.get("enable_thinking") is not False
+    ):
+        raise ValueError(f"{panel} {system} seed {seed} does not record the declared sampler configuration")
+
+
+def _input_binding_rows(path: Path) -> list[dict[str, Any]]:
+    return read_jsonl(path)
+
+
+def _message_prompt(row: dict[str, Any]) -> str:
+    messages = row.get("messages")
+    if not isinstance(messages, list) or not messages or not isinstance(messages[0], dict):
+        return ""
+    return str(messages[0].get("content") or "")
+
+
+def validate_scored_evidence_binding(
+    runs: dict[tuple[str, int, str], dict[str, Any]],
+    main_input_rows: list[dict[str, Any]],
+    authorship_input_rows: list[dict[str, Any]],
+    main_answers: dict[str, str],
+    authorship_answers: dict[str, str],
+    *,
+    strict_sealed_shape: bool = False,
+) -> None:
+    """Bind every scored row to the sealed input, target hash, sampler and one-request receipt."""
+    for (system, seed, panel), run in sorted(runs.items()):
+        if panel not in {MAIN_PANEL, AUTHORSHIP_PANEL}:
+            continue
+        validate_declared_system_configuration(run, system, seed, panel)
+        input_rows = main_input_rows if panel == MAIN_PANEL else authorship_input_rows
+        answers = main_answers if panel == MAIN_PANEL else authorship_answers
+        if len(run["items"]) != len(input_rows):
+            raise ValueError(f"{panel} {system} seed {seed} row count does not match the sealed input")
+        group_counts: dict[str, int] = {}
+        for item, input_row in zip(run["items"], input_rows, strict=True):
+            row_id = str(input_row.get("id") or "")
+            if str(item.get("id") or "") != row_id:
+                raise ValueError(f"{panel} {system} seed {seed} scored row order does not match the sealed input")
+            if row_id not in answers:
+                raise ValueError(f"{panel} row {row_id!r} is missing from the hidden answers")
+            if sha256_hex(item.get("target_sha256")) != sha256_text(answers[row_id]):
+                raise ValueError(f"{panel} {system} seed {seed} row {row_id!r} target hash does not match the hidden answer")
+            meta = input_row.get("meta") if isinstance(input_row.get("meta"), dict) else {}
+            expected_group = str(meta.get("group") or row_id)
+            expected_pair = str(meta.get("pair") or "")
+            if str(item.get("group") or "") != expected_group or str(item.get("pair") or "") != expected_pair:
+                raise ValueError(f"{panel} {system} seed {seed} row {row_id!r} group or pair does not match the sealed input")
+            group_counts[expected_group] = group_counts.get(expected_group, 0) + 1
+            expected_letters = str(meta.get("letters") or "")
+            if expected_letters and str(item.get("letters") or "") != expected_letters:
+                raise ValueError(f"{panel} {system} seed {seed} row {row_id!r} letters do not match the sealed input")
+            if sha256_hex(item.get("prompt_sha256")) != sha256_text(_message_prompt(input_row)):
+                raise ValueError(f"{panel} {system} seed {seed} row {row_id!r} prompt hash does not match the sealed input")
+            item_sampler = item.get("sampler") if isinstance(item.get("sampler"), dict) else {}
+            item_extra = item_sampler.get("extra_body") if isinstance(item_sampler.get("extra_body"), dict) else {}
+            item_kwargs = item_extra.get("chat_template_kwargs") if isinstance(item_extra.get("chat_template_kwargs"), dict) else {}
+            if (
+                int(item_sampler.get("seed", 0) or 0) != seed
+                or int(item_sampler.get("draws", 0) or 0) != 128
+                or float(item_sampler.get("temperature", 0.0) or 0.0) != 1.0
+                or float(item_sampler.get("top_p", 0.0) or 0.0) != 1.0
+                or item_kwargs.get("enable_thinking") is not False
+            ):
+                raise ValueError(f"{panel} {system} seed {seed} row {row_id!r} item sampler does not match the declaration")
+            receipt = item.get("draw_request") if isinstance(item.get("draw_request"), dict) else {}
+            finish_reasons = receipt.get("finish_reasons")
+            if (
+                int(receipt.get("requests", 0) or 0) != 1
+                or receipt.get("batched") is not False
+                or int(receipt.get("seed", 0) or 0) != seed
+                or int(receipt.get("requested_draws", 0) or 0) != 128
+                or float(receipt.get("temperature", 0.0) or 0.0) != 1.0
+                or float(receipt.get("top_p", 0.0) or 0.0) != 1.0
+                or receipt.get("thinking_off") is not True
+                or not isinstance(finish_reasons, list)
+                or len(finish_reasons) != 128
+                or any(not str(reason) for reason in finish_reasons)
+            ):
+                raise ValueError(f"{panel} {system} seed {seed} row {row_id!r} is not a one-request 128-draw receipt")
+        if strict_sealed_shape and panel == MAIN_PANEL:
+            clusters = len(group_counts)
+            singletons = sum(1 for count in group_counts.values() if count == 1)
+            if clusters != 136 or singletons != 100:
+                raise ValueError(
+                    f"{panel} {system} seed {seed} has {clusters} clusters and {singletons} singletons, expected 136 and 100"
+                )
 
 
 def validate_scored_run_integrity(runs: dict[tuple[str, int, str], dict[str, Any]]) -> None:
@@ -1036,6 +1175,16 @@ def analyze(
     apply_exposure_labels(runs, exposure)
     require_complete_scored_rows(runs, MAIN_PANEL, main_answers)
     require_complete_scored_rows(runs, AUTHORSHIP_PANEL, authorship_answers)
+    validate_scored_evidence_binding(
+        runs,
+        _input_binding_rows(fresh_eval_dir / "main" / "model-input.jsonl"),
+        _input_binding_rows(fresh_eval_dir / "authorship" / "model-input.jsonl"),
+        main_answers,
+        authorship_answers,
+        strict_sealed_shape=seal_verification is not None,
+    )
+    if manifest_problems:
+        raise ValueError("run input or answer hashes do not match the eval manifest")
     scoring_specs = {
         str(row["id"]): row for row in read_jsonl(fresh_eval_dir / "authorship" / "scoring-input.jsonl")
     }
@@ -1065,8 +1214,6 @@ def analyze(
     document["auxiliary_completeness"] = auxiliary_completeness(document)
     output_path.parent.mkdir(parents=True, exist_ok=True)
     write_json(output_path, document)
-    if manifest_problems:
-        raise ValueError("run input or answer hashes do not match the eval manifest")
     return document
 
 

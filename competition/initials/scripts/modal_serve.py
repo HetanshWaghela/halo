@@ -784,6 +784,42 @@ def create_fresh_result_root(run_name: str) -> Path:
     return root
 
 
+class FreshGenerationAttemptRefused(RuntimeError):
+    pass
+
+
+def fresh_generation_attempt_marker_path() -> Path:
+    return RESULTS_ROOT / "fresh-real-generation-attempt.json"
+
+
+def acquire_fresh_generation_attempt(run_name: str, commit: str, digest: str, seal_sha256: str) -> dict[str, Any]:
+    """Atomically claim the single real fresh-generation attempt in the results volume."""
+    path = fresh_generation_attempt_marker_path()
+    document = {
+        "schema": 1,
+        "kind": "fresh-real-generation-attempt",
+        "run_name": run_name,
+        "commit": commit,
+        "image_digest": digest,
+        "fresh_seal_sha256": seal_sha256,
+        "utc_time": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        "state": "acquired_before_generation",
+    }
+    RESULTS_ROOT.mkdir(parents=True, exist_ok=True)
+    data = (json.dumps(document, sort_keys=True, separators=(",", ":")) + "\n").encode("utf-8")
+    try:
+        descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    except FileExistsError as error:
+        raise FreshGenerationAttemptRefused(
+            f"the durable fresh real-generation attempt marker already exists at {path}; refusing another real pass"
+        ) from error
+    with os.fdopen(descriptor, "wb") as handle:
+        handle.write(data)
+        handle.flush()
+        os.fsync(handle.fileno())
+    return document
+
+
 def parse_panels(value: str | list[str]) -> list[str]:
     panels = value if isinstance(value, list) else [part.strip() for part in value.split(",")]
     panels = [panel for panel in panels if panel]
@@ -2036,6 +2072,7 @@ def evaluation_command(
     processed_manifest_sha256: str = "",
     record_row_times: bool = False,
     fresh_overlap_policy: str = "abort",
+    strict_single_request: bool = False,
 ) -> list[str]:
     validate_data_version(data_version)
     command = [
@@ -2132,6 +2169,8 @@ def evaluation_command(
         command += ["--top-k", str(options.top_k)]
     if record_row_times:
         command += ["--record-row-times"]
+    if strict_single_request:
+        command += ["--strict-single-request"]
     return command
 
 
@@ -2530,6 +2569,7 @@ def run_evaluation_panels(
     fresh_manifest: dict[str, Any] | None = None,
     training_selection: dict[str, Any] | None = None,
     fresh_overlap_policy: str = "abort",
+    strict_single_request: bool = False,
 ) -> dict[str, Any]:
     panel_results: dict[str, Any] = {}
     if training_selection is None:
@@ -2569,6 +2609,7 @@ def run_evaluation_panels(
                 data_version=data_version,
                 processed_manifest_sha256=data_info["manifest_sha256"],
                 fresh_overlap_policy=fresh_overlap_policy,
+                strict_single_request=strict_single_request,
             ),
             panel_dir / "run",
             **deadline_timeout_kwargs(deadline),
@@ -2595,6 +2636,7 @@ def run_evaluation_entry(
     fresh_manifest: dict[str, Any] | None = None,
     training_selection: dict[str, Any] | None = None,
     fresh_overlap_policy: str = "abort",
+    strict_single_request: bool = False,
 ) -> dict[str, Any]:
     data_info = processed_data_info(processed_dir, data_version)
     if training_selection is None:
@@ -2611,6 +2653,7 @@ def run_evaluation_entry(
         fresh_manifest=fresh_manifest,
         training_selection=training_selection,
         fresh_overlap_policy=fresh_overlap_policy,
+        strict_single_request=strict_single_request,
         **deadline_kwargs(deadline),
     )
     if general:
@@ -2971,6 +3014,8 @@ def run_fresh_smoke_generation(
     endpoint: str,
     smoke_dir: Path,
     deadline: float | None = None,
+    *,
+    strict_single_request: bool = False,
 ) -> dict[str, Any]:
     options = validate_evaluation_options(EvaluationOptions(**entry["options"]))
     spec = resolve_grid_model(entry)
@@ -2995,6 +3040,7 @@ def run_fresh_smoke_generation(
             mix_weight=float(options.mix_weight),
             data_version=validate_data_version(str(entry.get("data_version", "v1"))),
             record_row_times=True,
+            strict_single_request=strict_single_request,
         ),
         smoke_dir / key / "run",
         **deadline_timeout_kwargs(deadline),
@@ -3069,7 +3115,11 @@ def run_fresh_smoke_gate(
     smoke_systems = fresh_smoke_systems(no_nominee)
     for key in smoke_systems:
         reject_evaluation_deadline_passed(deadline, f"fresh smoke generation {key}")
-        generation.append(run_fresh_smoke_generation(key, selected[key], endpoint, smoke_dir, deadline))
+        generation.append(
+            run_fresh_smoke_generation(
+                key, selected[key], endpoint, smoke_dir, deadline, strict_single_request=no_nominee
+            )
+        )
     teacher_input = smoke_dir / "teacher-forced-input.jsonl"
     write_teacher_smoke_input(teacher_input)
     teacher_forced = []
@@ -3116,8 +3166,11 @@ def run_grid_entries(
     fresh_manifest: dict[str, Any] | None = None,
     fresh_training_selection: dict[str, Any] | None = None,
     fresh_overlap_policy: str = "abort",
+    strict_single_request: bool = False,
+    stop_on_entry_failure: bool = False,
+    entry_times_out: list[dict[str, Any]] | None = None,
 ) -> list[dict[str, Any]]:
-    entry_times: list[dict[str, Any]] = []
+    entry_times: list[dict[str, Any]] = entry_times_out if entry_times_out is not None else []
     for entry in expanded:
         position = int(entry["position"])
         reject_evaluation_deadline_passed(deadline, f"grid entry {position}")
@@ -3147,9 +3200,28 @@ def run_grid_entries(
                 fresh_manifest=fresh_manifest,
                 training_selection=fresh_training_selection,
                 fresh_overlap_policy=fresh_overlap_policy,
+                strict_single_request=strict_single_request,
                 **deadline_kwargs(deadline),
             )
-        except EvaluationDeadlineExceeded:
+        except EvaluationDeadlineExceeded as error:
+            elapsed = print_timing(f"entry-{position}-{entry['output_tag']}", entry_start)
+            entry_times.append(
+                {
+                    "position": position,
+                    "entry_index": entry["entry_index"],
+                    "repeat_index": entry["repeat_index"],
+                    "seed": entry["seed"],
+                    "model": spec["spec"],
+                    "tag": entry["output_tag"],
+                    "panels": entry["panels"],
+                    "general": entry["general"],
+                    "data_version": data_version,
+                    "wall_seconds": elapsed,
+                    "output_dir": str(output_dir),
+                    "error": repr(error),
+                    "interrupted_in_flight": True,
+                }
+            )
             raise
         except Exception as error:  # noqa: BLE001 - one failed entry must not discard the rest of a paid grid
             elapsed = print_timing(f"entry-{position}-{entry['output_tag']}", entry_start)
@@ -3171,6 +3243,8 @@ def run_grid_entries(
                     "error": repr(error),
                 }
             )
+            if stop_on_entry_failure:
+                break
             continue
         elapsed = print_timing(f"entry-{position}-{entry['output_tag']}", entry_start)
         document = evaluation_document(run_name, commit, digest, entry["seed"], spec, options, results)
@@ -4284,25 +4358,64 @@ def evaluate_grid(
                         )
                         print(f"modal_billed_seconds={document['billed_seconds']}", flush=True)
                         return document
-                    entry_times.extend(
-                        run_grid_entries(
-                            server_entries,
-                            endpoint,
-                            grid_root,
-                            processed_dirs,
-                            run_name,
-                            commit,
-                            digest,
-                            deadline,
-                            fresh_manifest=fresh_manifest,
-                            fresh_training_selection=fresh_training_selection,
-                            fresh_overlap_policy="report" if no_nominee else "abort",
-                        )
+                    strict_fresh = no_nominee and grid_has_fresh_panels(server_entries)
+                    if strict_fresh:
+                        try:
+                            acquire_fresh_generation_attempt(run_name, commit, digest, EXPECTED_FRESH_SEAL_SHA256)
+                            volume.commit()
+                        except FreshGenerationAttemptRefused as error:
+                            failure = {
+                                "reason": "fresh_generation_attempt_refused",
+                                "message": repr(error),
+                                "run_name": run_name,
+                                "commit": commit,
+                                "image_digest": digest,
+                                "elapsed_seconds": time.monotonic() - monotonic_start,
+                                "fresh_input_opened": True,
+                                "fresh_generation_started": False,
+                                "completed_entries": len(entry_times),
+                                "completed_entry_tags": [str(entry["tag"]) for entry in entry_times],
+                                "marker": "grid-attempt-refused.json",
+                            }
+                            document = write_grid_run_outputs(
+                                grid_root,
+                                run_name,
+                                commit,
+                                digest,
+                                entry_times,
+                                stage_times,
+                                start,
+                                hard_cap_minutes=hard_cap_minutes,
+                                auxiliary=auxiliary,
+                                adapter_pin=adapter_pin,
+                                failure=failure,
+                                fresh_reporting=fresh_reporting,
+                            )
+                            print(f"modal_billed_seconds={document['billed_seconds']}", flush=True)
+                            return document
+                    run_grid_entries(
+                        server_entries,
+                        endpoint,
+                        grid_root,
+                        processed_dirs,
+                        run_name,
+                        commit,
+                        digest,
+                        deadline,
+                        fresh_manifest=fresh_manifest,
+                        fresh_training_selection=fresh_training_selection,
+                        fresh_overlap_policy="report" if no_nominee else "abort",
+                        strict_single_request=strict_fresh,
+                        stop_on_entry_failure=strict_fresh,
+                        entry_times_out=entry_times,
                     )
-                    auxiliary_start = time.monotonic()
-                    auxiliary = run_fresh_auxiliary_outputs(server_entries, endpoint, grid_root, deadline, no_nominee=no_nominee)
-                    if auxiliary.get("enabled"):
-                        stage_times["fresh_auxiliary"] = print_timing("fresh-auxiliary", auxiliary_start)
+                    if not any("error" in entry for entry in entry_times):
+                        auxiliary_start = time.monotonic()
+                        auxiliary = run_fresh_auxiliary_outputs(
+                            server_entries, endpoint, grid_root, deadline, no_nominee=no_nominee
+                        )
+                        if auxiliary.get("enabled"):
+                            stage_times["fresh_auxiliary"] = print_timing("fresh-auxiliary", auxiliary_start)
             else:
                 print("vllm_skipped=all grid entries use in-process beam decoding", flush=True)
             reject_evaluation_deadline_passed(deadline, "grid completion")
