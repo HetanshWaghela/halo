@@ -506,6 +506,14 @@ def load_scored_items(path: Path) -> list[dict[str, Any]]:
     return list(iter_jsonl(path))
 
 
+def replication_metric_summary(rows: list[dict[str, Any]]) -> dict[str, Any]:
+    output = {}
+    for metric in ("first_raw", "first3_raw", "top3_final", "pool_valid", "pool_any"):
+        hits = sum(bool(row[metric]) for row in rows)
+        output[metric] = {"hits": hits, "items": len(rows), "rate": hits / len(rows) if rows else 0.0}
+    return output
+
+
 def replication_metrics(items: list[dict[str, Any]], answers: dict[str, str]) -> dict[str, Any]:
     rows = []
     for item in items:
@@ -513,20 +521,39 @@ def replication_metrics(items: list[dict[str, Any]], answers: dict[str, str]) ->
         if row_id not in answers:
             raise ValueError(f"scored row {row_id!r} has no hidden answer")
         metrics = row_metrics(item, answers[row_id])
+        wording = str(item.get("wording") or "unknown")
+        near_duplicate = bool(item.get("near_duplicate", False))
         rows.append(
             {
                 "id": row_id,
                 "group": str(item.get("group") or row_id),
                 "pair": str(item.get("pair") or ""),
-                "strict": True,
+                "wording": wording,
+                "near_duplicate": near_duplicate,
+                "strict": wording == "new" and not near_duplicate,
                 **metrics,
             }
         )
-    output = {}
-    for metric in ("first_raw", "first3_raw", "top3_final", "pool_valid", "pool_any"):
-        hits = sum(bool(row[metric]) for row in rows)
-        output[metric] = {"hits": hits, "items": len(rows), "rate": hits / len(rows) if rows else 0.0}
-    return {"rows": rows, "metrics": output}
+    strict_rows = [row for row in rows if row["strict"]]
+    all_metrics = replication_metric_summary(rows)
+    strict_metrics = replication_metric_summary(strict_rows)
+    return {
+        "rows": rows,
+        "metrics": all_metrics,
+        "subsets": {
+            "all_rows": {
+                "label": "all rows, including natural generic replies that overlap training text",
+                "items": len(rows),
+                "metrics": all_metrics,
+            },
+            "strict_unseen_wording": {
+                "label": "rows relabeled wording=new with near_duplicate=false",
+                "items": len(strict_rows),
+                "excluded_items": len(rows) - len(strict_rows),
+                "metrics": strict_metrics,
+            },
+        },
+    }
 
 
 def authorship_generation_metrics(items: list[dict[str, Any]], answers: dict[str, str], scoring_input: dict[str, dict[str, Any]]) -> dict[str, Any]:

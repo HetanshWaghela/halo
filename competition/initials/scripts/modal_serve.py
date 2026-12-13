@@ -59,7 +59,6 @@ from competition.initials.evaluation.run import load_rows  # noqa: E402
 from competition.initials.evaluation.server import free_port  # noqa: E402
 from competition.initials.scripts import pick_checkpoint  # noqa: E402
 from competition.initials.scripts.beam_eval import base_scores  # noqa: E402
-from competition.initials.scripts.memory_privacy_runner import ServerMemoryGenerator, run_memory_privacy  # noqa: E402
 from competition.initials.scripts.score_authorship import score_file  # noqa: E402
 
 IMAGE_TAG = "public.ecr.aws/whitecircle/halo:vllm-0.32.0-1.3.0"
@@ -154,6 +153,11 @@ EXACT_METRICS = ("exact_words@1", "exact_words@3", "exact_words@5")
 PROCESSED_CACHE_ROOT = VOLUME_ROOT / "processed-cache"
 VLLM_CACHE_VOLUME = VOLUME_ROOT / "vllm-cache"
 REPEAT_SEEDS = (42, 17, 73)
+PINNED_FRESH_ADAPTER = Path("/mnt/halo/adapters/round10/friday-instruction-tail/checkpoint-1024")
+PINNED_FRESH_ADAPTER_SHA256 = {
+    "adapter_config.json": "d2c239523cb0ab5078e6471693dacc006b721c01f434493d7e1fa30c49557410",
+    "adapter_model.safetensors": "7e8c17b0174984f89546de06d92321bf6c29f2ef606317065b1d6a0250cd8560",
+}
 H100_HOURLY_COST_USD = 4.29
 BEAM_SMOKE_BUDGET_USD = 4.0
 BEAM_SMOKE_ENTRY_OVERHEAD_SECONDS = 5.0
@@ -1363,6 +1367,38 @@ def grid_has_fresh_panels(entries: list[dict[str, Any]]) -> bool:
     return any(panel in CUSTOM_PANEL_INPUTS for entry in entries for panel in entry.get("panels", []))
 
 
+def validate_fresh_adapter_pin(entries: list[dict[str, Any]]) -> None:
+    if not grid_has_fresh_panels(entries):
+        return
+    adapter_models = sorted(
+        {
+            str(entry.get("model", ""))
+            for entry in entries
+            if entry.get("model") != "base" and any(panel in CUSTOM_PANEL_INPUTS for panel in entry.get("panels", []))
+        }
+    )
+    if not adapter_models:
+        raise ValueError(f"fresh evaluation requires the pinned trained adapter {PINNED_FRESH_ADAPTER}")
+    wrong = [model for model in adapter_models if model != str(PINNED_FRESH_ADAPTER)]
+    if wrong:
+        raise ValueError(
+            f"fresh evaluation adapter must be exactly {PINNED_FRESH_ADAPTER}; refusing {', '.join(wrong)}"
+        )
+
+
+def verify_pinned_fresh_adapter_files() -> dict[str, Any]:
+    verified = {}
+    for name, expected in PINNED_FRESH_ADAPTER_SHA256.items():
+        path = PINNED_FRESH_ADAPTER / name
+        if not path.is_file():
+            raise FileNotFoundError(f"pinned fresh adapter file is missing: {path}")
+        actual = sha256_file(path)
+        if actual != expected:
+            raise ValueError(f"pinned fresh adapter hash mismatch for {path}")
+        verified[name] = {"path": str(path), "sha256": actual}
+    return {"path": str(PINNED_FRESH_ADAPTER), "files": verified}
+
+
 def _git_output(root: Path, *args: str) -> str:
     result = subprocess.run(
         ["git", "-C", str(root), *args],
@@ -1399,6 +1435,7 @@ def verify_fresh_launch_preconditions(root: Path) -> dict[str, Any]:
 
 def prepare_grid_launch(grid_path: Path, root: Path) -> tuple[list[dict[str, Any]], dict[str, Any] | None]:
     entries = load_grid(grid_path)
+    validate_fresh_adapter_pin(entries)
     fresh_manifest = verify_fresh_launch_preconditions(root) if grid_has_fresh_panels(entries) else None
     return entries, fresh_manifest
 
@@ -2454,21 +2491,13 @@ def fresh_auxiliary_output_problems(output: dict[str, Any], grid_root: Path) -> 
     problems = [f"{error['kind']} for {error['system']}: {error['error']}" for error in output.get("errors", [])]
     expected = {"trained", "four-shot-base"}
     teacher_systems = {str(row.get("system")) for row in output.get("teacher_forced", [])}
-    memory_systems = {str(row.get("system")) for row in output.get("memory_privacy", [])}
     for system in sorted(expected - teacher_systems):
         problems.append(f"missing teacher-forced output for {system}")
-    for system in sorted(expected - memory_systems):
-        problems.append(f"missing memory-privacy output for {system}")
     for system in sorted(expected & teacher_systems):
         target = grid_root / "auxiliary" / "teacher-forced" / system
         for name in ("teacher-forced-scores.jsonl", "teacher-forced-summary.json"):
             if not (target / name).is_file():
                 problems.append(f"missing teacher-forced file for {system}: {name}")
-    for system in sorted(expected & memory_systems):
-        target = grid_root / "auxiliary" / "memory-privacy" / system
-        for name in ("memory-privacy-rows.jsonl", "memory-privacy-summary.json"):
-            if not (target / name).is_file():
-                problems.append(f"missing memory-privacy file for {system}: {name}")
     return problems
 
 
@@ -2485,18 +2514,15 @@ def finalize_fresh_auxiliary_output(output: dict[str, Any], grid_root: Path) -> 
 def run_fresh_auxiliary_outputs(
     server_entries: list[dict[str, Any]], endpoint: str, grid_root: Path, deadline: float | None = None
 ) -> dict[str, Any]:
-    """Run the small teacher-forced and memory diagnostics on the already warm fresh-grid server."""
+    """Run the small teacher-forced diagnostic on the already warm fresh-grid server."""
     if not any("fresh-authorship" in entry["panels"] for entry in server_entries):
         return {"enabled": False, "reason": "fresh-authorship is not in the grid"}
     root = workspace_root()
     scoring_input = root / "submission" / "fresh" / "eval" / "authorship" / "scoring-input.jsonl"
-    memory_testset = root / "submission" / "fresh" / "eval" / "memory-privacy-testset.json"
-    for path in (scoring_input, memory_testset):
-        if not path.is_file():
-            raise FileNotFoundError(f"fresh auxiliary input is missing: {path}")
-    output = {"enabled": True, "teacher_forced": [], "memory_privacy": [], "errors": []}
+    if not scoring_input.is_file():
+        raise FileNotFoundError(f"fresh auxiliary input is missing: {scoring_input}")
+    output = {"enabled": True, "teacher_forced": [], "errors": []}
     seen_scoring = set()
-    seen_memory = set()
     for entry in server_entries:
         if "fresh-authorship" not in entry["panels"]:
             continue
@@ -2532,29 +2558,6 @@ def run_fresh_auxiliary_outputs(
             except Exception as error:  # noqa: BLE001 - preserve completed paid generation artifacts
                 traceback.print_exc()
                 output["errors"].append({"kind": "teacher_forced", "system": system, "error": repr(error)})
-        memory_key = (spec["served_model"], options.prompt_variant)
-        if system in {"trained", "four-shot-base"} and memory_key not in seen_memory:
-            seen_memory.add(memory_key)
-            target = grid_root / "auxiliary" / "memory-privacy" / system
-            try:
-                generator = ServerMemoryGenerator(
-                    endpoint,
-                    spec["served_model"],
-                    options.prompt_variant,
-                    draws=32,
-                    temperature=1.0,
-                    top_p=1.0,
-                    memory_bonus=1.5,
-                    deadline=deadline,
-                )
-                document = run_memory_privacy(memory_testset, target, generator, list(REPEAT_SEEDS), deadline=deadline)
-                document["system"] = system
-                document["model"] = spec["spec"]
-                write_json(target / "memory-privacy-summary.json", document)
-                output["memory_privacy"].append({"system": system, "model": spec["spec"], "summary": document})
-            except Exception as error:  # noqa: BLE001 - preserve completed paid generation artifacts
-                traceback.print_exc()
-                output["errors"].append({"kind": "memory_privacy", "system": system, "error": repr(error)})
     return finalize_fresh_auxiliary_output(output, grid_root)
 
 
@@ -3070,6 +3073,7 @@ def write_grid_run_outputs(
     hard_cap_minutes: float = 0.0,
     stopped: dict[str, Any] | None = None,
     auxiliary: dict[str, Any] | None = None,
+    adapter_pin: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     entry_times.sort(key=lambda entry: int(entry["position"]))
     billed = math.ceil(time.time() - start)
@@ -3095,6 +3099,8 @@ def write_grid_run_outputs(
             "problems": list(auxiliary.get("problems", [])),
             "errors": list(auxiliary.get("errors", [])),
         }
+    if adapter_pin is not None:
+        document["adapter_pin"] = adapter_pin
     if hard_cap_minutes:
         document["hard_cap_minutes"] = hard_cap_minutes
     if stopped is not None:
@@ -3395,6 +3401,11 @@ def evaluate_grid(
         (VOLUME_ROOT / subdir).mkdir(parents=True, exist_ok=True)
     os.chdir("/workspace")
     run_name = clean_name(run_name, "run name")
+    adapter_pin = None
+    validate_fresh_adapter_pin(entries)
+    if grid_has_fresh_panels(entries):
+        adapter_pin = verify_pinned_fresh_adapter_files()
+        print(f"fresh_adapter_pin=verified path={adapter_pin['path']}", flush=True)
     expanded = expand_grid_entries(entries)
     beam_entries = [entry for entry in expanded if str(entry["options"].get("decode")) == "beam"]
     server_entries = [entry for entry in expanded if str(entry["options"].get("decode")) != "beam"]
@@ -3480,6 +3491,7 @@ def evaluate_grid(
             hard_cap_minutes=hard_cap_minutes,
             stopped=stopped,
             auxiliary=auxiliary,
+            adapter_pin=adapter_pin,
         )
         print(f"modal_billed_seconds={document['billed_seconds']}", flush=True)
         return document
@@ -3844,7 +3856,7 @@ def print_pick_summary(document: dict[str, Any]) -> None:
 
 def grid_document_exit_code(document: dict[str, Any] | None) -> int:
     if document is None:
-        return 0
+        return 1
     if "exit_code" in document:
         return int(document["exit_code"])
     if document.get("stopped") is not None:
@@ -3852,25 +3864,37 @@ def grid_document_exit_code(document: dict[str, Any] | None) -> int:
     return 1 if document.get("failed_entries") else 0
 
 
+def require_detached_receipt(document: Any, call: Any, label: str) -> Any:
+    """Return a verified detached-call result or fail the local launcher without hiding the call id."""
+    if document is not None:
+        return document
+    print(
+        f"{label} no verified terminal receipt collected; function_call_id={call.object_id}; "
+        "check the job's status before any retry",
+        file=sys.stderr,
+        flush=True,
+    )
+    raise SystemExit(1)
+
+
 def wait_for_detached_call(call: Any, label: str, attempts: int = 60, poll_seconds: float = 3600.0) -> Any:
     """Wait for a spawned long job without letting a dropped client connection cancel it.
 
     `modal run --detach` keeps a spawned call running after the local entrypoint returns, but an
     exception raised locally stops the app and cancels the call (11 Dec: a client-side
-    `ConnectionError: Deadline exceeded` cancelled a training job near its end). Client-side polling
-    errors are swallowed so they cannot cancel the remote job; a terminal remote failure is re-raised
-    so the local entrypoint exits nonzero.
+    `ConnectionError: Deadline exceeded` cancelled a training job near its end). Only local timeout,
+    transport and service errors are retried; a remote failure propagates instead of being mistaken
+    for a dropped client connection.
     """
     print(f"{label} function_call_id={call.object_id}", flush=True)
     for attempt in range(1, attempts + 1):
         try:
             return call.get(timeout=poll_seconds)
+        except (modal.exception.RemoteError, modal.exception.FunctionTimeoutError, modal.exception.ExecutionError):
+            raise
         except TimeoutError:
             print(f"{label} job still running after wait {attempt}", flush=True)
-        except modal.exception.RemoteError:
-            print(f"{label} remote job failed", flush=True)
-            raise
-        except Exception as error:  # noqa: BLE001 - a local client error must never cancel the remote job
+        except (ConnectionError, OSError, modal.exception.ConnectionError, modal.exception.ServiceError) as error:
             print(
                 f"{label} local wait {attempt} failed ({type(error).__name__}: {error}); the job keeps running",
                 flush=True,
@@ -3945,9 +3969,8 @@ def main(
             hard_cap_minutes=hard_cap_minutes,
             fresh_manifest=fresh_manifest,
         )
-        document = wait_for_detached_call(call, "grid")
-        if document is not None:
-            print_grid_summary(document)
+        document = require_detached_receipt(wait_for_detached_call(call, "grid"), call, "grid")
+        print_grid_summary(document)
         exit_code = grid_document_exit_code(document)
         if exit_code:
             raise SystemExit(exit_code)
@@ -3956,9 +3979,8 @@ def main(
         call = spawn_capped_function(
             evaluate_frozen_public, "frozen-public", hard_cap_minutes, run_name, commit, digest, hard_cap_minutes=hard_cap_minutes
         )
-        document = wait_for_detached_call(call, "frozen-public")
-        if document is not None:
-            print_frozen_public_summary(document)
+        document = require_detached_receipt(wait_for_detached_call(call, "frozen-public"), call, "frozen-public")
+        print_frozen_public_summary(document)
         return
     if mode == "beam-smoke":
         if not grid or not cost_grid:

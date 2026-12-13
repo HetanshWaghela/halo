@@ -26,8 +26,15 @@ from competition.initials.evaluation.prospective import (
 from competition.initials.evaluation.run import _generate_one, load_rows
 
 
-def item(draws, ranked, row_id="row-1", letters="s m n"):
-    return {"id": row_id, "letters": letters, "draws": draws, "ranked": [{"text": text} for text in ranked]}
+def item(draws, ranked, row_id="row-1", letters="s m n", wording="new", near_duplicate=False):
+    return {
+        "id": row_id,
+        "letters": letters,
+        "wording": wording,
+        "near_duplicate": near_duplicate,
+        "draws": draws,
+        "ranked": [{"text": text} for text in ranked],
+    }
 
 
 def write_sealed_fixture(root: Path):
@@ -119,6 +126,25 @@ class ProspectiveTest(unittest.TestCase):
             {"a": "support me now", "b": "support me now"},
         )
         self.assertEqual(0.5, output["metrics"]["first_raw"]["rate"])
+
+    def test_replication_metrics_reports_all_rows_and_the_real_strict_subset(self):
+        output = replication_metrics(
+            [
+                item(["support me now"], ["support me now"], row_id="strict-row", letters="s m n"),
+                item(["bad"], [], row_id="generic-row", letters="s m n", near_duplicate=True),
+            ],
+            {"strict-row": "support me now", "generic-row": "support me now"},
+        )
+        self.assertEqual([True, False], [row["strict"] for row in output["rows"]])
+        all_rows = output["subsets"]["all_rows"]
+        strict = output["subsets"]["strict_unseen_wording"]
+        self.assertIn("all rows", all_rows["label"])
+        self.assertIn("near_duplicate=false", strict["label"])
+        self.assertEqual(2, all_rows["items"])
+        self.assertEqual(0.5, all_rows["metrics"]["first_raw"]["rate"])
+        self.assertEqual(1, strict["items"])
+        self.assertEqual(1, strict["excluded_items"])
+        self.assertEqual(1.0, strict["metrics"]["first_raw"]["rate"])
 
     def test_authorship_generation_metrics(self):
         specs = {

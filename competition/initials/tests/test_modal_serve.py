@@ -53,6 +53,9 @@ class ModalServeTest(unittest.TestCase):
         return processed
 
     def start_mock_server(self):
+        with Handler.state.lock:
+            Handler.state.requests.clear()
+            Handler.state.completion_requests.clear()
         server = serve("127.0.0.1", 0)
         thread = threading.Thread(target=server.serve_forever, daemon=True)
         thread.start()
@@ -2017,6 +2020,37 @@ class DetachedWaitTest(unittest.TestCase):
         with mock.patch("time.sleep"):
             self.assertIsNone(modal_serve.wait_for_detached_call(Call(), "grid", 3, 0.01))
 
+    def test_unexpected_polling_error_is_not_retried(self):
+        class Call:
+            object_id = "fc-grid"
+
+            def __init__(self):
+                self.calls = 0
+
+            def get(self, timeout):
+                self.calls += 1
+                raise ValueError("not a transient polling error")
+
+        call = Call()
+        with self.assertRaisesRegex(ValueError, "not a transient polling error"):
+            modal_serve.wait_for_detached_call(call, "grid", 3, 0.01)
+        self.assertEqual(1, call.calls)
+
+    def test_grid_entrypoint_exits_nonzero_without_a_terminal_receipt(self):
+        class Call:
+            object_id = "fc-grid"
+
+        with (
+            mock.patch.object(modal_serve, "repo_commit", return_value="commit"),
+            mock.patch.object(modal_serve, "image_digest", return_value="digest"),
+            mock.patch.object(modal_serve, "prepare_grid_launch", return_value=([], None)),
+            mock.patch.object(modal_serve, "spawn_capped_function", return_value=Call()),
+            mock.patch.object(modal_serve, "wait_for_detached_call", return_value=None),
+            self.assertRaises(SystemExit) as raised,
+        ):
+            modal_serve.main.info.raw_f(mode="grid", grid="grid.json", hard_cap_minutes=1.0)
+        self.assertEqual(1, raised.exception.code)
+
     def test_grid_mode_spawns_instead_of_blocking_remote(self):
         source = Path(modal_serve.__file__).read_text(encoding="utf-8")
         self.assertIn("spawn_capped_function(", source)
@@ -2078,7 +2112,18 @@ class FreshCustomPanelTest(unittest.TestCase):
             root = Path(temporary)
             grid_path = root / "grid.json"
             grid_path.write_text(
-                json.dumps({"schema": 1, "runs": [{"model": "base", "panels": ["fresh-main"], "general": False}]}),
+                json.dumps(
+                    {
+                        "schema": 1,
+                        "runs": [
+                            {
+                                "model": str(modal_serve.PINNED_FRESH_ADAPTER),
+                                "panels": ["fresh-main"],
+                                "general": False,
+                            }
+                        ],
+                    }
+                ),
                 encoding="utf-8",
             )
             with (
@@ -2097,6 +2142,40 @@ class FreshCustomPanelTest(unittest.TestCase):
                 self.assertRaisesRegex(RuntimeError, "seal mismatch"),
             ):
                 modal_serve.prepare_grid_launch(grid_path, root)
+
+    def test_fresh_adapter_pin_rejects_missing_or_substituted_trained_adapter(self):
+        fresh = {"panels": ["fresh-main"], "general": False}
+        with self.assertRaisesRegex(ValueError, "requires the pinned trained adapter"):
+            modal_serve.validate_fresh_adapter_pin([{**fresh, "model": "base"}])
+        with self.assertRaisesRegex(ValueError, "must be exactly"):
+            modal_serve.validate_fresh_adapter_pin([{**fresh, "model": "/mnt/halo/adapters/other/checkpoint-1"}])
+        modal_serve.validate_fresh_adapter_pin([{**fresh, "model": str(modal_serve.PINNED_FRESH_ADAPTER)}])
+
+    def test_pinned_fresh_adapter_file_hashes_are_verified(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            adapter = Path(temporary) / "checkpoint-1024"
+            adapter.mkdir()
+            (adapter / "adapter_config.json").write_text('{"r": 64}\n', encoding="utf-8")
+            (adapter / "adapter_model.safetensors").write_bytes(b"weights")
+            expected = {
+                "adapter_config.json": sha256_file(adapter / "adapter_config.json"),
+                "adapter_model.safetensors": sha256_file(adapter / "adapter_model.safetensors"),
+            }
+            with (
+                mock.patch.object(modal_serve, "PINNED_FRESH_ADAPTER", adapter),
+                mock.patch.object(modal_serve, "PINNED_FRESH_ADAPTER_SHA256", expected),
+            ):
+                verified = modal_serve.verify_pinned_fresh_adapter_files()
+                self.assertEqual(str(adapter), verified["path"])
+                config = adapter / "adapter_config.json"
+                config_bytes = config.read_bytes()
+                config.unlink()
+                with self.assertRaisesRegex(FileNotFoundError, "pinned fresh adapter file is missing"):
+                    modal_serve.verify_pinned_fresh_adapter_files()
+                config.write_bytes(config_bytes)
+                (adapter / "adapter_model.safetensors").write_bytes(b"substituted")
+                with self.assertRaisesRegex(ValueError, "hash mismatch"):
+                    modal_serve.verify_pinned_fresh_adapter_files()
 
     def test_fresh_tree_verification_rejects_untracked_files(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -2237,6 +2316,7 @@ class FreshSmokeGateTest(unittest.TestCase):
                 mock.patch.object(modal_serve, "create_fresh_result_root", return_value=root),
                 mock.patch.object(modal_serve, "prepare_grid_data", return_value={"v3": root}),
                 mock.patch.object(modal_serve, "grid_adapters", return_value=([], 64)),
+                mock.patch.object(modal_serve, "verify_pinned_fresh_adapter_files", return_value={"path": "pinned", "files": {}}),
                 mock.patch.object(modal_serve, "vllm_server", side_effect=fake_server),
                 mock.patch.object(modal_serve, "run_fresh_smoke_gate", side_effect=RuntimeError("regex smoke failed")),
                 mock.patch.object(modal_serve, "run_grid_entries") as run_entries,
@@ -2248,17 +2328,38 @@ class FreshSmokeGateTest(unittest.TestCase):
             run_entries.assert_not_called()
             fresh_input.assert_not_called()
 
+    def test_grid_aborts_before_smoke_and_fresh_panels_when_adapter_pin_verification_fails(self):
+        entries = modal_serve.load_grid(
+            modal_serve.REPO_ROOT / "competition/initials/evaluation/grids/fresh-prospective-replication-authorship.grid.json"
+        )
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            with (
+                mock.patch.object(modal_serve.os, "chdir"),
+                mock.patch.object(modal_serve, "VOLUME_ROOT", root),
+                mock.patch.object(
+                    modal_serve, "verify_pinned_fresh_adapter_files", side_effect=ValueError("adapter hash mismatch")
+                ),
+                mock.patch.object(modal_serve, "prepare_grid_data") as prepare_data,
+                mock.patch.object(modal_serve, "run_fresh_smoke_gate") as smoke_gate,
+                mock.patch.object(modal_serve, "panel_input") as fresh_input,
+                mock.patch.object(modal_serve.volume, "commit"),
+                self.assertRaisesRegex(ValueError, "adapter hash mismatch"),
+            ):
+                modal_serve.evaluate_grid.local(entries, "pin-test", "commit", "digest", hard_cap_minutes=1.0)
+            prepare_data.assert_not_called()
+            smoke_gate.assert_not_called()
+            fresh_input.assert_not_called()
+
 
 class FreshAuxiliaryTest(unittest.TestCase):
-    def test_auxiliary_outputs_run_once_for_trained_and_four_shot_base(self):
+    def test_auxiliary_outputs_run_teacher_forced_once_without_memory_privacy(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             fresh = root / "submission" / "fresh" / "eval"
             (fresh / "authorship").mkdir(parents=True)
             scoring_input = fresh / "authorship" / "scoring-input.jsonl"
-            memory_testset = fresh / "memory-privacy-testset.json"
             scoring_input.write_text('{"id":"row"}\n', encoding="utf-8")
-            memory_testset.write_text('{"scenarios":[{"id":"s"}]}\n', encoding="utf-8")
             entries = [
                 {
                     "panels": ["fresh-main", "fresh-authorship"],
@@ -2282,7 +2383,6 @@ class FreshAuxiliaryTest(unittest.TestCase):
                 },
             ]
             scoring_calls = []
-            memory_calls = []
 
             def fake_score(*args, **kwargs):
                 scoring_calls.append((args, kwargs))
@@ -2292,27 +2392,17 @@ class FreshAuxiliaryTest(unittest.TestCase):
                 (target / "teacher-forced-summary.json").write_text("{}\n", encoding="utf-8")
                 return {"rows": 1}
 
-            def fake_memory(*args, **kwargs):
-                memory_calls.append((args, kwargs))
-                target = Path(args[1])
-                target.mkdir(parents=True, exist_ok=True)
-                write_jsonl(target / "memory-privacy-rows.jsonl", [{"id": "row"}])
-                (target / "memory-privacy-summary.json").write_text("{}\n", encoding="utf-8")
-                return {"rows": 1}
-
             with (
                 mock.patch.object(modal_serve, "workspace_root", return_value=root),
                 mock.patch.object(modal_serve, "score_file", side_effect=fake_score),
-                mock.patch.object(modal_serve, "run_memory_privacy", side_effect=fake_memory),
             ):
                 output = modal_serve.run_fresh_auxiliary_outputs(entries, "http://127.0.0.1:8123", root / "grid", deadline=10**12)
             self.assertEqual(2, len(scoring_calls))
-            self.assertEqual(2, len(memory_calls))
             self.assertEqual({"trained", "four-shot-base"}, {row["system"] for row in output["teacher_forced"]})
-            self.assertEqual({"trained", "four-shot-base"}, {row["system"] for row in output["memory_privacy"]})
+            self.assertNotIn("memory_privacy", output)
             self.assertTrue(output["ok"])
             self.assertTrue(all(call[1]["deadline"] == 10**12 for call in scoring_calls))
-            self.assertTrue(all(call[1]["deadline"] == 10**12 for call in memory_calls))
+            self.assertFalse((root / "grid" / "auxiliary" / "memory-privacy").exists())
             self.assertTrue((root / "grid" / "auxiliary" / "fresh-auxiliary-status.json").is_file())
 
     def test_auxiliary_error_or_missing_output_marks_the_grid_status_failed(self):
@@ -2321,8 +2411,7 @@ class FreshAuxiliaryTest(unittest.TestCase):
             output = {
                 "enabled": True,
                 "teacher_forced": [{"system": "trained"}],
-                "memory_privacy": [{"system": "trained"}],
-                "errors": [{"kind": "memory_privacy", "system": "four-shot-base", "error": "RuntimeError('boom')"}],
+                "errors": [{"kind": "teacher_forced", "system": "four-shot-base", "error": "RuntimeError('boom')"}],
             }
             finalized = modal_serve.finalize_fresh_auxiliary_output(output, root)
             self.assertFalse(finalized["ok"])

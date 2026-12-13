@@ -43,9 +43,18 @@ def classify_system(model: str, prompt_variant: str, decode: str) -> str:
     return "plain-base"
 
 
+def is_smoke_artifact(root: Path, path: Path) -> bool:
+    relative = path.relative_to(root)
+    return bool(relative.parts) and relative.parts[0] == "smoke"
+
+
+def discover_artifact_paths(root: Path, filename: str) -> list[Path]:
+    return [path for path in sorted(root.rglob(filename)) if not is_smoke_artifact(root, path)]
+
+
 def discover_scored_runs(root: Path) -> dict[tuple[str, int, str], dict[str, Any]]:
     found = {}
-    for path in sorted(root.rglob("scored-items.jsonl")):
+    for path in discover_artifact_paths(root, "scored-items.jsonl"):
         summary_path = path.with_name("summary.json")
         if not summary_path.is_file():
             continue
@@ -79,20 +88,51 @@ def mean_rate(values: list[float]) -> float:
     return sum(values) / len(values) if values else 0.0
 
 
+def replication_subset_metrics(seed_results: dict[str, dict[str, Any]]) -> dict[str, Any]:
+    return {
+        metric: {
+            "rate": mean_rate([seed_results[str(seed)]["metrics"][metric]["rate"] for seed in SEEDS]),
+            "by_seed": {str(seed): seed_results[str(seed)]["metrics"][metric] for seed in SEEDS},
+        }
+        for metric in REPLICATION_METRICS
+    }
+
+
+def replication_comparison_results(cells: dict[tuple[str, int], list[dict[str, Any]]]) -> dict[str, Any]:
+    if not cells.get(("trained", SEEDS[0])):
+        return {}
+    comparisons = {}
+    for base_system in ("four-shot-base", "constrained-base"):
+        for trained_metric in ("first_raw", "first3_raw", "top3_final"):
+            label = f"trained_{trained_metric}_minus_{base_system}_pool_valid"
+            comparisons[label] = paired_bootstrap_difference(
+                cells, "trained", trained_metric, base_system, "pool_valid", SEEDS
+            )
+    return comparisons
+
+
 def analyze_replication(runs: dict[tuple[str, int, str], dict[str, Any]], answers: dict[str, str]) -> dict[str, Any]:
     missing = [(system, seed) for system in REPLICATION_SYSTEMS for seed in SEEDS if (system, seed, MAIN_PANEL) not in runs]
     if missing:
         raise ValueError(f"missing fresh-main scored runs for {missing}")
-    per_system = {}
+    subset_labels = {
+        "all_rows": "all rows, including natural generic replies that overlap training text",
+        "strict_unseen_wording": "rows relabeled wording=new with near_duplicate=false",
+    }
+    subset_systems = {subset: {} for subset in subset_labels}
     cells = {}
+    strict_cells = {}
     artifacts = []
     for system in REPLICATION_SYSTEMS:
-        seed_results = {}
+        seed_subsets = {subset: {} for subset in subset_labels}
         for seed in SEEDS:
             run = runs[(system, seed, MAIN_PANEL)]
             result = replication_metrics(run["items"], answers)
-            seed_results[str(seed)] = result["metrics"]
-            cells[(system, seed)] = result["rows"]
+            rows = result["rows"]
+            cells[(system, seed)] = rows
+            strict_cells[(system, seed)] = [row for row in rows if row["strict"]]
+            for subset in subset_labels:
+                seed_subsets[subset][str(seed)] = result["subsets"][subset]
             artifacts.append(
                 {
                     "system": system,
@@ -104,21 +144,41 @@ def analyze_replication(runs: dict[tuple[str, int, str], dict[str, Any]], answer
                     "prompt_variant": run["prompt_variant"],
                 }
             )
-        per_system[system] = {
-            metric: {
-                "rate": mean_rate([seed_results[str(seed)][metric]["rate"] for seed in SEEDS]),
-                "by_seed": {str(seed): seed_results[str(seed)][metric] for seed in SEEDS},
+        for subset in subset_labels:
+            report = {
+                "label": subset_labels[subset],
+                "items_by_seed": {str(seed): seed_subsets[subset][str(seed)]["items"] for seed in SEEDS},
+                "metrics": replication_subset_metrics(seed_subsets[subset]),
             }
-            for metric in REPLICATION_METRICS
+            if subset == "strict_unseen_wording":
+                report["excluded_items_by_seed"] = {
+                    str(seed): seed_subsets[subset][str(seed)]["excluded_items"] for seed in SEEDS
+                }
+            subset_systems[subset][system] = report
+            if subset == "all_rows":
+                subset_systems[subset][system].update(report["metrics"])
+    comparison_subsets = {
+        "all_rows": {"label": subset_labels["all_rows"], "comparisons": replication_comparison_results(cells)},
+        "strict_unseen_wording": {
+            "label": subset_labels["strict_unseen_wording"],
+            "comparisons": replication_comparison_results(strict_cells),
+        },
+    }
+    subsets = {
+        subset: {
+            "label": subset_labels[subset],
+            "systems": subset_systems[subset],
+            "comparisons": comparison_subsets[subset]["comparisons"],
         }
-    comparisons = {}
-    for base_system in ("four-shot-base", "constrained-base"):
-        for trained_metric in ("first_raw", "first3_raw", "top3_final"):
-            label = f"trained_{trained_metric}_minus_{base_system}_pool_valid"
-            comparisons[label] = paired_bootstrap_difference(
-                cells, "trained", trained_metric, base_system, "pool_valid", SEEDS
-            )
-    return {"systems": per_system, "comparisons": comparisons, "artifacts": artifacts}
+        for subset in subset_labels
+    }
+    return {
+        "systems": subsets["all_rows"]["systems"],
+        "comparisons": subsets["all_rows"]["comparisons"],
+        "comparison_subsets": comparison_subsets,
+        "subsets": subsets,
+        "artifacts": artifacts,
+    }
 
 
 def authorship_rate_summary(seed_results: dict[str, dict[str, Any]]) -> dict[str, Any]:
@@ -211,7 +271,7 @@ def analyze_authorship(
 
 def discover_teacher_scores(root: Path) -> list[dict[str, Any]]:
     output = []
-    for path in sorted(root.rglob("teacher-forced-scores.jsonl")):
+    for path in discover_artifact_paths(root, "teacher-forced-scores.jsonl"):
         summary_path = path.with_name("teacher-forced-summary.json")
         if not summary_path.is_file():
             continue
@@ -220,7 +280,7 @@ def discover_teacher_scores(root: Path) -> list[dict[str, Any]]:
         system = classify_system(str(summary.get("model", "")), str(summary.get("prompt_variant", "")), "filter")
         output.append(
             {
-                "path": path,
+                "path": str(path),
                 "sha256": sha256_file(path),
                 "system": system,
                 "model": summary.get("model", ""),
@@ -246,14 +306,11 @@ def discover_memory_summaries(root: Path) -> list[dict[str, Any]]:
 
 def auxiliary_completeness(document: dict[str, Any]) -> dict[str, Any]:
     teacher_systems = {str(row.get("system")) for row in document["authorship_teacher_forced"]}
-    memory_systems = {str(row.get("system")) for row in document["memory_privacy"]}
     expected = {"trained", "four-shot-base"}
     return {
         "expected_teacher_forced_systems": sorted(expected),
-        "expected_memory_systems": sorted(expected),
         "missing_teacher_forced_systems": sorted(expected - teacher_systems),
-        "missing_memory_systems": sorted(expected - memory_systems),
-        "complete": not (expected - teacher_systems) and not (expected - memory_systems),
+        "complete": not (expected - teacher_systems),
     }
 
 
@@ -305,10 +362,18 @@ def main() -> None:
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
     document = analyze(args.run_root, args.fresh_eval_dir, args.output)
-    replication = document["replication"]["systems"]
+    replication = document["replication"]
+    all_rows = replication["subsets"]["all_rows"]["systems"]
+    strict_rows = replication["subsets"]["strict_unseen_wording"]["systems"]
     print(
-        "fresh replication first-valid: "
-        + ", ".join(f"{system}={100.0 * replication[system]['first_raw']['rate']:.2f}%" for system in REPLICATION_SYSTEMS)
+        "fresh replication first_raw all-rows: "
+        + ", ".join(f"{system}={100.0 * all_rows[system]['metrics']['first_raw']['rate']:.2f}%" for system in REPLICATION_SYSTEMS)
+    )
+    print(
+        "fresh replication first_raw strict-unseen-wording: "
+        + ", ".join(
+            f"{system}={100.0 * strict_rows[system]['metrics']['first_raw']['rate']:.2f}%" for system in REPLICATION_SYSTEMS
+        )
     )
     print(f"wrote {args.output}")
 

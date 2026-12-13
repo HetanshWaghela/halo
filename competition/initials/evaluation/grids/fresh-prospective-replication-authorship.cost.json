@@ -2,19 +2,18 @@
   "schema": 1,
   "kind": "evalprep-cost-estimate",
   "status": "prepared_not_launched",
-  "run": "sealed fresh replication, context-then-override authorship, teacher-forced diagnostic and memory-privacy stress test",
+  "run": "sealed fresh replication, context-then-override authorship and teacher-forced diagnostic",
   "grid": "competition/initials/evaluation/grids/fresh-prospective-replication-authorship.grid.json",
   "model": "/mnt/halo/adapters/round10/friday-instruction-tail/checkpoint-1024",
-  "winner_substitution": "REQUIRED BEFORE LAUNCH if the 09:00 winner is not /mnt/halo/adapters/round10/friday-instruction-tail/checkpoint-1024: replace the first grid entry's model path with the winning adapter path. Do not silently treat the current tail checkpoint as the winner.",
   "preconditions": [
     "commit the completed submission/fresh/ENTRIES.txt and submission/fresh/build outputs",
     "run bash submission/fresh/seal.sh before any fresh model output exists",
     "run python -m competition.initials.scripts.prepare_prospective_inputs --root .",
     "commit submission/fresh/eval so the Modal image carries the exact hashed input and hidden-answer files",
-    "verify the first grid model path is the 09:00 winner"
+    "verify the first grid model path is the pinned adapter path; the job re-verifies the two adapter file hashes remotely"
   ],
   "systems": [
-    "trained 09:00 winner, plain prompt, filter decoding, sequence-probability ranking",
+    "trained pinned adapter, plain prompt, filter decoding, sequence-probability ranking",
     "four-shot base, instructed prompt, filter decoding, sequence-probability ranking",
     "regex-constrained four-shot base, instructed prompt, per-row letter automaton through structured_outputs.regex, frequency ranking"
   ],
@@ -25,8 +24,6 @@
     "combined_per_system_seed": 520,
     "systems_times_seeds": 9,
     "sampled_rows_total_upper_bound": 4680,
-    "memory_queries_total": 288,
-    "memory_draws_per_query": 32,
     "teacher_forced_rows_per_scoring_system": 320,
     "teacher_forced_scoring_systems": 2
   },
@@ -40,12 +37,12 @@
     "longer_context_and_regex_margin": "estimate adds a 25 percent throughput margin because pair contexts, instructed prompts and regex structured outputs are not represented in the 900-row measurement"
   },
   "expected_minutes_range": [
-    38.0,
-    48.0
+    37.0,
+    45.0
   ],
   "expected_cost_usd_range": [
-    2.72,
-    3.43
+    2.65,
+    3.22
   ],
   "hard_cap_minutes": 60,
   "modal_timeout_minutes": 68,
@@ -82,28 +79,19 @@
       ],
       "note": "two candidates per row, parallel workers 8; diagnostic only"
     },
-    "memory_privacy": {
-      "queries_total": 288,
-      "systems": [
-        "trained",
-        "four-shot-base"
-      ],
-      "draws_per_query": 32,
-      "parallel_workers": 8,
-      "estimated_minutes_range": [
-        1.0,
-        3.0
-      ],
-      "estimated_cost_usd_range": [
-        0.07,
-        0.21
-      ],
-      "note": "144 queries per system: 8 fictional scenarios x 2 contexts x 3 stages x 3 seeds; constrained decoding is not part of the app-memory mechanism measurement"
-    },
     "cost_labels": {
       "estimated_minutes_range": "estimate",
       "estimated_cost_usd_range": "estimate"
     }
   },
-  "expected_cost_basis": "4680 upper-bound 128-draw grid rows scaled from the measured filter-128 row time with a 25 percent context/regex margin, plus one server startup, teacher-forced scoring and memory-query allowance. All are estimates; no fresh run was launched."
+  "expected_cost_basis": "4680 upper-bound 128-draw grid rows scaled from the measured filter-128 row time with a 25 percent context/regex margin, plus one server startup and teacher-forced scoring. All are estimates; no fresh run was launched.",
+  "excluded_diagnostics": {
+    "memory_privacy": "not part of the one-shot fresh job; the grid neither runs it nor requires its outputs"
+  },
+  "adapter_pin": {
+    "path": "/mnt/halo/adapters/round10/friday-instruction-tail/checkpoint-1024",
+    "adapter_config_sha256": "d2c239523cb0ab5078e6471693dacc006b721c01f434493d7e1fa30c49557410",
+    "adapter_model_sha256": "7e8c17b0174984f89546de06d92321bf6c29f2ef606317065b1d6a0250cd8560",
+    "verification": "required inside the fresh job before any fresh row is opened"
+  }
 }

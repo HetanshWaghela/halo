@@ -88,9 +88,8 @@ class EvalPrepGridsTest(unittest.TestCase):
         self.assertTrue(all(entry["options"]["rank"] == "seqlogprob" for entry in by_decode["filter"]))
         self.assertTrue(all(entry["options"]["rank"] == "freq" for entry in by_decode["regex"]))
         self.assertTrue(all(entry["options"]["draws"] == 128 for entry in entries))
-        document = json.loads(
-            (GRID_DIR / "fresh-prospective-replication-authorship.cost.json").read_text(encoding="utf-8")
-        )
+        cost_text = (GRID_DIR / "fresh-prospective-replication-authorship.cost.json").read_text(encoding="utf-8")
+        document = json.loads(cost_text)
         self.assertEqual("prepared_not_launched", document["status"])
         self.assertEqual(60, document["hard_cap_minutes"])
         self.assertEqual(68, document["modal_timeout_minutes"])
@@ -98,6 +97,18 @@ class EvalPrepGridsTest(unittest.TestCase):
         self.assertIn("--mode grid", document["launch_line"])
         self.assertIn("--hard-cap-minutes 60", document["launch_line"])
         self.assertIn("prepare_prospective_inputs", " ".join(document["preconditions"]))
+        self.assertNotIn("memory_queries_total", document["rows_upper_bound"])
+        self.assertNotIn("memory_privacy", document["auxiliary_cost_allowance"])
+        self.assertEqual(TAIL_MODEL, document["adapter_pin"]["path"])
+        self.assertEqual(
+            "d2c239523cb0ab5078e6471693dacc006b721c01f434493d7e1fa30c49557410",
+            document["adapter_pin"]["adapter_config_sha256"],
+        )
+        self.assertEqual(
+            "7e8c17b0174984f89546de06d92321bf6c29f2ef606317065b1d6a0250cd8560",
+            document["adapter_pin"]["adapter_model_sha256"],
+        )
+        self.assertIn("not part of the one-shot fresh job", document["excluded_diagnostics"]["memory_privacy"])
 
     def test_base_cost_file_has_exact_public_commands_and_capped_launch_line(self):
         document = json.loads((GRID_DIR / "evalprep-base-frozen-public.cost.json").read_text(encoding="utf-8"))
