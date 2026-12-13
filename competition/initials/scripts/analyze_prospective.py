@@ -122,9 +122,7 @@ def classify_system(
     adapter: dict[str, Any] | None,
     candidate_pins: dict[str, dict[str, Any]],
 ) -> str:
-    if model != BASE_MODEL:
-        if adapter is None:
-            raise ValueError(f"{model!r} is missing an adapter fingerprint")
+    if adapter is not None:
         weight = adapter["weight_sha256"]
         config = adapter["config_sha256"]
         if weight == TAIL_ADAPTER_WEIGHT_SHA256 and config == TAIL_ADAPTER_CONFIG_SHA256:
@@ -136,6 +134,8 @@ def classify_system(
             f"unknown trained adapter fingerprint for {model!r}: "
             f"weight_sha256={weight} config_sha256={config}"
         )
+    if model != BASE_MODEL:
+        raise ValueError(f"{model!r} is missing an adapter fingerprint")
     if decode == "regex":
         return "constrained-base"
     if prompt_variant == "instructed":

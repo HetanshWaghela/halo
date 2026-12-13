@@ -399,6 +399,15 @@ class AnalyzeProspectiveTest(unittest.TestCase):
             self.assertEqual(TRAINED_TAG, candidate_artifact["model"])
             self.assertEqual(CANDIDATE_ADAPTER_WEIGHT_SHA256, candidate_artifact["adapter"]["weight_sha256"])
 
+            def use_base_tag(summary):
+                summary["model"] = BASE_MODEL
+
+            rewrite_non_smoke_summaries(artifacts, TRAINED_TAG, use_base_tag)
+            output = analyze(artifacts, fresh, root / "analysis.json")
+            candidate_artifact = next(row for row in output["replication"]["artifacts"] if row["system"] == "candidate")
+            self.assertEqual(BASE_MODEL, candidate_artifact["model"])
+            self.assertEqual(CANDIDATE_ADAPTER_WEIGHT_SHA256, candidate_artifact["adapter"]["weight_sha256"])
+
     def test_tail_weights_under_a_candidate_alias_are_not_classified_as_candidate(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
