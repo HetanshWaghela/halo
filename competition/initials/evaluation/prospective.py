@@ -117,7 +117,7 @@ def _manifest_relative(root: Path, path: Path) -> str:
     return path.relative_to(root).as_posix()
 
 
-def _manifest_file(root: Path, info: dict[str, Any], label: str) -> Path:
+def manifest_file(root: Path, info: dict[str, Any], label: str) -> Path:
     value = str(info.get("path") or "")
     path = Path(value)
     if path.is_absolute() or ".." in path.parts:
@@ -166,7 +166,7 @@ def verify_eval_manifest(root: Path) -> dict[str, Any]:
     for label, info in files:
         if not isinstance(info, dict) or not info.get("sha256"):
             raise ValueError(f"{manifest_path}: missing {label} hash")
-        path = _manifest_file(root, info, label)
+        path = manifest_file(root, info, label)
         if not path.is_file():
             raise FileNotFoundError(f"{manifest_path}: {label} file is missing: {path}")
         actual = sha256_file(path)

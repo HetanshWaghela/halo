@@ -363,6 +363,7 @@ def _request_and_rank(
     base_model: str | None = None,
     score_candidates_requested: bool = False,
     min_p: float = 0.0,
+    record_finish_reasons: bool = False,
 ) -> dict[str, Any]:
     pattern = letters_regex(constraint_letters) if decode == "regex" else None
     max_tokens = max_tokens_for_letters(constraint_letters)
@@ -444,6 +445,7 @@ def _request_and_rank(
         decode_info["display_suppressed_candidates"] = len(ranked) - len(visible_ranked)
     ranked = visible_ranked
     pool = pool_for_item(candidates, row["target"], draws, ranked)
+    finish_reasons = [str(choice.get("finish_reason", "")) if isinstance(choice, dict) else "" for choice in choice_records]
     public_request = dict(request_info)
     prompt_text = public_request.pop("prompt_text", None)
     prompt_token_ids = public_request.pop("prompt_token_ids", None)
@@ -451,6 +453,8 @@ def _request_and_rank(
         public_request["rendered_prompt_sha256"] = sha256_text(prompt_text)
     if isinstance(prompt_token_ids, list):
         public_request["prompt_tokens_rendered"] = len(prompt_token_ids)
+    if record_finish_reasons:
+        public_request["finish_reasons"] = finish_reasons
     return {
         "draws": draws,
         "ranked": ranked,
@@ -557,6 +561,7 @@ def _generate_one(
     repair_sim: str = "none",
     repair_max_steps: int = 0,
     record_wall_seconds: bool = False,
+    record_finish_reasons: bool = False,
 ) -> dict[str, Any]:
     min_p = float(sampler.get("min_p", 0.0))
     generation_start = time.monotonic()
@@ -580,6 +585,7 @@ def _generate_one(
         base_model,
         score_candidates_requested,
         min_p,
+        record_finish_reasons=record_finish_reasons,
     )
     item: dict[str, Any] = {
         "id": row["id"],
@@ -728,6 +734,7 @@ def generate_items(
     min_p: float = 0.0,
     server_logprobs_mode: str | None = None,
     record_wall_seconds: bool = False,
+    record_finish_reasons: bool = False,
 ) -> list[dict[str, Any]]:
     output: list[dict[str, Any]] = []
     validate_rank_decode(rank, decode)
@@ -758,6 +765,7 @@ def generate_items(
                 repair_sim,
                 repair_max_steps,
                 record_wall_seconds=record_wall_seconds,
+                record_finish_reasons=record_finish_reasons,
             )
 
         with ThreadPoolExecutor(max_workers=max(1, min(workers, len(batch)))) as pool:
@@ -1033,6 +1041,7 @@ def _generate_with_endpoint(args: argparse.Namespace, rows: list[dict[str, Any]]
         float(getattr(args, "min_p", 0.0)),
         getattr(args, "server_logprobs_mode", None),
         record_wall_seconds=bool(getattr(args, "record_row_times", False)),
+        record_finish_reasons=bool(getattr(args, "record_row_times", False)),
     )
 
 

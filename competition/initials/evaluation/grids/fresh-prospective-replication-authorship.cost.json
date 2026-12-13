@@ -6,11 +6,15 @@
   "grid": "competition/initials/evaluation/grids/fresh-prospective-replication-authorship.grid.json",
   "model": "/mnt/halo/adapters/round10/friday-instruction-tail/checkpoint-1024",
   "preconditions": [
-    "commit the completed submission/fresh/ENTRIES.txt and submission/fresh/build outputs",
+    "use /Users/Hetansh/halo-comp/research-r10/eval-prep/repo for conversion, sealing, input preparation and launch; the coordinator fast-forwards r10-eval-prep there to the reviewed fixed commit",
+    "git -C /Users/Hetansh/halo-comp/research-r10/eval-prep/repo merge-base --is-ancestor 23189f572f9bc2e59482af8960749d03a45b5f38 HEAD must exit 0 before launch",
+    "commit the completed submission/fresh/ENTRIES.txt and submission/fresh/build outputs in that checkout",
     "run bash submission/fresh/seal.sh before any fresh model output exists",
-    "run python -m competition.initials.scripts.prepare_prospective_inputs --root .",
+    "run python -m competition.initials.scripts.prepare_prospective_inputs --root . in that checkout",
     "commit submission/fresh/eval so the Modal image carries the exact hashed input and hidden-answer files",
-    "verify the first grid model path is the pinned adapter path; the job re-verifies the two adapter file hashes remotely"
+    "verify the first grid model path is the pinned adapter path; the job re-verifies the two adapter file hashes remotely",
+    "the launcher refuses tracked or untracked dirt under competition/initials or submission/fresh before spawn",
+    "the job verifies the v3 parent train/replay files and the persisted instruction-tail mixture hashes before fresh generation"
   ],
   "systems": [
     "trained pinned adapter, plain prompt, filter decoding, sequence-probability ranking",
@@ -62,6 +66,8 @@
   "analysis_line": "python -m competition.initials.scripts.analyze_prospective --run-root <local-copy-of-/mnt/halo/results/RUN_NAME> --fresh-eval-dir submission/fresh/eval --output <analysis-output.json>",
   "stop_conditions": [
     "nonzero evaluation command",
+    "smoke-gate failure",
+    "post-smoke fresh-input preflight failure",
     "input or hidden-answer hash mismatch",
     "hard time cap",
     "more than two container startup failures in modal_guarded.sh"
@@ -93,5 +99,27 @@
     "adapter_config_sha256": "d2c239523cb0ab5078e6471693dacc006b721c01f434493d7e1fa30c49557410",
     "adapter_model_sha256": "7e8c17b0174984f89546de06d92321bf6c29f2ef606317065b1d6a0250cd8560",
     "verification": "required inside the fresh job before any fresh row is opened"
+  },
+  "launch_checkout": "/Users/Hetansh/halo-comp/research-r10/eval-prep/repo",
+  "launch_commit_precondition": {
+    "required_ancestor": "23189f572f9bc2e59482af8960749d03a45b5f38",
+    "check": "git -C /Users/Hetansh/halo-comp/research-r10/eval-prep/repo merge-base --is-ancestor 23189f572f9bc2e59482af8960749d03a45b5f38 HEAD",
+    "behavior": "the launcher verifies the same ancestry before spawn and refuses a pre-fix checkout"
+  },
+  "smoke_only_rehearsal": {
+    "purpose": "real-server smoke-gate rehearsal on synthetic rows only; it requires no sealed fresh inputs and must not open them",
+    "hard_cap_minutes": 15,
+    "modal_timeout_minutes": 23,
+    "expected_minutes_range": [
+      6.0,
+      10.0
+    ],
+    "expected_cost_usd_range": [
+      0.43,
+      0.72
+    ],
+    "worst_case_cost_usd": 1.645,
+    "cost_basis": "one server startup measured at 260.8 to 396.444 seconds plus an estimated 1 to 3 minute smoke and small overhead; the worst case is (15 + 8) minutes at $4.29 per H100-hour, before queue, provisioning, storage, network and billing granularity",
+    "launch_line": "cd /Users/Hetansh/halo-comp/research-r10/eval-prep/repo && RUN_NAME=\"r10-fresh-smoke-only-$(date -u +%Y%m%dT%H%M%SZ)\" && mkdir -p /Users/Hetansh/halo-comp/research-r10/eval-prep/out && /Users/Hetansh/halo-comp/bin/modal_guarded.sh \"/Users/Hetansh/halo-comp/research-r10/eval-prep/out/${RUN_NAME}.log\" run --detach competition/initials/scripts/modal_serve.py --mode smoke-only --grid competition/initials/evaluation/grids/fresh-prospective-replication-authorship.grid.json --run-name \"$RUN_NAME\" --hard-cap-minutes 15"
   }
 }

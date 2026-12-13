@@ -184,31 +184,44 @@ class EvaluationTest(unittest.TestCase):
 
     def test_fresh_panels_abort_before_generation_on_exact_or_near_training_overlap(self) -> None:
         cases = [
-            ("exact", "alpha beta gamma delta", "alpha beta gamma delta"),
-            ("near", "beta alpha gamma delta", "alpha beta gamma delta"),
+            ("exact", "alpha beta gamma delta", "alpha beta gamma delta", "train.jsonl"),
+            ("near", "beta alpha gamma delta", "alpha beta gamma delta", "general-sd.jsonl"),
+            ("tail-only", "alpha beta gamma delta", "alpha beta gamma delta", "tail.jsonl"),
         ]
-        for label, target, training_target in cases:
+        for label, target, training_target, overlap_name in cases:
             with self.subTest(label=label), tempfile.TemporaryDirectory() as directory:
                 root = Path(directory)
                 input_path = root / "input.jsonl"
                 answers_path = root / "answers.jsonl"
-                training_path = root / "training.jsonl"
                 letters = "a b g d"
                 input_row = {
                     "id": "fresh-row",
                     "messages": [{"role": "user", "content": f"Conversation so far: (none)\n\nLetters: {letters}"}],
                     "meta": {"letters": letters, "wording": "unknown", "near_duplicate": False},
                 }
-                training_row = {
-                    "messages": [
-                        {"role": "user", "content": f"Conversation so far: (none)\n\nLetters: {letters}"},
-                        {"role": "assistant", "content": training_target},
-                    ],
-                    "meta": {"letters": letters},
+
+                def training_row(text: str, letters: str = letters) -> dict:
+                    return {
+                        "messages": [
+                            {"role": "user", "content": "unrelated training context"},
+                            {"role": "assistant", "content": text},
+                        ],
+                        "meta": {"letters": letters},
+                    }
+
+                training_texts = {
+                    "train.jsonl": "completely different parent sentence",
+                    "general-sd.jsonl": "another unrelated replay sentence",
+                    "tail.jsonl": "a third unrelated tail sentence",
                 }
+                training_texts[overlap_name] = training_target
+                training_paths = []
+                for name, text in training_texts.items():
+                    path = root / name
+                    path.write_text(json.dumps(training_row(text)) + "\n", encoding="utf-8")
+                    training_paths.append(path)
                 input_path.write_text(json.dumps(input_row) + "\n", encoding="utf-8")
                 answers_path.write_text(json.dumps({"id": "fresh-row", "answer": target}) + "\n", encoding="utf-8")
-                training_path.write_text(json.dumps(training_row) + "\n", encoding="utf-8")
                 args = argparse.Namespace(
                     input_file=input_path,
                     input_sha256=None,
@@ -228,7 +241,7 @@ class EvaluationTest(unittest.TestCase):
                     timeout=1.0,
                     wording=None,
                     decode="free",
-                    training_file=[training_path],
+                    training_file=training_paths,
                     training_recipe="synthetic",
                     data_version="test",
                     processed_manifest_sha256="",

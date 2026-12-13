@@ -36,7 +36,7 @@ from competition.initials.evaluation.beam_runtime import (  # noqa: E402
     reject_evaluation_deadline_passed,
 )
 from competition.initials.evaluation.beam_search import BeamCandidate  # noqa: E402
-from competition.initials.evaluation.decoding import parse_decode_mode  # noqa: E402
+from competition.initials.evaluation.decoding import letters_match, parse_decode_mode  # noqa: E402
 from competition.initials.evaluation.jsonl import read_jsonl, sha256_file, write_json, write_jsonl  # noqa: E402
 from competition.initials.evaluation.memory import MEMORY_MODES, build_name_rows  # noqa: E402
 from competition.initials.evaluation.panels import (  # noqa: E402
@@ -47,6 +47,7 @@ from competition.initials.evaluation.panels import (  # noqa: E402
 from competition.initials.evaluation.paper_noise import apply_paper_noise  # noqa: E402
 from competition.initials.evaluation.prospective import (  # noqa: E402
     eval_panel_hashes,
+    manifest_file,
     verify_eval_manifest,
     verify_seal,
 )
@@ -158,6 +159,15 @@ PINNED_FRESH_ADAPTER_SHA256 = {
     "adapter_config.json": "d2c239523cb0ab5078e6471693dacc006b721c01f434493d7e1fa30c49557410",
     "adapter_model.safetensors": "7e8c17b0174984f89546de06d92321bf6c29f2ef606317065b1d6a0250cd8560",
 }
+REQUIRED_FRESH_FIX_COMMIT = "23189f572f9bc2e59482af8960749d03a45b5f38"
+FRESH_LAUNCH_CLEAN_PATHS = ("competition/initials", "submission/fresh")
+PINNED_FRESH_TAIL_FILE = Path("/mnt/halo/instruction-tail/friday-instruction-tail/tail.jsonl")
+PINNED_FRESH_TRAINING_EXPOSURE_SHA256 = {
+    "train.jsonl": "58db44304b5758eddb76caff94508bac88ba1c521ab8b00b39b0f230985f7438",
+    "general-sd.jsonl": "af40d15af19bb5617cd05d499eabdfa25990bdae9564b2520d4631c2eaab1232",
+    "tail.jsonl": "cf82ed9b80b9c53e9235dd9b55013e2e0b133e19e1d5d29890488bc57cc7bf73",
+}
+FRESH_SMOKE_MIN_VALID_DRAWS = 32
 H100_HOURLY_COST_USD = 4.29
 BEAM_SMOKE_BUDGET_USD = 4.0
 BEAM_SMOKE_ENTRY_OVERHEAD_SECONDS = 5.0
@@ -1411,22 +1421,36 @@ def _git_output(root: Path, *args: str) -> str:
     return result.stdout
 
 
+def verify_launch_checkout_contains_required_fix(root: Path) -> None:
+    try:
+        _git_output(root, "merge-base", "--is-ancestor", REQUIRED_FRESH_FIX_COMMIT, "HEAD")
+    except RuntimeError as error:
+        raise RuntimeError(
+            f"launch checkout must contain the fresh-launch fixes at {REQUIRED_FRESH_FIX_COMMIT}"
+        ) from error
+
+
 def verify_fresh_tree_tracked_clean(root: Path) -> None:
-    fresh_root = root / "submission" / "fresh"
-    if not fresh_root.is_dir():
-        raise FileNotFoundError(f"fresh submission directory is missing: {fresh_root}")
-    status = _git_output(root, "status", "--porcelain=v1", "-z", "--", "submission/fresh")
+    missing = [str(root / relative) for relative in FRESH_LAUNCH_CLEAN_PATHS if not (root / relative).is_dir()]
+    if missing:
+        raise FileNotFoundError(f"fresh launch directories are missing: {', '.join(missing)}")
+    status = _git_output(
+        root,
+        "status",
+        "--porcelain=v1",
+        "-z",
+        "--untracked-files=normal",
+        "--",
+        *FRESH_LAUNCH_CLEAN_PATHS,
+    )
     if status:
-        raise RuntimeError("submission/fresh must be clean and committed before a fresh evaluation launch")
-    tracked_text = _git_output(root, "ls-files", "-z", "--", "submission/fresh")
-    tracked = {value for value in tracked_text.split("\0") if value}
-    disk = {path.relative_to(root).as_posix() for path in fresh_root.rglob("*") if path.is_file()}
-    untracked = sorted(disk - tracked)
-    if untracked:
-        raise RuntimeError(f"untracked files under submission/fresh: {', '.join(untracked)}")
+        raise RuntimeError(
+            "competition/initials and submission/fresh must be clean and committed before a fresh evaluation launch"
+        )
 
 
 def verify_fresh_launch_preconditions(root: Path) -> dict[str, Any]:
+    verify_launch_checkout_contains_required_fix(root)
     verify_seal(root / "submission" / "fresh" / "SEAL.json")
     manifest = verify_eval_manifest(root)
     verify_fresh_tree_tracked_clean(root)
@@ -1504,6 +1528,53 @@ def panel_input(
         info = manifest["splits"][PANEL_KEYS[panel]]
         path = processed_dir / info["path"]
     return {"panel": panel, "path": path, "sha256": info["sha256"], "rows": info["rows"]}
+
+
+def verify_fresh_runtime_inputs(fresh_manifest: dict[str, Any] | None) -> dict[str, Any]:
+    if fresh_manifest is None:
+        raise ValueError("fresh evaluation requires the sealed eval manifest inside the remote job")
+    verified: dict[str, Any] = {"schema": 1, "kind": "fresh-input-preflight", "panels": {}}
+    for panel_name in sorted(CUSTOM_PANEL_INPUTS):
+        panel = panel_input(panel_name, fresh_manifest=fresh_manifest)
+        expected = eval_panel_hashes(fresh_manifest, panel_name)
+        with open(panel["answers_path"], encoding="utf-8") as handle:
+            answer_rows = sum(1 for _ in handle)
+        if answer_rows != int(expected["rows"]):
+            raise ValueError(f"{panel_name} hidden-answer row count does not match the sealed eval manifest")
+        verified["panels"][panel_name] = {
+            "input_sha256": panel["sha256"],
+            "answers_sha256": panel["answers_sha256"],
+            "rows": panel["rows"],
+            "answer_rows": answer_rows,
+        }
+    authorship = fresh_manifest.get("authorship")
+    scoring_info = authorship.get("scoring_input") if isinstance(authorship, dict) else None
+    if not isinstance(scoring_info, dict) or not scoring_info.get("sha256"):
+        raise ValueError("eval manifest authorship scoring_input section is incomplete")
+    scoring_path = manifest_file(workspace_root(), scoring_info, "authorship.scoring_input")
+    if not scoring_path.is_file():
+        raise FileNotFoundError(f"fresh authorship scoring input is missing: {scoring_path}")
+    scoring_sha256 = sha256_file(scoring_path)
+    if scoring_sha256 != scoring_info["sha256"]:
+        raise ValueError("authorship scoring-input hash does not match the sealed eval manifest")
+    with open(scoring_path, encoding="utf-8") as handle:
+        scoring_rows = sum(1 for _ in handle)
+    expected_scoring_rows = int(authorship["rows"])
+    if scoring_rows != expected_scoring_rows:
+        raise ValueError("authorship scoring-input row count does not match the sealed eval manifest")
+    verified["authorship_scoring_input"] = {
+        "path": str(scoring_path),
+        "sha256": scoring_sha256,
+        "rows": scoring_rows,
+    }
+    return verified
+
+
+def verify_fresh_postsmoke_preflight(fresh_manifest: dict[str, Any] | None, processed_dir: Path) -> dict[str, Any]:
+    verified = verify_fresh_runtime_inputs(fresh_manifest)
+    exposure = pinned_fresh_training_file_selection(processed_dir)
+    verified["training_exposure"] = exposure["verified"]
+    return verified
 
 
 def evaluation_command(
@@ -1935,6 +2006,31 @@ def training_file_selection(spec: dict[str, Any], processed_dir: Path) -> dict[s
     return {"files": [path for path in files if path.is_file()], "recipe": None, "recipe_known": False}
 
 
+def pinned_fresh_training_file_selection(processed_dir: Path) -> dict[str, Any]:
+    files = [processed_dir / "train.jsonl", processed_dir / "general-sd.jsonl", PINNED_FRESH_TAIL_FILE]
+    verified = []
+    for path in files:
+        expected = PINNED_FRESH_TRAINING_EXPOSURE_SHA256[path.name]
+        if not path.is_file():
+            raise FileNotFoundError(f"pinned fresh training exposure file is missing: {path}")
+        actual = sha256_file(path)
+        if actual != expected:
+            raise ValueError(f"pinned fresh training exposure hash mismatch for {path}")
+        verified.append({"path": str(path), "sha256": actual})
+    recipe = workspace_root() / "competition/initials/recipes/initials-v3-instruction-tail.yaml"
+    return {"files": files, "recipe": str(recipe), "recipe_known": True, "verified": verified}
+
+
+def evaluation_training_selection(
+    spec: dict[str, Any], processed_dir: Path, panels: list[str], data_version: str
+) -> dict[str, Any]:
+    if any(panel in CUSTOM_PANEL_INPUTS for panel in panels):
+        if data_version != "v3":
+            raise ValueError(f"fresh evaluation requires v3 training exposure, got data version {data_version}")
+        return pinned_fresh_training_file_selection(processed_dir)
+    return training_file_selection(spec, processed_dir)
+
+
 def processed_data_info(processed_dir: Path, data_version: str) -> dict[str, Any]:
     validate_data_version(data_version)
     manifest_path = processed_dir / "manifest.json"
@@ -1956,9 +2052,11 @@ def run_evaluation_panels(
     data_version: str = "v1",
     deadline: float | None = None,
     fresh_manifest: dict[str, Any] | None = None,
+    training_selection: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     panel_results: dict[str, Any] = {}
-    training_selection = training_file_selection(spec, processed_dir)
+    if training_selection is None:
+        training_selection = evaluation_training_selection(spec, processed_dir, panels, data_version)
     data_info = processed_data_info(processed_dir, data_version)
     for panel_name in panels:
         reject_evaluation_deadline_passed(deadline, f"{panel_name} panel evaluation")
@@ -2017,6 +2115,7 @@ def run_evaluation_entry(
     fresh_manifest: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     data_info = processed_data_info(processed_dir, data_version)
+    training_selection = evaluation_training_selection(spec, processed_dir, panels, data_version)
     panels_result = run_evaluation_panels(
         spec,
         panels,
@@ -2027,6 +2126,7 @@ def run_evaluation_entry(
         processed_dir,
         data_version=data_version,
         fresh_manifest=fresh_manifest,
+        training_selection=training_selection,
         **deadline_kwargs(deadline),
     )
     if general:
@@ -2038,7 +2138,6 @@ def run_evaluation_entry(
         )
     else:
         general_result = {"enabled": False, "categories": {}}
-    training_selection = training_file_selection(spec, processed_dir)
     return {
         "panels": panels_result,
         "general": general_result,
@@ -2254,11 +2353,12 @@ def write_fresh_smoke_panel(smoke_dir: Path, label: str, row_specs: list[dict[st
     }
 
 
-def validate_fresh_smoke_items(output_dir: Path, expected_rows: int, options: EvaluationOptions) -> dict[str, float]:
+def validate_fresh_smoke_items(output_dir: Path, expected_rows: int, options: EvaluationOptions) -> dict[str, Any]:
     items = read_jsonl(output_dir / "scored-items.jsonl")
     if len(items) != expected_rows:
         raise RuntimeError(f"fresh smoke produced {len(items)} scored rows, expected {expected_rows}")
     row_times = {}
+    row_evidence = {}
     for item in items:
         row_id = str(item.get("id") or "")
         wall = float(item.get("wall_seconds", 0.0) or 0.0)
@@ -2266,20 +2366,50 @@ def validate_fresh_smoke_items(output_dir: Path, expected_rows: int, options: Ev
             raise RuntimeError(f"fresh smoke row {row_id} has no positive measured wall time")
         row_times[row_id] = wall
         draws = item.get("draws")
-        if not isinstance(draws, list) or len(draws) != int(options.draws) or any(not str(draw) for draw in draws):
-            raise RuntimeError(f"fresh smoke row {row_id} did not return {options.draws} non-empty server draws")
-        usage = (item.get("draw_request") or {}).get("usage") or {}
+        if not isinstance(draws, list) or len(draws) != int(options.draws):
+            raise RuntimeError(f"fresh smoke row {row_id} did not return {options.draws} server draws")
+        request = item.get("draw_request") or {}
+        finish_reasons = request.get("finish_reasons")
+        if not isinstance(finish_reasons, list) or len(finish_reasons) != len(draws):
+            raise RuntimeError(f"fresh smoke row {row_id} has no per-draw finish evidence")
+        if int(request.get("requests", 0) or 0) != 1 or bool(request.get("batched", True)):
+            raise RuntimeError(f"fresh smoke row {row_id} did not complete {options.draws} draws in one server request")
+        usage = request.get("usage") or {}
         if int(usage.get("completion_tokens", 0) or 0) < 1 or int(usage.get("total_tokens", 0) or 0) < 1:
             raise RuntimeError(f"fresh smoke row {row_id} has no server usage evidence")
+        letters = str(item.get("letters") or "")
+        valid_draws = [str(draw) for draw in draws if str(draw) and letters_match(str(draw), letters)]
+        finished = [str(draw) for draw, reason in zip(draws, finish_reasons, strict=True) if reason == "stop"]
+        finished_valid = [draw for draw in finished if draw and letters_match(draw, letters)]
+        invalid_finished = [draw for draw in finished if not draw or not letters_match(draw, letters)]
+        minimum_valid = min(FRESH_SMOKE_MIN_VALID_DRAWS, len(draws))
+        row_evidence[row_id] = {
+            "draws": len(draws),
+            "non_empty_letter_valid_draws": len(valid_draws),
+            "minimum_non_empty_letter_valid_draws": minimum_valid,
+            "finish_reasons": {reason: finish_reasons.count(reason) for reason in sorted(set(finish_reasons))},
+            "finished_draws": len(finished),
+            "finished_letter_valid_draws": len(finished_valid),
+            "finished_letter_invalid_draws": len(invalid_finished),
+        }
+        if options.decode == "regex" and invalid_finished:
+            raise RuntimeError(f"fresh smoke row {row_id} produced a letter mismatch in a normally finished regex draw")
+        if len(valid_draws) < minimum_valid:
+            raise RuntimeError(
+                f"fresh smoke row {row_id} returned only {len(valid_draws)} non-empty letter-valid draws; "
+                f"expected at least {minimum_valid}"
+            )
+        if options.decode == "regex" and len(finished_valid) < minimum_valid:
+            raise RuntimeError(
+                f"fresh smoke row {row_id} returned only {len(finished_valid)} normally finished letter-valid regex draws"
+            )
         if options.rank in SEQLOGPROB_SMOKE_RANKS:
             if str((item.get("rank") or {}).get("mode")) not in SEQLOGPROB_SMOKE_RANKS:
                 raise RuntimeError(f"fresh smoke row {row_id} did not exercise seqlogprob ranking")
             scores = [float(candidate.get("seqlogprob")) for candidate in item.get("candidates", []) if "seqlogprob" in candidate]
             if any(not math.isfinite(value) for value in scores):
                 raise RuntimeError(f"fresh smoke row {row_id} has a non-finite server sequence logprob")
-        if options.decode == "regex" and int((item.get("decode") or {}).get("letter_mismatches", 1) or 0) != 0:
-            raise RuntimeError(f"fresh smoke row {row_id} produced a letter mismatch under server-side regex decoding")
-    return row_times
+    return {"row_times": row_times, "row_evidence": row_evidence}
 
 
 def run_fresh_smoke_generation(
@@ -2317,8 +2447,14 @@ def run_fresh_smoke_generation(
         **deadline_timeout_kwargs(deadline),
     )
     require_success(result, f"fresh smoke {key}")
-    row_times = validate_fresh_smoke_items(output_dir, len(row_specs), options)
-    return {"system": key, "rows": len(row_specs), "draws_per_row": int(options.draws), "row_times": row_times}
+    validation = validate_fresh_smoke_items(output_dir, len(row_specs), options)
+    return {
+        "system": key,
+        "rows": len(row_specs),
+        "draws_per_row": int(options.draws),
+        "row_times": validation["row_times"],
+        "row_evidence": validation["row_evidence"],
+    }
 
 
 def write_teacher_smoke_input(path: Path) -> None:
@@ -2594,7 +2730,7 @@ def run_beam_evaluation_entry(
     fresh_manifest: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     panel_results: dict[str, Any] = {}
-    training_selection = training_file_selection(spec, processed_dir)
+    training_selection = evaluation_training_selection(spec, processed_dir, panels, data_version)
     data_info = processed_data_info(processed_dir, data_version)
     beam_options = beam_runtime_options(options)
     for panel_name in panels:
@@ -3074,12 +3210,13 @@ def write_grid_run_outputs(
     stopped: dict[str, Any] | None = None,
     auxiliary: dict[str, Any] | None = None,
     adapter_pin: dict[str, Any] | None = None,
+    failure: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     entry_times.sort(key=lambda entry: int(entry["position"]))
     billed = math.ceil(time.time() - start)
     failed = [entry["tag"] for entry in entry_times if "error" in entry]
     auxiliary_failed = bool(auxiliary and auxiliary.get("enabled") and not auxiliary.get("ok"))
-    exit_code = 2 if stopped is not None else 1 if failed or auxiliary_failed else 0
+    exit_code = 2 if stopped is not None else 1 if failed or auxiliary_failed or failure is not None else 0
     document: dict[str, Any] = {
         "schema": 1,
         "kind": "evaluation-grid",
@@ -3106,6 +3243,9 @@ def write_grid_run_outputs(
     if stopped is not None:
         document["stopped"] = stopped
         write_json(grid_root / "grid-stopped.json", stopped)
+    if failure is not None:
+        document["failure"] = failure
+        write_json(grid_root / str(failure.get("marker", "grid-failed.json")), failure)
     write_json(grid_root / "grid-summary.json", document)
     billing_record(
         "grid",
@@ -3120,6 +3260,59 @@ def write_grid_run_outputs(
             "failed_entries": failed,
             "hard_cap_minutes": hard_cap_minutes,
             "stopped": stopped,
+            "failure": failure,
+            "returncode": exit_code,
+        },
+    )
+    return document
+
+
+def write_fresh_smoke_only_outputs(
+    grid_root: Path,
+    run_name: str,
+    commit: str,
+    digest: str,
+    stage_times: dict[str, float],
+    start: float,
+    hard_cap_minutes: float,
+    smoke: dict[str, Any] | None = None,
+    adapter_pin: dict[str, Any] | None = None,
+    failure: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    billed = math.ceil(time.time() - start)
+    exit_code = 1 if failure is not None else 0
+    document: dict[str, Any] = {
+        "schema": 1,
+        "kind": "fresh-smoke-only",
+        "run_name": run_name,
+        "commit": commit,
+        "image_digest": digest,
+        "status": "failed" if failure is not None else "ok",
+        "exit_code": exit_code,
+        "stage_times": stage_times,
+        "billed_seconds": billed,
+        "hard_cap_minutes": hard_cap_minutes,
+        "fresh_inputs_required": False,
+    }
+    if smoke is not None:
+        document["smoke"] = smoke
+    if adapter_pin is not None:
+        document["adapter_pin"] = adapter_pin
+    if failure is not None:
+        document["failure"] = failure
+        write_json(grid_root / "smoke-only-failed.json", failure)
+    write_json(grid_root / "smoke-only-summary.json", document)
+    billing_record(
+        "fresh-smoke-only",
+        run_name,
+        {
+            "run_name": run_name,
+            "commit": commit,
+            "image_digest": digest,
+            "billed_seconds": billed,
+            "stage_times": stage_times,
+            "hard_cap_minutes": hard_cap_minutes,
+            "failure": failure,
             "returncode": exit_code,
         },
     )
@@ -3444,9 +3637,50 @@ def evaluate_grid(
                 ) as endpoint:
                     stage_times["vllm_ready"] = print_timing("vllm-ready", server_start)
                     smoke_start = time.monotonic()
-                    smoke = run_fresh_smoke_gate(server_entries, endpoint, grid_root / "smoke", deadline)
-                    if smoke.get("enabled"):
-                        stage_times["fresh_smoke"] = print_timing("fresh-smoke", smoke_start)
+                    preflight_stage = "fresh_smoke"
+                    try:
+                        smoke = run_fresh_smoke_gate(server_entries, endpoint, grid_root / "smoke", deadline)
+                        if smoke.get("enabled"):
+                            stage_times["fresh_smoke"] = print_timing("fresh-smoke", smoke_start)
+                        if grid_has_fresh_panels(server_entries):
+                            preflight_stage = "fresh_input_preflight"
+                            if "v3" not in processed_dirs:
+                                raise ValueError("fresh evaluation requires v3 processed data")
+                            preflight = verify_fresh_postsmoke_preflight(fresh_manifest, processed_dirs["v3"])
+                            write_json(grid_root / "fresh-input-preflight.json", preflight)
+                    except EvaluationDeadlineExceeded:
+                        raise
+                    except Exception as error:  # noqa: BLE001 - write the terminal status before exiting the paid job
+                        failure = {
+                            "reason": f"{preflight_stage}_failed",
+                            "message": repr(error),
+                            "run_name": run_name,
+                            "commit": commit,
+                            "image_digest": digest,
+                            "elapsed_seconds": time.monotonic() - monotonic_start,
+                            "fresh_input_opened": preflight_stage != "fresh_smoke",
+                            "fresh_generation_started": False,
+                            "completed_entries": len(entry_times),
+                            "completed_entry_tags": [str(entry["tag"]) for entry in entry_times],
+                            "marker": "grid-smoke-failed.json"
+                            if preflight_stage == "fresh_smoke"
+                            else "grid-input-preflight-failed.json",
+                        }
+                        document = write_grid_run_outputs(
+                            grid_root,
+                            run_name,
+                            commit,
+                            digest,
+                            entry_times,
+                            stage_times,
+                            start,
+                            hard_cap_minutes=hard_cap_minutes,
+                            auxiliary=auxiliary,
+                            adapter_pin=adapter_pin,
+                            failure=failure,
+                        )
+                        print(f"modal_billed_seconds={document['billed_seconds']}", flush=True)
+                        return document
                     entry_times.extend(
                         run_grid_entries(
                             server_entries,
@@ -3495,6 +3729,73 @@ def evaluate_grid(
         )
         print(f"modal_billed_seconds={document['billed_seconds']}", flush=True)
         return document
+    finally:
+        volume.commit()
+
+
+@app.function(image=image, gpu="H100", volumes={"/mnt/halo": volume}, timeout=MODAL_TIMEOUT_MARGIN_SECONDS)
+def evaluate_fresh_smoke_only(
+    entries: list[dict[str, Any]],
+    run_name: str,
+    commit: str,
+    digest: str,
+    hard_cap_minutes: float = 0.0,
+) -> dict[str, Any]:
+    start = time.time()
+    monotonic_start = time.monotonic()
+    hard_cap_seconds = required_hard_cap_seconds(hard_cap_minutes, "fresh smoke-only evaluation")
+    deadline = monotonic_start + hard_cap_seconds
+    for subdir in ("hf", "tmp", "billing"):
+        (VOLUME_ROOT / subdir).mkdir(parents=True, exist_ok=True)
+    os.chdir("/workspace")
+    run_name = clean_name(run_name, "run name")
+    grid_root = create_fresh_result_root(run_name)
+    stage_times: dict[str, float] = {}
+    smoke = None
+    adapter_pin = None
+    failure = None
+    try:
+        validate_fresh_adapter_pin(entries)
+        adapter_pin = verify_pinned_fresh_adapter_files()
+        expanded = expand_grid_entries(entries)
+        server_entries = [entry for entry in expanded if str(entry["options"].get("decode")) != "beam"]
+        if len(server_entries) != len(expanded) or not server_entries:
+            raise ValueError("fresh smoke-only mode requires only server-decoded fresh grid entries")
+        adapters, max_rank = grid_adapters(server_entries)
+        print(f"commit={commit}", flush=True)
+        print(f"serve_image_digest={digest}", flush=True)
+        print(f"smoke_only_entries={len(server_entries)} hard_cap_minutes={hard_cap_minutes}", flush=True)
+        server_start = time.monotonic()
+        with vllm_server(adapters, grid_root / "vllm.server.log", max_lora_rank=max_rank, deadline=deadline) as endpoint:
+            stage_times["vllm_ready"] = print_timing("vllm-ready", server_start)
+            smoke_start = time.monotonic()
+            smoke = run_fresh_smoke_gate(server_entries, endpoint, grid_root / "smoke", deadline)
+            stage_times["fresh_smoke"] = print_timing("fresh-smoke", smoke_start)
+        reject_evaluation_deadline_passed(deadline, "fresh smoke-only completion")
+    except Exception as error:  # noqa: BLE001 - a rehearsal failure must still leave a terminal status document
+        failure = {
+            "reason": "fresh_smoke_only_failed",
+            "message": repr(error),
+            "run_name": run_name,
+            "commit": commit,
+            "image_digest": digest,
+            "elapsed_seconds": time.monotonic() - monotonic_start,
+            "fresh_inputs_required": False,
+            "fresh_generation_started": False,
+        }
+    try:
+        return write_fresh_smoke_only_outputs(
+            grid_root,
+            run_name,
+            commit,
+            digest,
+            stage_times,
+            start,
+            hard_cap_minutes,
+            smoke=smoke,
+            adapter_pin=adapter_pin,
+            failure=failure,
+        )
     finally:
         volume.commit()
 
@@ -3830,6 +4131,20 @@ def print_grid_summary(document: dict[str, Any]) -> None:
         print(f"{entry['position']:>8}  {entry['tag']:<40}  {entry['seed']:>5}  {entry['wall_seconds']:>8.1f}")
 
 
+def print_fresh_smoke_only_summary(document: dict[str, Any]) -> None:
+    print(f"fresh smoke-only status={document['status']} billed_seconds={document['billed_seconds']}")
+    smoke = document.get("smoke") or {}
+    for row in smoke.get("generation", []):
+        times = ",".join(f"{key}={value:.3f}s" for key, value in sorted((row.get("row_times") or {}).items()))
+        print(f"{row['system']}: rows={row['rows']} draws_per_row={row['draws_per_row']} {times}")
+        for row_id, evidence in sorted((row.get("row_evidence") or {}).items()):
+            print(
+                f"{row_id}: finish_reasons={evidence['finish_reasons']} "
+                f"letter_valid={evidence['non_empty_letter_valid_draws']}/{evidence['draws']} "
+                f"finished_invalid={evidence['finished_letter_invalid_draws']}"
+            )
+
+
 def print_frozen_public_summary(document: dict[str, Any]) -> None:
     print(f"frozen public invocations={len(document['invocations'])} billed_seconds={document['billed_seconds']}")
     print("variant      seed   seconds  equal_weight_exact_words@3")
@@ -3975,6 +4290,29 @@ def main(
         if exit_code:
             raise SystemExit(exit_code)
         return
+    if mode == "smoke-only":
+        if not grid:
+            raise ValueError("--grid is required in smoke-only mode")
+        verify_launch_checkout_contains_required_fix(REPO_ROOT)
+        verify_fresh_tree_tracked_clean(REPO_ROOT)
+        entries = load_grid(Path(grid))
+        validate_fresh_adapter_pin(entries)
+        call = spawn_capped_function(
+            evaluate_fresh_smoke_only,
+            "fresh-smoke-only",
+            hard_cap_minutes,
+            entries,
+            run_name,
+            commit,
+            digest,
+            hard_cap_minutes=hard_cap_minutes,
+        )
+        document = require_detached_receipt(wait_for_detached_call(call, "fresh-smoke-only"), call, "fresh-smoke-only")
+        print_fresh_smoke_only_summary(document)
+        exit_code = int(document.get("exit_code", 1))
+        if exit_code:
+            raise SystemExit(exit_code)
+        return
     if mode == "frozen-public":
         call = spawn_capped_function(
             evaluate_frozen_public, "frozen-public", hard_cap_minutes, run_name, commit, digest, hard_cap_minutes=hard_cap_minutes
@@ -4000,4 +4338,4 @@ def main(
         document = distill.remote(run_name, commit, digest, parse_pool(pool))
         print_distill_summary(document)
         return
-    raise ValueError("mode must be preflight, eval, grid, frozen-public, beam-smoke, pick or distill")
+    raise ValueError("mode must be preflight, eval, grid, smoke-only, frozen-public, beam-smoke, pick or distill")

@@ -997,6 +997,58 @@ class ModalServeTest(unittest.TestCase):
             self.assertFalse(base["recipe_known"])
             self.assertEqual(selection["files"], base["files"])
 
+    def test_fresh_training_exposure_pins_match_the_recipe_sidecars(self):
+        recipes = modal_serve.REPO_ROOT / "competition/initials/recipes"
+        parent = json.loads((recipes / "initials-v3.data-sha256.json").read_text(encoding="utf-8"))
+        tail = json.loads((recipes / "initials-v3-instruction-tail.data-sha256.json").read_text(encoding="utf-8"))
+        self.assertEqual(parent["train.jsonl"], modal_serve.PINNED_FRESH_TRAINING_EXPOSURE_SHA256["train.jsonl"])
+        self.assertEqual(parent["general-sd.jsonl"], modal_serve.PINNED_FRESH_TRAINING_EXPOSURE_SHA256["general-sd.jsonl"])
+        self.assertEqual(tail["tail.jsonl"], modal_serve.PINNED_FRESH_TRAINING_EXPOSURE_SHA256["tail.jsonl"])
+
+    def test_fresh_training_exposure_includes_and_verifies_parent_and_persisted_tail(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            processed = root / "processed-v3"
+            processed.mkdir()
+            tail = root / "instruction-tail" / "friday-instruction-tail" / "tail.jsonl"
+            tail.parent.mkdir(parents=True)
+            payloads = {
+                processed / "train.jsonl": b'{"kind":"train"}\n',
+                processed / "general-sd.jsonl": b'{"kind":"replay"}\n',
+                tail: b'{"kind":"tail"}\n',
+            }
+            for path, payload in payloads.items():
+                path.write_bytes(payload)
+            expected = {path.name: sha256_file(path) for path in payloads}
+            with (
+                mock.patch.object(modal_serve, "PINNED_FRESH_TAIL_FILE", tail),
+                mock.patch.object(modal_serve, "PINNED_FRESH_TRAINING_EXPOSURE_SHA256", expected),
+            ):
+                selection = modal_serve.pinned_fresh_training_file_selection(processed)
+                self.assertEqual(list(payloads), selection["files"])
+                self.assertEqual(3, len(selection["verified"]))
+                selected = modal_serve.evaluation_training_selection(
+                    modal_serve.resolve_model("base"), processed, ["fresh-main"], "v3"
+                )
+                self.assertEqual(selection["files"], selected["files"])
+                command = modal_serve.evaluation_command(
+                    {"panel": "fresh-main", "path": Path("/input.jsonl"), "sha256": "0" * 64},
+                    "base",
+                    "http://127.0.0.1:8123",
+                    root / "out",
+                    training_files=selected["files"],
+                    training_recipe=selected["recipe"],
+                )
+                self.assertEqual(3, command.count("--training-file"))
+                self.assertIn(str(tail), command)
+                with self.assertRaisesRegex(ValueError, "data version v2"):
+                    modal_serve.evaluation_training_selection(
+                        modal_serve.resolve_model("base"), processed, ["fresh-main"], "v2"
+                    )
+                tail.write_bytes(b'{"kind":"substituted"}\n')
+                with self.assertRaisesRegex(ValueError, "training exposure hash mismatch"):
+                    modal_serve.pinned_fresh_training_file_selection(processed)
+
     def test_v3_cooldown_labels_resolve_to_v3_main_training_files(self):
         spec = modal_serve.resolve_model("checkpoints/abc123def456/initials-v3-cooldown/checkpoint-300")
         self.assertEqual("v3", modal_serve.data_version_for_spec(spec))
@@ -1831,7 +1883,7 @@ class ModalServeTest(unittest.TestCase):
             with (
                 mock.patch.object(
                     modal_serve,
-                    "training_file_selection",
+                    "evaluation_training_selection",
                     return_value={"files": [], "recipe": None, "recipe_known": False},
                 ),
                 mock.patch.object(modal_serve, "processed_data_info", return_value={"manifest_sha256": "x"}),
@@ -2143,6 +2195,19 @@ class FreshCustomPanelTest(unittest.TestCase):
             ):
                 modal_serve.prepare_grid_launch(grid_path, root)
 
+    def test_grid_entrypoint_does_not_spawn_when_fresh_preconditions_reject_the_checkout(self):
+        with (
+            mock.patch.object(modal_serve, "repo_commit", return_value="commit"),
+            mock.patch.object(modal_serve, "image_digest", return_value="digest"),
+            mock.patch.object(
+                modal_serve, "prepare_grid_launch", side_effect=RuntimeError("launch checkout must contain the fresh-launch fixes")
+            ),
+            mock.patch.object(modal_serve, "spawn_capped_function") as spawn,
+            self.assertRaisesRegex(RuntimeError, "must contain the fresh-launch fixes"),
+        ):
+            modal_serve.main.info.raw_f(mode="grid", grid="grid.json", hard_cap_minutes=1.0)
+        spawn.assert_not_called()
+
     def test_fresh_adapter_pin_rejects_missing_or_substituted_trained_adapter(self):
         fresh = {"panels": ["fresh-main"], "general": False}
         with self.assertRaisesRegex(ValueError, "requires the pinned trained adapter"):
@@ -2181,10 +2246,18 @@ class FreshCustomPanelTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             fresh = root / "submission" / "fresh"
+            initials = root / "competition" / "initials"
             fresh.mkdir(parents=True)
+            initials.mkdir(parents=True)
             (fresh / "SEAL.json").write_text("{}\n", encoding="utf-8")
+            (initials / "code.py").write_text("VALUE = 1\n", encoding="utf-8")
             subprocess.run(["git", "init"], cwd=root, check=True, capture_output=True)
-            subprocess.run(["git", "add", "submission/fresh/SEAL.json"], cwd=root, check=True, capture_output=True)
+            subprocess.run(
+                ["git", "add", "submission/fresh/SEAL.json", "competition/initials/code.py"],
+                cwd=root,
+                check=True,
+                capture_output=True,
+            )
             subprocess.run(
                 ["git", "-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-m", "fixture"],
                 cwd=root,
@@ -2192,9 +2265,38 @@ class FreshCustomPanelTest(unittest.TestCase):
                 capture_output=True,
             )
             modal_serve.verify_fresh_tree_tracked_clean(root)
-            (fresh / "untracked.json").write_text("{}\n", encoding="utf-8")
-            with self.assertRaisesRegex(RuntimeError, "clean and committed"):
+            (initials / "untracked.py").write_text("VALUE = 2\n", encoding="utf-8")
+            with self.assertRaisesRegex(RuntimeError, "competition/initials and submission/fresh"):
                 modal_serve.verify_fresh_tree_tracked_clean(root)
+            (initials / "untracked.py").unlink()
+            (initials / "code.py").write_text("VALUE = 3\n", encoding="utf-8")
+            with self.assertRaisesRegex(RuntimeError, "competition/initials and submission/fresh"):
+                modal_serve.verify_fresh_tree_tracked_clean(root)
+
+    def test_launch_checkout_required_fix_ancestry_is_checked_before_other_preconditions(self):
+        root = Path("/tmp/example-checkout")
+        with mock.patch.object(modal_serve, "_git_output", return_value="") as git_output:
+            modal_serve.verify_launch_checkout_contains_required_fix(root)
+        self.assertEqual(
+            ("merge-base", "--is-ancestor", modal_serve.REQUIRED_FRESH_FIX_COMMIT, "HEAD"),
+            git_output.call_args.args[1:],
+        )
+        with (
+            mock.patch.object(modal_serve, "_git_output", side_effect=RuntimeError("not an ancestor")),
+            self.assertRaisesRegex(RuntimeError, "must contain the fresh-launch fixes"),
+        ):
+            modal_serve.verify_launch_checkout_contains_required_fix(root)
+        with (
+            mock.patch.object(
+                modal_serve,
+                "verify_launch_checkout_contains_required_fix",
+                side_effect=RuntimeError("pre-fix checkout"),
+            ),
+            mock.patch.object(modal_serve, "verify_seal") as seal,
+            self.assertRaisesRegex(RuntimeError, "pre-fix checkout"),
+        ):
+            modal_serve.verify_fresh_launch_preconditions(root)
+        seal.assert_not_called()
 
     def test_missing_fresh_input_explains_preparation(self):
         with (
@@ -2265,27 +2367,84 @@ class FreshSmokeGateTest(unittest.TestCase):
         self.assertEqual({"smoke-regex", "smoke-regex-override"}, set(regex["row_times"]))
         self.assertTrue(all(value > 0.0 for row in document["generation"] for value in row["row_times"].values()))
 
-    def test_smoke_item_validation_rejects_missing_timing_and_regex_violation(self):
-        options = modal_serve.EvaluationOptions(decode="regex", rank="freq", draws=2)
-        base_item = {
-            "id": "smoke-regex",
-            "draws": ["Surely we.", "Surely we."],
+    @staticmethod
+    def smoke_item(draws: list[str], finish_reasons: list[str], decode: str = "regex") -> dict:
+        return {
+            "id": "smoke-row",
+            "letters": "s w c g",
+            "draws": draws,
             "wall_seconds": 0.1,
-            "draw_request": {"usage": {"completion_tokens": 2, "total_tokens": 4}},
+            "draw_request": {
+                "usage": {"completion_tokens": len(draws), "total_tokens": 2 * len(draws)},
+                "requests": 1,
+                "batched": False,
+                "finish_reasons": finish_reasons,
+            },
             "decode": {"letter_mismatches": 0},
             "rank": {"mode": "freq"},
             "candidates": [],
         }
+
+    def test_smoke_item_validation_rejects_missing_timing_and_regex_violation(self):
+        options = modal_serve.EvaluationOptions(decode="regex", rank="freq", draws=2)
+        valid = "Surely we can go."
+        base_item = self.smoke_item([valid, valid], ["stop", "stop"])
         with tempfile.TemporaryDirectory() as temporary:
             output = Path(temporary)
             for label, update, message in (
                 ("missing-time", {"wall_seconds": 0.0}, "wall time"),
-                ("regex-violation", {"decode": {"letter_mismatches": 1}}, "letter mismatch"),
+                ("regex-violation", {"draws": [valid, "Wrong words fail completely."]}, "letter mismatch"),
             ):
                 with self.subTest(label):
                     write_jsonl(output / "scored-items.jsonl", [{**base_item, **update}])
                     with self.assertRaisesRegex(RuntimeError, message):
                         modal_serve.validate_fresh_smoke_items(output, 1, options)
+
+    def test_filter_smoke_tolerates_some_empty_draws_but_requires_enough_valid_draws(self):
+        valid = "Surely we can go."
+        draws = [valid] * 32 + [""] * 96
+        reasons = ["stop"] * 128
+        options = modal_serve.EvaluationOptions(decode="filter", rank="freq", draws=128)
+        with tempfile.TemporaryDirectory() as temporary:
+            output = Path(temporary)
+            write_jsonl(output / "scored-items.jsonl", [self.smoke_item(draws, reasons, decode="filter")])
+            validation = modal_serve.validate_fresh_smoke_items(output, 1, options)
+            evidence = validation["row_evidence"]["smoke-row"]
+            self.assertEqual(32, evidence["non_empty_letter_valid_draws"])
+            write_jsonl(output / "scored-items.jsonl", [self.smoke_item([valid] * 31 + [""] * 97, reasons, decode="filter")])
+            with self.assertRaisesRegex(RuntimeError, "only 31 non-empty letter-valid draws"):
+                modal_serve.validate_fresh_smoke_items(output, 1, options)
+
+    def test_regex_smoke_ignores_truncated_mismatches_but_not_finished_mismatches(self):
+        valid = "Surely we can go."
+        invalid = "Wrong words fail completely."
+        draws = [valid] * 32 + [invalid] * 96
+        reasons = ["stop"] * 32 + ["length"] * 96
+        options = modal_serve.EvaluationOptions(decode="regex", rank="freq", draws=128)
+        with tempfile.TemporaryDirectory() as temporary:
+            output = Path(temporary)
+            write_jsonl(output / "scored-items.jsonl", [self.smoke_item(draws, reasons)])
+            validation = modal_serve.validate_fresh_smoke_items(output, 1, options)
+            evidence = validation["row_evidence"]["smoke-row"]
+            self.assertEqual(96, evidence["finish_reasons"]["length"])
+            self.assertEqual(0, evidence["finished_letter_invalid_draws"])
+            bad_reasons = list(reasons)
+            bad_reasons[-1] = "stop"
+            write_jsonl(output / "scored-items.jsonl", [self.smoke_item(draws, bad_reasons)])
+            with self.assertRaisesRegex(RuntimeError, "normally finished regex draw"):
+                modal_serve.validate_fresh_smoke_items(output, 1, options)
+
+    def test_smoke_rejects_a_server_that_refuses_the_full_draw_request(self):
+        valid = "Surely we can go."
+        item = self.smoke_item([valid] * 128, ["stop"] * 128)
+        item["draw_request"]["requests"] = 2
+        item["draw_request"]["batched"] = True
+        options = modal_serve.EvaluationOptions(decode="regex", rank="freq", draws=128)
+        with tempfile.TemporaryDirectory() as temporary:
+            output = Path(temporary)
+            write_jsonl(output / "scored-items.jsonl", [item])
+            with self.assertRaisesRegex(RuntimeError, "one server request"):
+                modal_serve.validate_fresh_smoke_items(output, 1, options)
 
     def test_grid_aborts_before_fresh_panels_when_smoke_fails(self):
         entries = modal_serve.load_grid(
@@ -2321,12 +2480,19 @@ class FreshSmokeGateTest(unittest.TestCase):
                 mock.patch.object(modal_serve, "run_fresh_smoke_gate", side_effect=RuntimeError("regex smoke failed")),
                 mock.patch.object(modal_serve, "run_grid_entries") as run_entries,
                 mock.patch.object(modal_serve, "panel_input") as fresh_input,
+                mock.patch.object(modal_serve, "billing_record"),
                 mock.patch.object(modal_serve.volume, "commit"),
-                self.assertRaisesRegex(RuntimeError, "regex smoke failed"),
             ):
-                modal_serve.evaluate_grid.local(entries, "smoke-test", "commit", "digest", hard_cap_minutes=1.0)
+                document = modal_serve.evaluate_grid.local(entries, "smoke-test", "commit", "digest", hard_cap_minutes=1.0)
             run_entries.assert_not_called()
             fresh_input.assert_not_called()
+            self.assertEqual(1, document["exit_code"])
+            self.assertEqual("failed", document["status"])
+            self.assertEqual("fresh_smoke_failed", document["failure"]["reason"])
+            self.assertFalse(document["failure"]["fresh_input_opened"])
+            self.assertFalse(document["failure"]["fresh_generation_started"])
+            self.assertTrue((root / "grid-smoke-failed.json").is_file())
+            self.assertTrue((root / "grid-summary.json").is_file())
 
     def test_grid_aborts_before_smoke_and_fresh_panels_when_adapter_pin_verification_fails(self):
         entries = modal_serve.load_grid(
@@ -2350,6 +2516,378 @@ class FreshSmokeGateTest(unittest.TestCase):
             prepare_data.assert_not_called()
             smoke_gate.assert_not_called()
             fresh_input.assert_not_called()
+
+
+class FreshRuntimePreflightTest(unittest.TestCase):
+    @staticmethod
+    def write_fresh_eval_fixture(root: Path) -> dict:
+        eval_root = root / "submission" / "fresh" / "eval"
+        for panel in ("main", "authorship"):
+            panel_dir = eval_root / panel
+            panel_dir.mkdir(parents=True, exist_ok=True)
+            write_jsonl(panel_dir / "model-input.jsonl", [{"id": f"{panel}-row"}])
+            write_jsonl(panel_dir / "hidden-answers.jsonl", [{"id": f"{panel}-row", "answer": "answer"}])
+        write_jsonl(eval_root / "authorship" / "scoring-input.jsonl", [{"id": "authorship-row"}])
+
+        def info(path: Path) -> dict:
+            return {"path": path.relative_to(root).as_posix(), "sha256": sha256_file(path)}
+
+        return {
+            "schema": 1,
+            "main": {
+                "rows": 1,
+                "model_input": info(eval_root / "main" / "model-input.jsonl"),
+                "hidden_answers": info(eval_root / "main" / "hidden-answers.jsonl"),
+            },
+            "authorship": {
+                "rows": 1,
+                "model_input": info(eval_root / "authorship" / "model-input.jsonl"),
+                "hidden_answers": info(eval_root / "authorship" / "hidden-answers.jsonl"),
+                "scoring_input": info(eval_root / "authorship" / "scoring-input.jsonl"),
+            },
+        }
+
+    def test_runtime_preflight_verifies_both_panels_row_counts_and_scoring_input(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            manifest = self.write_fresh_eval_fixture(root)
+            with mock.patch.object(modal_serve, "workspace_root", return_value=root):
+                verified = modal_serve.verify_fresh_runtime_inputs(manifest)
+            self.assertEqual({"fresh-authorship", "fresh-main"}, set(verified["panels"]))
+            self.assertEqual(1, verified["panels"]["fresh-main"]["answer_rows"])
+            self.assertEqual(1, verified["authorship_scoring_input"]["rows"])
+
+    def test_runtime_preflight_rejects_bad_authorship_and_scoring_hashes(self):
+        for label in ("authorship-input", "scoring-input"):
+            with self.subTest(label), tempfile.TemporaryDirectory() as temporary:
+                root = Path(temporary)
+                manifest = self.write_fresh_eval_fixture(root)
+                if label == "authorship-input":
+                    manifest["authorship"]["model_input"]["sha256"] = "0" * 64
+                    message = "input hash does not match"
+                else:
+                    manifest["authorship"]["scoring_input"]["sha256"] = "0" * 64
+                    message = "scoring-input hash does not match"
+                with (
+                    mock.patch.object(modal_serve, "workspace_root", return_value=root),
+                    self.assertRaisesRegex(ValueError, message),
+                ):
+                    modal_serve.verify_fresh_runtime_inputs(manifest)
+
+    def test_runtime_preflight_rejects_a_scoring_row_count_mismatch_after_hash_verification(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            manifest = self.write_fresh_eval_fixture(root)
+            scoring = root / "submission" / "fresh" / "eval" / "authorship" / "scoring-input.jsonl"
+            write_jsonl(scoring, [{"id": "one"}, {"id": "two"}])
+            manifest["authorship"]["scoring_input"]["sha256"] = sha256_file(scoring)
+            with (
+                mock.patch.object(modal_serve, "workspace_root", return_value=root),
+                self.assertRaisesRegex(ValueError, "scoring-input row count"),
+            ):
+                modal_serve.verify_fresh_runtime_inputs(manifest)
+
+    def test_bad_runtime_input_hash_stops_before_any_fresh_main_output_directory(self):
+        entries = modal_serve.load_grid(
+            modal_serve.REPO_ROOT / "competition/initials/evaluation/grids/fresh-prospective-replication-authorship.grid.json"
+        )
+        for label in ("authorship-input", "scoring-input"):
+            with self.subTest(label), tempfile.TemporaryDirectory() as temporary:
+                root = Path(temporary)
+                grid_root = root / "grid"
+                manifest = self.write_fresh_eval_fixture(root)
+                if label == "authorship-input":
+                    manifest["authorship"]["model_input"]["sha256"] = "0" * 64
+                else:
+                    manifest["authorship"]["scoring_input"]["sha256"] = "0" * 64
+
+                @contextmanager
+                def fake_server(*_args, **_kwargs):
+                    yield "http://127.0.0.1:8123"
+
+                def fake_resolve_model(value, root: Path = root):
+                    if value == "base":
+                        return {
+                            "kind": "base",
+                            "tag": "base",
+                            "served_model": modal_serve.BASE_MODEL,
+                            "adapter": None,
+                            "spec": value,
+                        }
+                    return {
+                        "kind": "adapter",
+                        "tag": "trained",
+                        "served_model": "trained",
+                        "adapter": root / "adapter",
+                        "spec": value,
+                    }
+
+                with (
+                    mock.patch.object(modal_serve.os, "chdir"),
+                    mock.patch.object(modal_serve, "VOLUME_ROOT", root / "volume"),
+                    mock.patch.object(modal_serve, "resolve_model", side_effect=fake_resolve_model),
+                    mock.patch.object(modal_serve, "workspace_root", return_value=root),
+                    mock.patch.object(modal_serve, "create_fresh_result_root", return_value=grid_root),
+                    mock.patch.object(modal_serve, "prepare_grid_data", return_value={"v3": root / "processed"}),
+                    mock.patch.object(modal_serve, "grid_adapters", return_value=([], 64)),
+                    mock.patch.object(
+                        modal_serve, "verify_pinned_fresh_adapter_files", return_value={"path": "pinned", "files": {}}
+                    ),
+                    mock.patch.object(modal_serve, "vllm_server", side_effect=fake_server),
+                    mock.patch.object(modal_serve, "run_fresh_smoke_gate", return_value={"enabled": True}),
+                    mock.patch.object(modal_serve, "run_grid_entries") as run_entries,
+                    mock.patch.object(modal_serve, "billing_record"),
+                    mock.patch.object(modal_serve.volume, "commit"),
+                ):
+                    document = modal_serve.evaluate_grid.local(
+                        entries,
+                        f"preflight-{label}",
+                        "commit",
+                        "digest",
+                        hard_cap_minutes=1.0,
+                        fresh_manifest=manifest,
+                    )
+                run_entries.assert_not_called()
+                self.assertEqual(1, document["exit_code"])
+                self.assertEqual("fresh_input_preflight_failed", document["failure"]["reason"])
+                self.assertFalse(document["failure"]["fresh_generation_started"])
+                self.assertEqual([], list(grid_root.glob("**/fresh-main")))
+
+
+    def test_bad_training_exposure_hash_stops_after_smoke_before_generation(self):
+        entries = modal_serve.load_grid(
+            modal_serve.REPO_ROOT / "competition/initials/evaluation/grids/fresh-prospective-replication-authorship.grid.json"
+        )
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            grid_root = root / "grid"
+            manifest = self.write_fresh_eval_fixture(root)
+            processed = root / "processed"
+            processed.mkdir()
+            write_jsonl(processed / "train.jsonl", [{"id": "train"}])
+            write_jsonl(processed / "general-sd.jsonl", [{"id": "replay"}])
+            tail = root / "tail.jsonl"
+            write_jsonl(tail, [{"id": "tail"}])
+            expected = {
+                "train.jsonl": sha256_file(processed / "train.jsonl"),
+                "general-sd.jsonl": sha256_file(processed / "general-sd.jsonl"),
+                "tail.jsonl": "0" * 64,
+            }
+
+            @contextmanager
+            def fake_server(*_args, **_kwargs):
+                yield "http://127.0.0.1:8123"
+
+            def fake_resolve_model(value):
+                if value == "base":
+                    return {
+                        "kind": "base",
+                        "tag": "base",
+                        "served_model": modal_serve.BASE_MODEL,
+                        "adapter": None,
+                        "spec": value,
+                    }
+                return {
+                    "kind": "adapter",
+                    "tag": "trained",
+                    "served_model": "trained",
+                    "adapter": root / "adapter",
+                    "spec": value,
+                }
+
+            with (
+                mock.patch.object(modal_serve.os, "chdir"),
+                mock.patch.object(modal_serve, "VOLUME_ROOT", root / "volume"),
+                mock.patch.object(modal_serve, "PINNED_FRESH_TAIL_FILE", tail),
+                mock.patch.object(modal_serve, "PINNED_FRESH_TRAINING_EXPOSURE_SHA256", expected),
+                mock.patch.object(modal_serve, "resolve_model", side_effect=fake_resolve_model),
+                mock.patch.object(modal_serve, "workspace_root", return_value=root),
+                mock.patch.object(modal_serve, "create_fresh_result_root", return_value=grid_root),
+                mock.patch.object(modal_serve, "prepare_grid_data", return_value={"v3": processed}),
+                mock.patch.object(modal_serve, "grid_adapters", return_value=([], 64)),
+                mock.patch.object(modal_serve, "verify_pinned_fresh_adapter_files", return_value={"path": "pinned", "files": {}}),
+                mock.patch.object(modal_serve, "vllm_server", side_effect=fake_server),
+                mock.patch.object(modal_serve, "run_fresh_smoke_gate", return_value={"enabled": True}) as smoke_gate,
+                mock.patch.object(modal_serve, "run_grid_entries") as run_entries,
+                mock.patch.object(modal_serve, "billing_record"),
+                mock.patch.object(modal_serve.volume, "commit"),
+            ):
+                document = modal_serve.evaluate_grid.local(
+                    entries,
+                    "preflight-training-hash",
+                    "commit",
+                    "digest",
+                    hard_cap_minutes=1.0,
+                    fresh_manifest=manifest,
+                )
+            smoke_gate.assert_called_once()
+            run_entries.assert_not_called()
+            self.assertEqual(1, document["exit_code"])
+            self.assertEqual("fresh_input_preflight_failed", document["failure"]["reason"])
+            self.assertIn("training exposure hash mismatch", document["failure"]["message"])
+            self.assertEqual([], list(grid_root.glob("**/fresh-main")))
+
+
+class FreshSmokeOnlyTest(unittest.TestCase):
+    @staticmethod
+    def grid_entries() -> list[dict]:
+        return modal_serve.load_grid(
+            modal_serve.REPO_ROOT / "competition/initials/evaluation/grids/fresh-prospective-replication-authorship.grid.json"
+        )
+
+    def test_smoke_only_remote_runs_gate_without_opening_fresh_inputs(self):
+        entries = self.grid_entries()
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+
+            @contextmanager
+            def fake_server(*_args, **_kwargs):
+                yield "http://127.0.0.1:8123"
+
+            def fake_resolve_model(value):
+                if value == "base":
+                    return {
+                        "kind": "base",
+                        "tag": "base",
+                        "served_model": modal_serve.BASE_MODEL,
+                        "adapter": None,
+                        "spec": value,
+                    }
+                return {
+                    "kind": "adapter",
+                    "tag": "trained",
+                    "served_model": "trained",
+                    "adapter": root / "adapter",
+                    "spec": value,
+                }
+
+            smoke = {
+                "enabled": True,
+                "generation": [
+                    {
+                        "system": "base-regex",
+                        "rows": 2,
+                        "draws_per_row": 128,
+                        "row_times": {"smoke-regex": 0.1},
+                        "row_evidence": {"smoke-regex": {"finish_reasons": {"stop": 128}}},
+                    }
+                ],
+                "teacher_forced": [],
+            }
+            with (
+                mock.patch.object(modal_serve.os, "chdir"),
+                mock.patch.object(modal_serve, "VOLUME_ROOT", root / "volume"),
+                mock.patch.object(modal_serve, "resolve_model", side_effect=fake_resolve_model),
+                mock.patch.object(modal_serve, "create_fresh_result_root", return_value=root / "run"),
+                mock.patch.object(
+                    modal_serve, "verify_pinned_fresh_adapter_files", return_value={"path": "pinned", "files": {}}
+                ),
+                mock.patch.object(modal_serve, "grid_adapters", return_value=([], 64)),
+                mock.patch.object(modal_serve, "vllm_server", side_effect=fake_server),
+                mock.patch.object(modal_serve, "run_fresh_smoke_gate", return_value=smoke) as gate,
+                mock.patch.object(modal_serve, "verify_fresh_runtime_inputs") as runtime_inputs,
+                mock.patch.object(modal_serve, "panel_input") as fresh_input,
+                mock.patch.object(modal_serve, "prepare_grid_data") as prepare_data,
+                mock.patch.object(modal_serve, "billing_record"),
+                mock.patch.object(modal_serve.volume, "commit") as commit,
+            ):
+                document = modal_serve.evaluate_fresh_smoke_only.local(
+                    entries, "smoke-only-test", "commit", "digest", hard_cap_minutes=15.0
+                )
+            self.assertEqual("fresh-smoke-only", document["kind"])
+            self.assertEqual("ok", document["status"])
+            self.assertEqual(0, document["exit_code"])
+            self.assertFalse(document["fresh_inputs_required"])
+            self.assertEqual(smoke, document["smoke"])
+            self.assertTrue((root / "run" / "smoke-only-summary.json").is_file())
+            gate.assert_called_once()
+            runtime_inputs.assert_not_called()
+            fresh_input.assert_not_called()
+            prepare_data.assert_not_called()
+            commit.assert_called_once()
+
+    def test_smoke_only_remote_failure_writes_a_terminal_status(self):
+        entries = self.grid_entries()
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+
+            @contextmanager
+            def fake_server(*_args, **_kwargs):
+                yield "http://127.0.0.1:8123"
+
+            def fake_resolve_model(value):
+                if value == "base":
+                    return {
+                        "kind": "base",
+                        "tag": "base",
+                        "served_model": modal_serve.BASE_MODEL,
+                        "adapter": None,
+                        "spec": value,
+                    }
+                return {
+                    "kind": "adapter",
+                    "tag": "trained",
+                    "served_model": "trained",
+                    "adapter": root / "adapter",
+                    "spec": value,
+                }
+
+            with (
+                mock.patch.object(modal_serve.os, "chdir"),
+                mock.patch.object(modal_serve, "VOLUME_ROOT", root / "volume"),
+                mock.patch.object(modal_serve, "resolve_model", side_effect=fake_resolve_model),
+                mock.patch.object(modal_serve, "create_fresh_result_root", return_value=root / "run"),
+                mock.patch.object(
+                    modal_serve, "verify_pinned_fresh_adapter_files", return_value={"path": "pinned", "files": {}}
+                ),
+                mock.patch.object(modal_serve, "grid_adapters", return_value=([], 64)),
+                mock.patch.object(modal_serve, "vllm_server", side_effect=fake_server),
+                mock.patch.object(modal_serve, "run_fresh_smoke_gate", side_effect=RuntimeError("regex compile failed")),
+                mock.patch.object(modal_serve, "billing_record"),
+                mock.patch.object(modal_serve.volume, "commit"),
+            ):
+                document = modal_serve.evaluate_fresh_smoke_only.local(
+                    entries, "smoke-only-failure", "commit", "digest", hard_cap_minutes=15.0
+                )
+            self.assertEqual(1, document["exit_code"])
+            self.assertEqual("fresh_smoke_only_failed", document["failure"]["reason"])
+            self.assertFalse(document["failure"]["fresh_generation_started"])
+            self.assertTrue((root / "run" / "smoke-only-failed.json").is_file())
+
+    def test_smoke_only_entrypoint_requires_the_fix_commit_but_no_seal(self):
+        document = {"status": "ok", "exit_code": 0, "billed_seconds": 1, "smoke": {"generation": []}}
+        grid = modal_serve.REPO_ROOT / "competition/initials/evaluation/grids/fresh-prospective-replication-authorship.grid.json"
+        with (
+            mock.patch.object(modal_serve, "repo_commit", return_value="commit"),
+            mock.patch.object(modal_serve, "image_digest", return_value="digest"),
+            mock.patch.object(modal_serve, "verify_launch_checkout_contains_required_fix") as ancestry,
+            mock.patch.object(modal_serve, "verify_fresh_tree_tracked_clean") as clean_tree,
+            mock.patch.object(modal_serve, "prepare_grid_launch") as prepare_launch,
+            mock.patch.object(modal_serve, "spawn_capped_function", return_value=object()) as spawn,
+            mock.patch.object(modal_serve, "wait_for_detached_call", return_value=document),
+            mock.patch.object(modal_serve, "print_fresh_smoke_only_summary"),
+        ):
+            modal_serve.main.info.raw_f(mode="smoke-only", grid=str(grid), run_name="smoke-test", hard_cap_minutes=15.0)
+        ancestry.assert_called_once_with(modal_serve.REPO_ROOT)
+        clean_tree.assert_called_once_with(modal_serve.REPO_ROOT)
+        prepare_launch.assert_not_called()
+        spawn.assert_called_once()
+
+    def test_smoke_only_entrypoint_refuses_a_pre_fix_checkout_before_spawn(self):
+        grid = modal_serve.REPO_ROOT / "competition/initials/evaluation/grids/fresh-prospective-replication-authorship.grid.json"
+        with (
+            mock.patch.object(modal_serve, "repo_commit", return_value="commit"),
+            mock.patch.object(modal_serve, "image_digest", return_value="digest"),
+            mock.patch.object(
+                modal_serve,
+                "verify_launch_checkout_contains_required_fix",
+                side_effect=RuntimeError("pre-fix checkout"),
+            ),
+            mock.patch.object(modal_serve, "spawn_capped_function") as spawn,
+            self.assertRaisesRegex(RuntimeError, "pre-fix checkout"),
+        ):
+            modal_serve.main.info.raw_f(mode="smoke-only", grid=str(grid), run_name="smoke-test", hard_cap_minutes=15.0)
+        spawn.assert_not_called()
 
 
 class FreshAuxiliaryTest(unittest.TestCase):
