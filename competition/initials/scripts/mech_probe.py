@@ -751,6 +751,17 @@ def probe(
             "error": error,
             "time": {"wall_seconds": time.time() - started, "hard_cap_seconds": HARD_CAP_SECONDS},
         }
+        artifacts = {
+            name: str(destination / filename)
+            for name, filename in {
+                "causal": "causal-one-letter.json",
+                "causal_partial": "causal-partial.json",
+                "service_diagnostic_withheld": "causal-service-diagnostic-withheld.json",
+            }.items()
+            if (destination / filename).is_file()
+        }
+        if artifacts:
+            summary["artifacts"] = artifacts
         try:
             destination.mkdir(parents=True, exist_ok=True)
             write_json(destination / "summary.json", summary)
