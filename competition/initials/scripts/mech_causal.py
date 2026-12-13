@@ -616,16 +616,16 @@ def _append_condition_rows(
     batch_rows: list[dict[str, Any]],
     outputs: dict[str, dict[str, Any]],
 ) -> None:
-    for local_index, row in enumerate(batch_rows):
-        record = records[int(row["row_index"])]
-        for key, output in outputs.items():
-            if key in {"repeat", "identity"}:
-                continue
-            record["margins"][key] = float(output["margins"][local_index].detach().cpu().item())
-            record["logit_pairs"][key] = [
-                float(output["gold_logits"][local_index].detach().cpu().item()),
-                float(output["rival_logits"][local_index].detach().cpu().item()),
-            ]
+    for key, output in outputs.items():
+        if key in {"repeat", "identity"}:
+            continue
+        margins = output["margins"].detach().cpu().tolist()
+        gold_logits = output["gold_logits"].detach().cpu().tolist()
+        rival_logits = output["rival_logits"].detach().cpu().tolist()
+        for local_index, row in enumerate(batch_rows):
+            record = records[int(row["row_index"])]
+            record["margins"][key] = float(margins[local_index])
+            record["logit_pairs"][key] = [float(gold_logits[local_index]), float(rival_logits[local_index])]
 
 
 def _merge_batch_validity(aggregate: dict[str, Any], batch: dict[str, Any]) -> None:
@@ -783,12 +783,15 @@ def run_transplant_supplement(
                         patch_donors=donor_batch,
                     )
                     margin_key = f"p{layer}_{donor_branch}"
+                    margins = output["margins"].detach().cpu().tolist()
+                    gold_logits = output["gold_logits"].detach().cpu().tolist()
+                    rival_logits = output["rival_logits"].detach().cpu().tolist()
                     for local_index, row in enumerate(batch_rows):
                         record = records_by_index[int(row["row_index"])]
-                        record["margins"][margin_key] = float(output["margins"][local_index].detach().cpu().item())
+                        record["margins"][margin_key] = float(margins[local_index])
                         record["logit_pairs"][margin_key] = [
-                            float(output["gold_logits"][local_index].detach().cpu().item()),
-                            float(output["rival_logits"][local_index].detach().cpu().item()),
+                            float(gold_logits[local_index]),
+                            float(rival_logits[local_index]),
                         ]
                     example_forwards += len(batch_rows)
                     batch_forwards += 1
@@ -1030,16 +1033,21 @@ def lens_metric_rows(
     ranks = (float_logits > gold_logits[:, None]).sum(dim=1) + 1
     letter_probs = probs @ letter_matrix
     valid_mass = letter_probs.gather(1, letter_ids[:, None]).squeeze(1)
+    ranks_cpu = ranks.detach().cpu().tolist()
+    gold_cpu = gold_logits.detach().cpu().tolist()
+    rival_cpu = rival_logits.detach().cpu().tolist()
+    mass_cpu = valid_mass.detach().cpu().tolist()
+    margin_cpu = (gold_logits - rival_logits).detach().cpu().tolist()
     rows_out = []
     for index, row in enumerate(rows):
         rows_out.append(
             {
                 "row_index": int(row["row_index"]),
-                "gold_rank": int(ranks[index].detach().cpu().item()),
-                "gold_logit": float(gold_logits[index].detach().cpu().item()),
-                "rival_logit": float(rival_logits[index].detach().cpu().item()),
-                "margin": float((gold_logits[index] - rival_logits[index]).detach().cpu().item()),
-                "letter_valid_mass": float(valid_mass[index].detach().cpu().item()),
+                "gold_rank": int(ranks_cpu[index]),
+                "gold_logit": float(gold_cpu[index]),
+                "rival_logit": float(rival_cpu[index]),
+                "margin": float(margin_cpu[index]),
+                "letter_valid_mass": float(mass_cpu[index]),
             }
         )
     return rows_out
@@ -1170,7 +1178,7 @@ def attention_measurements(
                 raise ValueError(f"attention at layer {layer} must have batch, head, query and key dimensions")
             if attention.shape[0] != len(batch_rows) or int(pred[batch_index]) >= attention.shape[2]:
                 raise ValueError(f"attention at layer {layer} does not cover the prediction position")
-            weights = attention[batch_index, :, int(pred[batch_index]), :].mean(dim=0).float()
+            weights = attention[batch_index, :, int(pred[batch_index]), :].mean(dim=0).float().detach().cpu().tolist()
             rows.append(
                 {
                     "row_index": int(row["row_index"]),
@@ -1180,9 +1188,9 @@ def attention_measurements(
                     "pool": int(row["pool"]),
                     "layer": int(layer),
                     "prediction_position": int(pred[batch_index]),
-                    "edited_source_mass": float(weights[int(source[batch_index])].detach().cpu().item()),
-                    "sham_source_mass": float(weights[int(sham[batch_index])].detach().cpu().item()),
-                    "attention_mass_sum": float(weights.sum().detach().cpu().item()),
+                    "edited_source_mass": float(weights[int(source[batch_index])]),
+                    "sham_source_mass": float(weights[int(sham[batch_index])]),
+                    "attention_mass_sum": float(sum(weights)),
                 }
             )
     return rows
