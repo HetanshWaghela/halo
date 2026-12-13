@@ -57,9 +57,7 @@ def letters_for(sentence: str) -> str:
     return " ".join(tokens)
 
 
-def slot_units(sentence: str) -> list[str]:
-    """Return the surface units aligned one-to-one with the letter tokens."""
-    text = _drop_final_punctuation(sentence)
+def _scan_units(text: str) -> list[str]:
     units: list[str] = []
     index = 0
     while index < len(text):
@@ -84,6 +82,42 @@ def slot_units(sentence: str) -> list[str]:
         units.append(char)
         index += 1
     return units
+
+
+def slot_units(sentence: str) -> list[str]:
+    """Return the surface units aligned one-to-one with the letter tokens."""
+    return _scan_units(_drop_final_punctuation(sentence))
+
+
+def _slot_unit_prefix_match(unit: str, slot: str, open_unit: bool) -> bool:
+    first = unit[0]
+    if _is_letter(first) or _is_digit(first):
+        folded_unit = unit.casefold()
+        folded_slot = slot.casefold()
+        return folded_unit.startswith(folded_slot) or (open_unit and folded_slot.startswith(folded_unit))
+    return unit == slot
+
+
+def slots_prefix_match(text: str, slots: str | Sequence[str]) -> bool:
+    """Return whether a possibly truncated surface can be completed to match the typed slots."""
+    parts = slots.split() if isinstance(slots, str) else [str(part) for part in slots]
+    if not parts or any(not part for part in parts):
+        return False
+    units = _scan_units(text)
+    if len(units) > len(parts):
+        extra = units[len(parts) :]
+        if any(len(unit) != 1 or not unicodedata.category(unit).startswith("P") for unit in extra):
+            return False
+        units = units[: len(parts)]
+    if not units:
+        return True
+    final = text[-1] if text else ""
+    open_unit = _is_letter(final) or _is_mark(final) or _is_digit(final)
+    last = len(units) - 1
+    for index, (unit, slot) in enumerate(zip(units, parts, strict=False)):
+        if not _slot_unit_prefix_match(unit, slot, open_unit and index == last):
+            return False
+    return True
 
 
 def slots_match(sentence: str, slots: str | Sequence[str]) -> bool:

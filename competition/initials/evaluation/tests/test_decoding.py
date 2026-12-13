@@ -8,6 +8,7 @@ from evaluation._compat import letters_for
 from evaluation.decoding import (
     draws_for_ranking,
     letters_match,
+    letters_prefix_match,
     letters_regex,
     matching_draws,
     parse_decode_mode,
@@ -125,6 +126,33 @@ class DecodingTest(unittest.TestCase):
         pattern = letters_regex(letters)
         self.assertIsNotNone(re.fullmatch(pattern, target))
         self.assertIsNone(re.fullmatch(pattern, same_initials))
+
+    def test_truncated_surface_prefixes_stay_compatible_with_slot_completions(self):
+        accepted = [
+            ("", "su w c g"),
+            ("s", "su w c g"),
+            ("su ", "su w c g"),
+            ("surely", "su w c g"),
+            ("surely we", "su w c g"),
+            ("surely we can go.", "su w c g"),
+            ("surely!?", "su"),
+            ("Version 2.", "v 2 . 5 i o"),
+        ]
+        for text, letters in accepted:
+            with self.subTest(text=text):
+                self.assertTrue(letters_prefix_match(text, letters))
+
+        rejected = [
+            ("wrong", "su w c g"),
+            ("sa", "su w c g"),
+            ("s ", "su w c g"),
+            ("surely x", "su w c g"),
+            ("surely extra", "su"),
+            ("Version 3", "v 2 . 5 i o"),
+        ]
+        for text, letters in rejected:
+            with self.subTest(text=text):
+                self.assertFalse(letters_prefix_match(text, letters))
 
     def test_parse_decode_mode(self):
         self.assertEqual("regex", parse_decode_mode("regex"))

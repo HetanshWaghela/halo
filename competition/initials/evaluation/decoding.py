@@ -3,7 +3,7 @@
 import unicodedata
 from typing import Any
 
-from ._compat import letters_for, slots_match
+from ._compat import letters_for, slots_match, slots_prefix_match
 
 DECODE_MODES = ("free", "filter", "regex", "beam")
 MAX_WORD_CHARS = 32
@@ -63,6 +63,11 @@ def letters_match(text: str, letters: str) -> bool:
     if uses_word_slots(letters):
         return slots_match(text, letters)
     return letters_for(text) == letters
+
+
+def letters_prefix_match(text: str, letters: str) -> bool:
+    """Return whether a possibly truncated surface can be completed to match ``letters``."""
+    return slots_prefix_match(text, letters)
 
 
 def matching_draws(draws: list[str], letters: str) -> list[str]:

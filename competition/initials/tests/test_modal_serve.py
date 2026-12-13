@@ -13,6 +13,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
 
+from competition.initials.evaluation import mock_server
 from competition.initials.evaluation._compat import letters_for
 from competition.initials.evaluation.jsonl import sha256_file, write_jsonl
 from competition.initials.evaluation.mock_server import Handler, serve
@@ -2323,6 +2324,26 @@ class FreshSmokeGateTest(unittest.TestCase):
         self.assertEqual(set(modal_serve.FRESH_SMOKE_SYSTEMS), set(selected))
         regex_rows = modal_serve.fresh_smoke_row_specs("regex")
         self.assertEqual("su w c g", regex_rows[1]["letters"])
+        self.assertEqual(modal_serve.FRESH_SMOKE_REGEX_CANARY_ROW_ID, regex_rows[2]["id"])
+        self.assertEqual("zz w c g", regex_rows[2]["letters"])
+
+    @staticmethod
+    def local_run_logged(command, log_stem, cwd="/workspace", timeout=None):
+        local_command = [sys.executable if command[0] == "python" else command[0], *command[1:]]
+        env = os.environ.copy()
+        env["PYTHONPATH"] = str(modal_serve.REPO_ROOT)
+        result = subprocess.run(
+            local_command,
+            cwd=modal_serve.REPO_ROOT,
+            env=env,
+            text=True,
+            capture_output=True,
+            timeout=timeout,
+        )
+        log_stem.parent.mkdir(parents=True, exist_ok=True)
+        log_stem.with_suffix(".stdout.log").write_text(result.stdout, encoding="utf-8")
+        log_stem.with_suffix(".stderr.log").write_text(result.stderr, encoding="utf-8")
+        return result
 
     def test_smoke_selection_rejects_a_fresh_grid_missing_a_required_leg(self):
         entries = [dict(entry) for entry in self.fresh_entries() if entry["options"]["decode"] != "regex"]
@@ -2335,26 +2356,12 @@ class FreshSmokeGateTest(unittest.TestCase):
         thread = threading.Thread(target=server.serve_forever, daemon=True)
         thread.start()
 
-        def fake_run_logged(command, log_stem, cwd="/workspace", timeout=None):
-            local_command = [sys.executable if command[0] == "python" else command[0], *command[1:]]
-            env = os.environ.copy()
-            env["PYTHONPATH"] = str(modal_serve.REPO_ROOT)
-            result = subprocess.run(
-                local_command,
-                cwd=modal_serve.REPO_ROOT,
-                env=env,
-                text=True,
-                capture_output=True,
-                timeout=timeout,
-            )
-            log_stem.parent.mkdir(parents=True, exist_ok=True)
-            log_stem.with_suffix(".stdout.log").write_text(result.stdout, encoding="utf-8")
-            log_stem.with_suffix(".stderr.log").write_text(result.stderr, encoding="utf-8")
-            return result
-
         try:
             endpoint = f"http://127.0.0.1:{server.server_address[1]}"
-            with tempfile.TemporaryDirectory() as temporary, mock.patch.object(modal_serve, "run_logged", side_effect=fake_run_logged):
+            with (
+                tempfile.TemporaryDirectory() as temporary,
+                mock.patch.object(modal_serve, "run_logged", side_effect=self.local_run_logged),
+            ):
                 document = modal_serve.run_fresh_smoke_gate(entries, endpoint, Path(temporary) / "smoke")
         finally:
             server.shutdown()
@@ -2364,8 +2371,41 @@ class FreshSmokeGateTest(unittest.TestCase):
         self.assertEqual(3, len(document["generation"]))
         self.assertEqual(2, len(document["teacher_forced"]))
         regex = next(row for row in document["generation"] if row["system"] == "base-regex")
-        self.assertEqual({"smoke-regex", "smoke-regex-override"}, set(regex["row_times"]))
+        self.assertEqual({"smoke-regex", "smoke-regex-override", modal_serve.FRESH_SMOKE_REGEX_CANARY_ROW_ID}, set(regex["row_times"]))
+        self.assertEqual(
+            {"id": modal_serve.FRESH_SMOKE_REGEX_CANARY_ROW_ID, "letters": "zz w c g", "passed": True},
+            regex["canary_row"],
+        )
+        canary = regex["row_evidence"][modal_serve.FRESH_SMOKE_REGEX_CANARY_ROW_ID]
+        self.assertTrue(canary["canary"])
+        self.assertEqual(2, len(canary["finish_reasons_by_draw"]))
         self.assertTrue(all(value > 0.0 for row in document["generation"] for value in row["row_times"].values()))
+
+    def test_smoke_gate_rejects_a_server_that_ignores_regex(self):
+        entries = self.fresh_entries()
+        server = serve("127.0.0.1", 0)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        original_draw_texts = mock_server.draw_texts
+
+        def regex_ignoring_draws(payload):
+            if payload.get("structured_outputs", {}).get("regex"):
+                return ["Surely we can go."] * int(payload.get("n", 1) or 1)
+            return original_draw_texts(payload)
+
+        try:
+            endpoint = f"http://127.0.0.1:{server.server_address[1]}"
+            with (
+                tempfile.TemporaryDirectory() as temporary,
+                mock.patch.object(mock_server, "draw_texts", side_effect=regex_ignoring_draws),
+                mock.patch.object(modal_serve, "run_logged", side_effect=self.local_run_logged),
+                self.assertRaisesRegex(RuntimeError, "smoke-regex-canary.*normally finished regex draw"),
+            ):
+                modal_serve.run_fresh_smoke_gate(entries, endpoint, Path(temporary) / "smoke")
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=5)
 
     @staticmethod
     def smoke_item(draws: list[str], finish_reasons: list[str], decode: str = "regex") -> dict:
@@ -2415,10 +2455,20 @@ class FreshSmokeGateTest(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "only 31 non-empty letter-valid draws"):
                 modal_serve.validate_fresh_smoke_items(output, 1, options)
 
-    def test_regex_smoke_ignores_truncated_mismatches_but_not_finished_mismatches(self):
+    def test_regex_smoke_rejects_a_length_truncated_draw_whose_first_unit_is_wrong(self):
         valid = "Surely we can go."
-        invalid = "Wrong words fail completely."
-        draws = [valid] * 32 + [invalid] * 96
+        draws = [valid] * 32 + ["Wrong"] + [""] * 95
+        reasons = ["stop"] * 32 + ["length"] * 96
+        options = modal_serve.EvaluationOptions(decode="regex", rank="freq", draws=128)
+        with tempfile.TemporaryDirectory() as temporary:
+            output = Path(temporary)
+            write_jsonl(output / "scored-items.jsonl", [self.smoke_item(draws, reasons)])
+            with self.assertRaisesRegex(RuntimeError, "length-truncated regex draw"):
+                modal_serve.validate_fresh_smoke_items(output, 1, options)
+
+    def test_regex_smoke_accepts_a_correctly_constrained_truncated_draw(self):
+        valid = "Surely we can go."
+        draws = [valid] * 32 + ["Surely we"] + [""] * 95
         reasons = ["stop"] * 32 + ["length"] * 96
         options = modal_serve.EvaluationOptions(decode="regex", rank="freq", draws=128)
         with tempfile.TemporaryDirectory() as temporary:
@@ -2427,10 +2477,19 @@ class FreshSmokeGateTest(unittest.TestCase):
             validation = modal_serve.validate_fresh_smoke_items(output, 1, options)
             evidence = validation["row_evidence"]["smoke-row"]
             self.assertEqual(96, evidence["finish_reasons"]["length"])
-            self.assertEqual(0, evidence["finished_letter_invalid_draws"])
-            bad_reasons = list(reasons)
-            bad_reasons[-1] = "stop"
-            write_jsonl(output / "scored-items.jsonl", [self.smoke_item(draws, bad_reasons)])
+            self.assertEqual(128, len(evidence["finish_reasons_by_draw"]))
+            self.assertEqual(1, evidence["length_completion_compatible_draws"])
+            self.assertEqual(0, evidence["length_completion_incompatible_draws"])
+
+    def test_regex_smoke_still_rejects_a_finished_mismatch(self):
+        valid = "Surely we can go."
+        invalid = "Wrong words fail completely."
+        draws = [valid] * 127 + [invalid]
+        reasons = ["stop"] * 128
+        options = modal_serve.EvaluationOptions(decode="regex", rank="freq", draws=128)
+        with tempfile.TemporaryDirectory() as temporary:
+            output = Path(temporary)
+            write_jsonl(output / "scored-items.jsonl", [self.smoke_item(draws, reasons)])
             with self.assertRaisesRegex(RuntimeError, "normally finished regex draw"):
                 modal_serve.validate_fresh_smoke_items(output, 1, options)
 
@@ -2766,10 +2825,21 @@ class FreshSmokeOnlyTest(unittest.TestCase):
                 "generation": [
                     {
                         "system": "base-regex",
-                        "rows": 2,
+                        "rows": 3,
                         "draws_per_row": 128,
-                        "row_times": {"smoke-regex": 0.1},
-                        "row_evidence": {"smoke-regex": {"finish_reasons": {"stop": 128}}},
+                        "row_times": {modal_serve.FRESH_SMOKE_REGEX_CANARY_ROW_ID: 0.1},
+                        "row_evidence": {
+                            modal_serve.FRESH_SMOKE_REGEX_CANARY_ROW_ID: {
+                                "canary": True,
+                                "finish_reasons": {"stop": 128},
+                                "finish_reasons_by_draw": ["stop"] * 128,
+                            }
+                        },
+                        "canary_row": {
+                            "id": modal_serve.FRESH_SMOKE_REGEX_CANARY_ROW_ID,
+                            "letters": "zz w c g",
+                            "passed": True,
+                        },
                     }
                 ],
                 "teacher_forced": [],
@@ -2799,7 +2869,13 @@ class FreshSmokeOnlyTest(unittest.TestCase):
             self.assertEqual(0, document["exit_code"])
             self.assertFalse(document["fresh_inputs_required"])
             self.assertEqual(smoke, document["smoke"])
-            self.assertTrue((root / "run" / "smoke-only-summary.json").is_file())
+            summary_path = root / "run" / "smoke-only-summary.json"
+            self.assertTrue(summary_path.is_file())
+            written = json.loads(summary_path.read_text(encoding="utf-8"))
+            regex_smoke = written["smoke"]["generation"][0]
+            self.assertEqual(modal_serve.FRESH_SMOKE_REGEX_CANARY_ROW_ID, regex_smoke["canary_row"]["id"])
+            canary_evidence = regex_smoke["row_evidence"][modal_serve.FRESH_SMOKE_REGEX_CANARY_ROW_ID]
+            self.assertEqual(["stop"] * 128, canary_evidence["finish_reasons_by_draw"])
             gate.assert_called_once()
             runtime_inputs.assert_not_called()
             fresh_input.assert_not_called()

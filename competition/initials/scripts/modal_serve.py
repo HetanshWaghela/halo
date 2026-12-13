@@ -36,7 +36,11 @@ from competition.initials.evaluation.beam_runtime import (  # noqa: E402
     reject_evaluation_deadline_passed,
 )
 from competition.initials.evaluation.beam_search import BeamCandidate  # noqa: E402
-from competition.initials.evaluation.decoding import letters_match, parse_decode_mode  # noqa: E402
+from competition.initials.evaluation.decoding import (  # noqa: E402
+    letters_match,
+    letters_prefix_match,
+    parse_decode_mode,
+)
 from competition.initials.evaluation.jsonl import read_jsonl, sha256_file, write_json, write_jsonl  # noqa: E402
 from competition.initials.evaluation.memory import MEMORY_MODES, build_name_rows  # noqa: E402
 from competition.initials.evaluation.panels import (  # noqa: E402
@@ -2274,6 +2278,7 @@ def prepare_grid_data(
 
 
 FRESH_SMOKE_SYSTEMS = ("trained-filter-seqlogprob", "base-filter-seqlogprob", "base-regex")
+FRESH_SMOKE_REGEX_CANARY_ROW_ID = "smoke-regex-canary"
 SEQLOGPROB_SMOKE_RANKS = ("seqlogprob", "seqlogprob-mix")
 
 
@@ -2315,6 +2320,7 @@ def fresh_smoke_row_specs(decode: str) -> list[dict[str, str]]:
         return [
             {"id": "smoke-regex", "target": target, "letters": letters_for(target)},
             {"id": "smoke-regex-override", "target": target, "letters": "su w c g"},
+            {"id": FRESH_SMOKE_REGEX_CANARY_ROW_ID, "target": "zz we can go", "letters": "zz w c g"},
         ]
     target = "I need water"
     return [{"id": "smoke-filter", "target": target, "letters": letters_for(target)}]
@@ -2378,22 +2384,34 @@ def validate_fresh_smoke_items(output_dir: Path, expected_rows: int, options: Ev
         if int(usage.get("completion_tokens", 0) or 0) < 1 or int(usage.get("total_tokens", 0) or 0) < 1:
             raise RuntimeError(f"fresh smoke row {row_id} has no server usage evidence")
         letters = str(item.get("letters") or "")
-        valid_draws = [str(draw) for draw in draws if str(draw) and letters_match(str(draw), letters)]
-        finished = [str(draw) for draw, reason in zip(draws, finish_reasons, strict=True) if reason == "stop"]
+        draw_texts = [str(draw) for draw in draws]
+        finish_reason_texts = [str(reason) for reason in finish_reasons]
+        valid_draws = [draw for draw in draw_texts if draw and letters_match(draw, letters)]
+        finished = [draw for draw, reason in zip(draw_texts, finish_reason_texts, strict=True) if reason == "stop"]
         finished_valid = [draw for draw in finished if draw and letters_match(draw, letters)]
         invalid_finished = [draw for draw in finished if not draw or not letters_match(draw, letters)]
+        length_draws = [draw for draw, reason in zip(draw_texts, finish_reason_texts, strict=True) if reason == "length" and draw]
+        length_compatible = [draw for draw in length_draws if letters_prefix_match(draw, letters)]
+        invalid_length = [draw for draw in length_draws if not letters_prefix_match(draw, letters)]
         minimum_valid = min(FRESH_SMOKE_MIN_VALID_DRAWS, len(draws))
         row_evidence[row_id] = {
             "draws": len(draws),
+            "canary": row_id == FRESH_SMOKE_REGEX_CANARY_ROW_ID,
             "non_empty_letter_valid_draws": len(valid_draws),
             "minimum_non_empty_letter_valid_draws": minimum_valid,
-            "finish_reasons": {reason: finish_reasons.count(reason) for reason in sorted(set(finish_reasons))},
+            "finish_reasons": {reason: finish_reason_texts.count(reason) for reason in sorted(set(finish_reason_texts))},
+            "finish_reasons_by_draw": finish_reason_texts,
             "finished_draws": len(finished),
             "finished_letter_valid_draws": len(finished_valid),
             "finished_letter_invalid_draws": len(invalid_finished),
+            "length_draws": len(length_draws),
+            "length_completion_compatible_draws": len(length_compatible),
+            "length_completion_incompatible_draws": len(invalid_length),
         }
         if options.decode == "regex" and invalid_finished:
             raise RuntimeError(f"fresh smoke row {row_id} produced a letter mismatch in a normally finished regex draw")
+        if options.decode == "regex" and invalid_length:
+            raise RuntimeError(f"fresh smoke row {row_id} produced a letter mismatch in a length-truncated regex draw")
         if len(valid_draws) < minimum_valid:
             raise RuntimeError(
                 f"fresh smoke row {row_id} returned only {len(valid_draws)} non-empty letter-valid draws; "
@@ -2448,13 +2466,23 @@ def run_fresh_smoke_generation(
     )
     require_success(result, f"fresh smoke {key}")
     validation = validate_fresh_smoke_items(output_dir, len(row_specs), options)
-    return {
+    document = {
         "system": key,
         "rows": len(row_specs),
         "draws_per_row": int(options.draws),
         "row_times": validation["row_times"],
         "row_evidence": validation["row_evidence"],
     }
+    if options.decode == "regex":
+        canary_spec = next(spec for spec in row_specs if spec["id"] == FRESH_SMOKE_REGEX_CANARY_ROW_ID)
+        if FRESH_SMOKE_REGEX_CANARY_ROW_ID not in validation["row_evidence"]:
+            raise RuntimeError("fresh smoke did not score the regex canary row")
+        document["canary_row"] = {
+            "id": FRESH_SMOKE_REGEX_CANARY_ROW_ID,
+            "letters": canary_spec["letters"],
+            "passed": True,
+        }
+    return document
 
 
 def write_teacher_smoke_input(path: Path) -> None:
@@ -4137,11 +4165,15 @@ def print_fresh_smoke_only_summary(document: dict[str, Any]) -> None:
     for row in smoke.get("generation", []):
         times = ",".join(f"{key}={value:.3f}s" for key, value in sorted((row.get("row_times") or {}).items()))
         print(f"{row['system']}: rows={row['rows']} draws_per_row={row['draws_per_row']} {times}")
+        canary = row.get("canary_row") or {}
+        if canary:
+            print(f"regex_canary: id={canary['id']} letters={canary['letters']!r} passed={canary['passed']}")
         for row_id, evidence in sorted((row.get("row_evidence") or {}).items()):
             print(
                 f"{row_id}: finish_reasons={evidence['finish_reasons']} "
                 f"letter_valid={evidence['non_empty_letter_valid_draws']}/{evidence['draws']} "
-                f"finished_invalid={evidence['finished_letter_invalid_draws']}"
+                f"finished_invalid={evidence['finished_letter_invalid_draws']} "
+                f"length_invalid={evidence.get('length_completion_incompatible_draws', 0)}"
             )
 
 
