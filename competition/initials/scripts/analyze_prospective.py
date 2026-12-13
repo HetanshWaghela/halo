@@ -39,6 +39,9 @@ from competition.initials.evaluation.text_units import normalize_words
 BASE_MODEL = "nvidia/NVIDIA-Nemotron-3.5-Bolt-E2B-BF16"
 BASE_MODEL_REVISION = "a72c56a64fbff24246ca8ffb44e7e445c1d08631"
 TAIL_ADAPTER_PATH = "/mnt/halo/adapters/round10/friday-instruction-tail/checkpoint-1024"
+TAIL_ADAPTER_VOLUME_PATH = re.compile(
+    r"/__modal/volumes/vo-[A-Za-z0-9]+/" + re.escape(TAIL_ADAPTER_PATH.removeprefix("/mnt/halo/"))
+)
 SEEDS = [42, 17, 73]
 REPLICATION_SYSTEMS = ("tail", "candidate", "four-shot-base", "constrained-base")
 REQUIRED_REPLICATION_SYSTEMS = ("tail", "four-shot-base", "constrained-base")
@@ -574,6 +577,12 @@ def discover_scored_runs(
     return found
 
 
+def is_pinned_tail_adapter_path(path: object) -> bool:
+    """The pin as written, or the same path through the backing directory the remote volume mount resolves to."""
+    text = str(path or "")
+    return text == TAIL_ADAPTER_PATH or TAIL_ADAPTER_VOLUME_PATH.fullmatch(text) is not None
+
+
 def validate_declared_system_configuration(run: dict[str, Any], system: str, seed: int, panel: str) -> None:
     expected = {
         "tail": ("plain", "filter", "seqlogprob", True),
@@ -593,7 +602,7 @@ def validate_declared_system_configuration(run: dict[str, Any], system: str, see
         if system == "tail" and (
             adapter["weight_sha256"] != TAIL_ADAPTER_WEIGHT_SHA256
             or adapter["config_sha256"] != TAIL_ADAPTER_CONFIG_SHA256
-            or adapter.get("path") != TAIL_ADAPTER_PATH
+            or not is_pinned_tail_adapter_path(adapter.get("path"))
         ):
             raise ValueError(f"{panel} tail seed {seed} does not carry the pinned tail adapter fingerprint")
     elif run["model"] != BASE_MODEL:
