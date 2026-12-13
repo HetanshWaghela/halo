@@ -21,6 +21,8 @@ parent data from source instead of using the pinned processed files.
 INITIALS_STAGE3=1 adds the optional ordinary-completion third stage;
 INITIALS_STAGE3_RECIPE, INITIALS_STAGE3_DATA and INITIALS_STAGE3_DATA_SHA256
 parameterize that stage without changing the first two stages.
+INITIALS_CHAIN_PREPARE_ONLY=1 prints the hash-pinned chain plan and stops before
+any data build, restore check or training inside train_chain.
 USAGE
 }
 
@@ -46,6 +48,7 @@ CONFIG_SHA256=d2c239523cb0ab5078e6471693dacc006b721c01f434493d7e1fa30c49557410
 STAGE3_ENABLED=${INITIALS_STAGE3:-0}
 STAGE3_RECIPE=${INITIALS_STAGE3_RECIPE:-competition/initials/recipes/initials-v4-stage3-ce.yaml}
 STAGE3_DATA_SHA256=${INITIALS_STAGE3_DATA_SHA256:-75f94646094bb1f2154bf51b1950b1ac2a3448ed17709a76b3f39b2ac4af5436}
+CHAIN_PREPARE_ONLY=${INITIALS_CHAIN_PREPARE_ONLY:-0}
 
 if [ "$DATA_REVISION" = "__PUBLIC_DATASET_REVISION__" ]; then
   echo "INITIALS_DATA_REVISION is still the publication placeholder; set it to the immutable public dataset commit" >&2
@@ -291,7 +294,14 @@ fi
 if [ "$STAGE3_ENABLED" = 1 ]; then
   CHAIN_COMMAND+=(--stage3-recipe "$STAGE3_RECIPE")
 fi
+if [ "$CHAIN_PREPARE_ONLY" = 1 ]; then
+  CHAIN_COMMAND+=(--prepare-only)
+fi
 "${CHAIN_COMMAND[@]}"
+if [ "$CHAIN_PREPARE_ONLY" = 1 ]; then
+  printf 'chain_prepare_only=1; stopping before training\n'
+  exit 0
+fi
 
 ADAPTER_SOURCE=$CHAIN_OUT/final-adapter
 FINAL_DIR=$WORK/shipped-checkpoint-1024
