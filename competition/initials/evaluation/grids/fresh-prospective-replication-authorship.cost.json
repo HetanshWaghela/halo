@@ -2,97 +2,136 @@
   "schema": 1,
   "kind": "evalprep-cost-estimate",
   "status": "prepared_not_launched",
-  "run": "sealed fresh replication, context-then-override authorship and teacher-forced diagnostic",
+  "run": "sealed fresh reporting replication and authorship diagnostic for the shipped tail with no nominee",
   "grid": "competition/initials/evaluation/grids/fresh-prospective-replication-authorship.grid.json",
-  "model": "/mnt/halo/adapters/round10/friday-instruction-tail/checkpoint-1024",
-  "preconditions": [
-    "use <local-path> for conversion, sealing, input preparation and launch; the coordinator fast-forwards r10-eval-prep there to the reviewed fixed commit",
-    "git -C <local-path> merge-base --is-ancestor 23189f572f9bc2e59482af8960749d03a45b5f38 HEAD must exit 0 before launch",
-    "commit the completed submission/fresh/ENTRIES.txt and submission/fresh/build outputs in that checkout",
-    "run bash submission/fresh/seal.sh before any fresh model output exists",
-    "run python -m competition.initials.scripts.prepare_prospective_inputs --root . in that checkout",
-    "commit submission/fresh/eval so the Modal image carries the exact hashed input and hidden-answer files",
-    "verify the first grid model path is the pinned adapter path; the job re-verifies the two adapter file hashes remotely",
-    "the launcher refuses tracked or untracked dirt under competition/initials or submission/fresh before spawn",
-    "the job verifies the v3 parent train/replay files and the persisted instruction-tail mixture hashes before fresh generation"
-  ],
+  "nominee": null,
+  "promotion_endpoint": "not_applicable",
+  "fresh_seal_sha256": "4bb677eb542013e0f0022f96a81d50eec08f293efd3960b17c10174e840c16d5",
   "systems": [
-    "trained pinned adapter, plain prompt, filter decoding, sequence-probability ranking",
+    "shipped tail adapter, plain prompt, filter decoding, sequence-probability ranking",
     "four-shot base, instructed prompt, filter decoding, sequence-probability ranking",
-    "regex-constrained four-shot base, instructed prompt, per-row letter automaton through structured_outputs.regex, frequency ranking"
+    "regex-constrained four-shot base, instructed prompt, frequency ranking"
   ],
-  "constrained_base_decision": "The existing decode=regex path is the constrained base. It builds a fresh bounded regex from each row's letters, including multi-letter typed-prefix slots, so only letter-valid continuations can decode. Exact search is not needed for this role. sequence-probability ranking is deliberately not used with regex because structured-output masks alter logprobs; rank=freq is the valid comparison.",
-  "rows_upper_bound": {
-    "fresh_main_per_system_seed": 200,
-    "authorship_per_system_seed": 320,
-    "combined_per_system_seed": 520,
-    "systems_times_seeds": 9,
-    "sampled_rows_total_upper_bound": 4680,
-    "teacher_forced_rows_per_scoring_system": 320,
-    "teacher_forced_scoring_systems": 2
+  "teacher_scored_systems": [
+    "tail",
+    "four-shot-base"
+  ],
+  "exposure_union": {
+    "stages": [
+      "parent",
+      "replay",
+      "tail"
+    ],
+    "excluded": [
+      {
+        "stage": "stage3",
+        "reason": "stage 3 is excluded because it is not in the shipped weights"
+      }
+    ]
+  },
+  "rows": {
+    "fresh_main_per_system_seed": 172,
+    "authorship_per_system_seed": 288,
+    "combined_per_system_seed": 460,
+    "systems": 3,
+    "seeds": [
+      42,
+      17,
+      73
+    ],
+    "sampled_prompts_total": 4140,
+    "sampled_prompts_basis": "(172 + 288) x 3 systems x 3 seeds",
+    "draws_total": 529920,
+    "teacher_forced_rows_per_scoring_system": 288,
+    "teacher_forced_scoring_systems": 2,
+    "teacher_forced_scores_total": 576
   },
   "measurement_basis": {
-    "source": "decoder-check-filter128-round20-12120220 measured 900 rows; prior eval-prep cost files use the same H100 measurement",
-    "entry_seconds_per_128_draw_row": 0.34683888888888886,
-    "startup_seconds_range": [
-      260.8,
-      396.444
-    ],
-    "longer_context_and_regex_margin": "estimate adds a 25 percent throughput margin because pair contexts, instructed prompts and regex structured outputs are not represented in the 900-row measurement"
+    "source": "round-52B arithmetic using measured filter throughput plus a 25 percent margin and 666 seconds of allowances",
+    "entry_seconds_per_128_draw_row": "measured on a prior filter-128 run; no fresh rows were opened"
   },
   "expected_minutes_range": [
-    37.0,
-    45.0
+    32.1,
+    39.4
   ],
   "expected_cost_usd_range": [
-    2.65,
-    3.22
+    2.3,
+    2.82
   ],
-  "hard_cap_minutes": 60,
-  "modal_timeout_minutes": 68,
+  "twice_measured_row_time_cost_usd_range": [
+    3.2,
+    4.04
+  ],
+  "hard_cap_minutes": 75,
+  "modal_timeout_minutes": 83,
   "modal_timeout_margin_minutes": 8,
   "cost_rate_usd_per_h100_hour": 4.29,
-  "cap_cost_usd": 4.29,
-  "worst_case_cost_usd": 4.862,
+  "cap_cost_usd": 5.36,
+  "worst_case_cost_usd": 5.93,
+  "worst_case_cost_unrounded_usd": 5.9345,
   "worst_case_cost_basis": "(hard_cap_minutes + modal_timeout_margin_minutes) x cost_rate_usd_per_h100_hour / 60",
+  "reserved_cost_usd": 6.0,
   "cost_labels": {
+    "expected_minutes_range": "estimate",
     "expected_cost_usd_range": "estimate",
-    "worst_case_cost_usd": "derived from the hard cap and timeout margin, not measured",
-    "entry_seconds_per_128_draw_row": "measured on a prior 900-row filter-128 run, not on fresh rows"
+    "worst_case_cost_usd": "derived from the hard cap and timeout margin, not measured"
   },
-  "hard_cap_behavior": "The in-job deadline stops before the next grid entry or inside a running entry; completed artifacts, grid-summary.json, grid-stopped.json and billing records are written before the job exits nonzero. The outer Modal function timeout is hard_cap_minutes plus 8 minutes.",
+  "hard_cap_behavior": "The in-job deadline stops before the next grid entry or inside a running entry; completed artifacts, grid-summary.json, grid-stopped.json and billing records are written before the job exits nonzero. The outer function timeout is hard_cap_minutes plus 8 minutes.",
   "no_overwrite": "evaluate_grid creates the run root atomically and refuses to launch evaluation work if /mnt/halo/results/<run-name> already exists.",
-  "launch_line": "cd <local-path> && RUN_NAME=\"r10-fresh-prospective-$(date -u +%Y%m%dT%H%M%SZ)\" && mkdir -p <local-path> && <local-path> \"<local-path>\" run --detach competition/initials/scripts/modal_serve.py --mode grid --grid competition/initials/evaluation/grids/fresh-prospective-replication-authorship.grid.json --run-name \"$RUN_NAME\" --hard-cap-minutes 60",
-  "analysis_line": "python -m competition.initials.scripts.analyze_prospective --run-root <local-copy-of-/mnt/halo/results/RUN_NAME> --fresh-eval-dir submission/fresh/eval --output <analysis-output.json>",
+  "launch_checkout": "<local-path>",
+  "launch_commit_precondition": {
+    "required_checkout": "<local-path> on r10-eval-prep after git merge --ff-only r10-fresh-tailonly",
+    "check": "git merge-base --is-ancestor 9113e4a1e940f32e6ac7edb14ddae56952cec423 HEAD",
+    "behavior": "the launcher verifies the ancestry, a clean tracked tree, the pinned seal, input hashes, row groups and target hashes before generation"
+  },
+  "staging_steps": [
+    "cd <local-path>",
+    "git status --porcelain=v1 --untracked-files=normal -- competition/initials submission/fresh  # must print nothing",
+    "git merge --no-edit a2e91293e6318aec2aa3b8408cc349a72029da08",
+    "verify SEAL.json against the pinned seal and verify every sealed file hash without printing rows or targets",
+    "<local-path> -m competition.initials.scripts.prepare_prospective_inputs --root .",
+    "verify the eval manifest, file hashes, 172 main rows, 100 singletons, 36 pairs, 288 authorship rows, row groups and target hashes without printing rows or targets",
+    "git add submission/fresh/eval && git commit -m \"Prepare sealed fresh evaluation inputs\"",
+    "git status --porcelain=v1 --untracked-files=normal -- competition/initials submission/fresh  # must print nothing"
+  ],
+  "smoke_only_rehearsal": {
+    "purpose": "real-server smoke-gate rehearsal on synthetic rows only for the exact three-system no-nominee layout; it requires no sealed fresh inputs and must not open them",
+    "hard_cap_minutes": 15,
+    "modal_timeout_minutes": 23,
+    "expected_minutes_range": [
+      7.0,
+      11.0
+    ],
+    "expected_cost_usd_range": [
+      0.5,
+      0.79
+    ],
+    "worst_case_cost_usd": 1.645,
+    "launch_line": "cd <local-path> && RUN_NAME=\"r10-fresh-smoke-only-$(date -u +%Y%m%dT%H%M%SZ)\" && mkdir -p <local-path> && <local-path> \"<local-path>\" run --detach competition/initials/scripts/modal_serve.py --mode smoke-only --grid competition/initials/evaluation/grids/fresh-prospective-replication-authorship.grid.json --run-name \"$RUN_NAME\" --hard-cap-minutes 15 --no-nominee"
+  },
+  "launch_line": "cd <local-path> && RUN_NAME=\"r10-fresh-reporting-$(date -u +%Y%m%dT%H%M%SZ)\" && mkdir -p <local-path> && <local-path> \"<local-path>\" run --detach competition/initials/scripts/modal_serve.py --mode grid --grid competition/initials/evaluation/grids/fresh-prospective-replication-authorship.grid.json --run-name \"$RUN_NAME\" --hard-cap-minutes 75 --no-nominee --fresh-seal-sha256 4bb677eb542013e0f0022f96a81d50eec08f293efd3960b17c10174e840c16d5",
+  "analysis_line": "cd <local-path> && RUN_NAME=\"${RUN_NAME:?set RUN_NAME to the completed reporting run name}\" && PYTHONPATH=. <local-path> -m competition.initials.scripts.analyze_prospective --run-root \"<local-path>\" --fresh-eval-dir submission/fresh/eval --output \"<local-path>\" --fresh-seal-sha256 4bb677eb542013e0f0022f96a81d50eec08f293efd3960b17c10174e840c16d5 --exposure-file parent=<local-path> --exposure-file replay=<local-path> --exposure-file tail=<local-path>",
   "stop_conditions": [
     "nonzero evaluation command",
     "smoke-gate failure",
-    "post-smoke fresh-input preflight failure",
-    "input or hidden-answer hash mismatch",
+    "pre-generation fresh-input preflight failure",
+    "input, hidden-answer, row-group or target-hash mismatch",
     "hard time cap",
     "more than two container startup failures in modal_guarded.sh"
   ],
   "auxiliary_cost_allowance": {
     "teacher_forced": {
-      "rows_per_system": 320,
+      "rows_per_system": 288,
       "systems": [
-        "trained",
+        "tail",
         "four-shot-base"
       ],
       "estimated_minutes_range": [
         1.0,
         3.0
       ],
-      "note": "two candidates per row, parallel workers 8; diagnostic only"
-    },
-    "cost_labels": {
-      "estimated_minutes_range": "estimate",
-      "estimated_cost_usd_range": "estimate"
+      "note": "two candidates per row; diagnostic only"
     }
-  },
-  "expected_cost_basis": "4680 upper-bound 128-draw grid rows scaled from the measured filter-128 row time with a 25 percent context/regex margin, plus one server startup and teacher-forced scoring. All are estimates; no fresh run was launched.",
-  "excluded_diagnostics": {
-    "memory_privacy": "not part of the one-shot fresh job; the grid neither runs it nor requires its outputs"
   },
   "adapter_pin": {
     "path": "/mnt/halo/adapters/round10/friday-instruction-tail/checkpoint-1024",
@@ -100,26 +139,14 @@
     "adapter_model_sha256": "7e8c17b0174984f89546de06d92321bf6c29f2ef606317065b1d6a0250cd8560",
     "verification": "required inside the fresh job before any fresh row is opened"
   },
-  "launch_checkout": "<local-path>",
-  "launch_commit_precondition": {
-    "required_ancestor": "23189f572f9bc2e59482af8960749d03a45b5f38",
-    "check": "git -C <local-path> merge-base --is-ancestor 23189f572f9bc2e59482af8960749d03a45b5f38 HEAD",
-    "behavior": "the launcher verifies the same ancestry before spawn and refuses a pre-fix checkout"
+  "excluded_diagnostics": {
+    "memory_privacy": "not part of the one-shot fresh job; the grid neither runs it nor requires its outputs"
   },
-  "smoke_only_rehearsal": {
-    "purpose": "real-server smoke-gate rehearsal on synthetic rows only; it requires no sealed fresh inputs and must not open them",
-    "hard_cap_minutes": 15,
-    "modal_timeout_minutes": 23,
-    "expected_minutes_range": [
-      6.0,
-      10.0
-    ],
-    "expected_cost_usd_range": [
-      0.43,
-      0.72
-    ],
-    "worst_case_cost_usd": 1.645,
-    "cost_basis": "one server startup measured at 260.8 to 396.444 seconds plus an estimated 1 to 3 minute smoke and small overhead; the worst case is (15 + 8) minutes at $4.29 per H100-hour, before queue, provisioning, storage, network and billing granularity",
-    "launch_line": "cd <local-path> && RUN_NAME=\"r10-fresh-smoke-only-$(date -u +%Y%m%dT%H%M%SZ)\" && mkdir -p <local-path> && <local-path> \"<local-path>\" run --detach competition/initials/scripts/modal_serve.py --mode smoke-only --grid competition/initials/evaluation/grids/fresh-prospective-replication-authorship.grid.json --run-name \"$RUN_NAME\" --hard-cap-minutes 15"
-  }
+  "preseal_code_steps": [
+    "cd <local-path>",
+    "git status --porcelain=v1 --untracked-files=normal -- competition/initials submission/fresh  # must print nothing",
+    "git merge --ff-only r10-fresh-tailonly",
+    "git status --porcelain=v1 --untracked-files=normal -- competition/initials submission/fresh  # must print nothing",
+    "run the smoke-only rehearsal here, before merging the sealed-set commit"
+  ]
 }

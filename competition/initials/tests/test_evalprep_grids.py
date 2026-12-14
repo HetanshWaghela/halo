@@ -7,6 +7,20 @@ from competition.initials.scripts.modal_serve import expand_grid_entries, load_g
 
 GRID_DIR = Path(__file__).resolve().parents[1] / "evaluation" / "grids"
 TAIL_MODEL = "/mnt/halo/adapters/round10/friday-instruction-tail/checkpoint-1024"
+CANDIDATE_INPUT = {
+    "run_name": "r10-winning-arm-v1",
+    "adapter_path": "/mnt/halo/stage3-ce/r10-winning-arm-v1/checkpoint-1024",
+    "supplied_adapter_path": "/mnt/halo/stage3-ce/r10-winning-arm-v1/checkpoint-1024",
+    "resolved_adapter_path": "/mnt/halo/stage3-ce/r10-winning-arm-v1/checkpoint-1024",
+    "adapter_sha256": "a" * 64,
+    "adapter_config_sha256": "c" * 64,
+    "candidate_standin": False,
+    "run_name_binding": {
+        "mechanism": "checkpoint_parent_run_directory",
+        "checkpoint_parent_run_name": "r10-winning-arm-v1",
+        "standin_override_supplied": False,
+    },
+}
 U_PANELS = ["val-long-u", "val-everyday-u", "val-short-u"]
 
 
@@ -88,39 +102,49 @@ class EvalPrepGridsTest(unittest.TestCase):
         self.assertTrue(all(entry["options"]["rank"] == "seqlogprob" for entry in by_decode["filter"]))
         self.assertTrue(all(entry["options"]["rank"] == "freq" for entry in by_decode["regex"]))
         self.assertTrue(all(entry["options"]["draws"] == 128 for entry in entries))
+        self.assertFalse(any(entry["model"] == "candidate" or "candidate_identity" in entry for entry in entries))
+        grid_text = (GRID_DIR / "fresh-prospective-replication-authorship.grid.json").read_text(encoding="utf-8")
+        self.assertNotIn('"model": "candidate"', grid_text)
         cost_text = (GRID_DIR / "fresh-prospective-replication-authorship.cost.json").read_text(encoding="utf-8")
         document = json.loads(cost_text)
         self.assertEqual("prepared_not_launched", document["status"])
-        self.assertEqual(60, document["hard_cap_minutes"])
-        self.assertEqual(68, document["modal_timeout_minutes"])
-        self.assertEqual(4.862, document["worst_case_cost_usd"])
+        self.assertIsNone(document["nominee"])
+        self.assertEqual("not_applicable", document["promotion_endpoint"])
+        self.assertEqual(4140, document["rows"]["sampled_prompts_total"])
+        self.assertEqual("(172 + 288) x 3 systems x 3 seeds", document["rows"]["sampled_prompts_basis"])
+        self.assertEqual(529920, document["rows"]["draws_total"])
+        self.assertEqual(576, document["rows"]["teacher_forced_scores_total"])
+        self.assertEqual(["tail", "four-shot-base"], document["teacher_scored_systems"])
+        self.assertEqual(["parent", "replay", "tail"], document["exposure_union"]["stages"])
+        self.assertEqual("stage3", document["exposure_union"]["excluded"][0]["stage"])
+        self.assertEqual(75, document["hard_cap_minutes"])
+        self.assertEqual(83, document["modal_timeout_minutes"])
+        self.assertEqual([32.1, 39.4], document["expected_minutes_range"])
+        self.assertEqual([2.3, 2.82], document["expected_cost_usd_range"])
+        self.assertEqual(5.93, document["worst_case_cost_usd"])
         self.assertIn("--mode grid", document["launch_line"])
-        self.assertIn("--hard-cap-minutes 60", document["launch_line"])
-        self.assertIn("prepare_prospective_inputs", " ".join(document["preconditions"]))
         self.assertIn("<local-path>", document["launch_line"])
-        self.assertNotIn("/fresh-fix/repo", cost_text)
+        self.assertNotIn("/Users/Hetansh/", cost_text)
         self.assertEqual("<local-path>", document["launch_checkout"])
-        self.assertIn("merge-base --is-ancestor 23189f572f9bc2e59482af8960749d03a45b5f38 HEAD", document["launch_commit_precondition"]["check"])
-        self.assertIn("merge-base --is-ancestor 23189f572f9bc2e59482af8960749d03a45b5f38 HEAD", " ".join(document["preconditions"]))
-        self.assertIn("competition/initials or submission/fresh", " ".join(document["preconditions"]))
+        self.assertIn("--hard-cap-minutes 75", document["launch_line"])
+        self.assertIn("--no-nominee", document["launch_line"])
+        self.assertIn("--fresh-seal-sha256 4bb677eb542013e0f0022f96a81d50eec08f293efd3960b17c10174e840c16d5", document["launch_line"])
+        self.assertNotIn("--candidate-", document["launch_line"])
         smoke = document["smoke_only_rehearsal"]
         self.assertIn("--mode smoke-only", smoke["launch_line"])
         self.assertIn("<local-path>", smoke["launch_line"])
+        self.assertIn("--no-nominee", smoke["launch_line"])
+        self.assertNotIn("--candidate-", smoke["launch_line"])
         self.assertEqual(15, smoke["hard_cap_minutes"])
         self.assertEqual(23, smoke["modal_timeout_minutes"])
-        self.assertEqual([0.43, 0.72], smoke["expected_cost_usd_range"])
         self.assertEqual(1.645, smoke["worst_case_cost_usd"])
-        self.assertNotIn("memory_queries_total", document["rows_upper_bound"])
-        self.assertNotIn("memory_privacy", document["auxiliary_cost_allowance"])
+        self.assertIn("git merge --ff-only r10-fresh-tailonly", document["preseal_code_steps"])
+        self.assertIn("git merge --no-edit a2e91293e6318aec2aa3b8408cc349a72029da08", document["staging_steps"])
+        self.assertIn("target hashes", " ".join(document["staging_steps"]))
+        self.assertIn("--fresh-seal-sha256 4bb677eb542013e0f0022f96a81d50eec08f293efd3960b17c10174e840c16d5", document["analysis_line"])
+        self.assertIn("parent=<local-path>", document["analysis_line"])
+        self.assertNotIn("stage3=", document["analysis_line"])
         self.assertEqual(TAIL_MODEL, document["adapter_pin"]["path"])
-        self.assertEqual(
-            "d2c239523cb0ab5078e6471693dacc006b721c01f434493d7e1fa30c49557410",
-            document["adapter_pin"]["adapter_config_sha256"],
-        )
-        self.assertEqual(
-            "7e8c17b0174984f89546de06d92321bf6c29f2ef606317065b1d6a0250cd8560",
-            document["adapter_pin"]["adapter_model_sha256"],
-        )
         self.assertIn("not part of the one-shot fresh job", document["excluded_diagnostics"]["memory_privacy"])
 
     def test_base_cost_file_has_exact_public_commands_and_capped_launch_line(self):

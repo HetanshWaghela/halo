@@ -91,7 +91,11 @@ def slot_units(sentence: str) -> list[str]:
 
 def _slot_unit_prefix_match(unit: str, slot: str, open_unit: bool) -> bool:
     first = unit[0]
-    if _is_letter(first) or _is_digit(first):
+    if _is_digit(first):
+        if len(unit) >= len(slot):
+            return unit == slot
+        return open_unit and slot.startswith(unit)
+    if _is_letter(first):
         folded_unit = unit.casefold()
         folded_slot = slot.casefold()
         return folded_unit.startswith(folded_slot) or (open_unit and folded_slot.startswith(folded_unit))
@@ -130,7 +134,10 @@ def slots_match(sentence: str, slots: str | Sequence[str]) -> bool:
         if not slot:
             return False
         first = unit[0]
-        if _is_letter(first) or _is_digit(first):
+        if _is_digit(first):
+            if unit != slot:
+                return False
+        elif _is_letter(first):
             if not unit.casefold().startswith(slot.casefold()):
                 return False
         elif unit != slot:

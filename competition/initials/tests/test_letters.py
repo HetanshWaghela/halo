@@ -68,7 +68,9 @@ class LettersTest(unittest.TestCase):
         self.assertTrue(slots_match("Room 101 is ready.", "r 101 i rea"))
         self.assertTrue(slots_match("OK, but be quick.", "o , b be q"))
         self.assertFalse(slots_match("OK, but be quick.", "o , b ba q"))
-        self.assertTrue(slots_match("Room 101 is ready.", "r 10 i r"))
+        self.assertFalse(slots_match("Room 101 is ready.", "r 10 i r"))
+        self.assertFalse(slots_match("Room 101 is ready.", "r 1010 i r"))
+        self.assertTrue(slots_match("Room 101 is ready.", "r 101 i r"))
         self.assertFalse(slots_match("OK, but be quick.", "o . b b q"))
         self.assertFalse(slots_match("I can't go.", "i c t g g"))
 

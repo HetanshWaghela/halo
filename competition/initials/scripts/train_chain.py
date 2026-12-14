@@ -29,6 +29,23 @@ ADAPTER_COPY_NAMES = (
     "training_provenance.json",
 )
 SCALING_FIELDS = ("r", "lora_alpha", "use_rslora", "use_dora", "alpha_pattern")
+SAFETENSORS_DTYPE_SIZES = {
+    "BOOL": 1,
+    "U8": 1,
+    "I8": 1,
+    "F8_E4M3": 1,
+    "F8_E5M2": 1,
+    "U16": 2,
+    "I16": 2,
+    "F16": 2,
+    "BF16": 2,
+    "U32": 4,
+    "I32": 4,
+    "F32": 4,
+    "U64": 8,
+    "I64": 8,
+    "F64": 8,
+}
 SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 CHECKPOINT_RE = re.compile(r"checkpoint-(\d+)")
 
@@ -129,7 +146,7 @@ def resolve_expected_hash(hashes: dict[str, str], dataset_path: str) -> tuple[st
     return keys[0], hashes[keys[0]]
 
 
-def verify_ordered_data(
+def ordered_data_pins(
     recipe: dict[str, object], recipe_path: Path, *, label: str, require_pin: bool
 ) -> dict[str, object]:
     datasets = recipe.get("dataset")
@@ -161,26 +178,18 @@ def verify_ordered_data(
         if require_pin and not is_sha256(expected):
             shown = "missing" if expected is None else "not 64 lowercase hex"
             raise ChainError(f"{label} data file {dataset} has no valid pinned sha256 in {sidecar} ({shown})")
-        if not path.is_file():
-            raise ChainError(f"{label} data file is missing before training: {dataset}")
-        actual = sha256_file(path)
-        if expected is not None and actual != expected:
-            raise ChainError(f"{label} data hash mismatch for {dataset}: expected {expected}, got {actual}")
-        entries.append(
-            {
-                "path": dataset,
-                "pin_key": key,
-                "expected_sha256": expected,
-                "actual_sha256": actual,
-                "sha256": expected or actual,
-                "bytes": path.stat().st_size,
-            }
-        )
+        entries.append({"path": dataset, "pin_key": key, "expected_sha256": expected})
 
     unused_keys = sorted(hashes.keys() - used_keys)
     if unused_keys:
         raise ChainError(f"{label} pinned data hash file names data the recipe does not use: {unused_keys}")
+    return {"sidecar": sidecar, "files": entries}
 
+
+def ordered_data_result(
+    pin_info: dict[str, object], entries: list[dict[str, object]], recipe_path: Path, *, label: str, require_pin: bool
+) -> dict[str, object]:
+    sidecar = pin_info["sidecar"]
     manifest = ordered_manifest(entries)  # type: ignore[arg-type]
     manifest_sha256 = sha256_json(manifest)
     pin_path = manifest_pin_for_recipe(recipe_path)
@@ -194,13 +203,70 @@ def verify_ordered_data(
     if require_pin and pin_value is None:
         raise ChainError(f"{label} recipe has no ordered manifest pin: {pin_path}")
     return {
-        "sidecar": str(sidecar) if sidecar.is_file() else None,
+        "sidecar": str(sidecar) if isinstance(sidecar, Path) and sidecar.is_file() else None,
         "ordered_manifest": manifest,
         "ordered_manifest_sha256": manifest_sha256,
         "ordered_manifest_pin": str(pin_path) if pin_path.is_file() else None,
         "ordered_manifest_verified": pin_value == manifest_sha256,
         "files": entries,
     }
+
+
+def verify_ordered_data(
+    recipe: dict[str, object], recipe_path: Path, *, label: str, require_pin: bool
+) -> dict[str, object]:
+    pin_info = ordered_data_pins(recipe, recipe_path, label=label, require_pin=require_pin)
+    entries = []
+    for pinned in pin_info["files"]:  # type: ignore[union-attr]
+        dataset = str(pinned["path"])
+        expected = pinned["expected_sha256"]
+        path = Path(dataset)
+        if not path.is_file():
+            raise ChainError(f"{label} data file is missing before training: {dataset}")
+        actual = sha256_file(path)
+        if expected is not None and actual != expected:
+            raise ChainError(f"{label} data hash mismatch for {dataset}: expected {expected}, got {actual}")
+        entries.append(
+            {
+                "path": dataset,
+                "pin_key": pinned["pin_key"],
+                "expected_sha256": expected,
+                "actual_sha256": actual,
+                "sha256": expected or actual,
+                "bytes": path.stat().st_size,
+            }
+        )
+    return ordered_data_result(pin_info, entries, recipe_path, label=label, require_pin=require_pin)
+
+
+def planned_ordered_data(
+    recipe: dict[str, object], recipe_path: Path, *, label: str, require_pin: bool
+) -> dict[str, object]:
+    pin_info = ordered_data_pins(recipe, recipe_path, label=label, require_pin=require_pin)
+    entries = []
+    for pinned in pin_info["files"]:  # type: ignore[union-attr]
+        dataset = str(pinned["path"])
+        expected = pinned["expected_sha256"]
+        path = Path(dataset)
+        exists = path.is_file()
+        actual = sha256_file(path) if exists else None
+        if exists and expected is not None and actual != expected:
+            raise ChainError(f"{label} data hash mismatch for {dataset}: expected {expected}, got {actual}")
+        entries.append(
+            {
+                "path": dataset,
+                "pin_key": pinned["pin_key"],
+                "expected_sha256": expected,
+                "actual_sha256": actual,
+                "sha256": expected or actual or "",
+                "bytes": path.stat().st_size if exists else None,
+                "exists": exists,
+                "pin_matches": (actual == expected) if exists and expected is not None else None,
+            }
+        )
+    result = ordered_data_result(pin_info, entries, recipe_path, label=label, require_pin=require_pin)
+    result["complete"] = all(bool(entry["exists"]) and entry["pin_matches"] is not False for entry in entries)
+    return result
 
 
 def read_safetensors_tensors(path: Path) -> dict[str, TensorSpec]:
@@ -216,15 +282,48 @@ def read_safetensors_tensors(path: Path) -> dict[str, TensorSpec]:
         raw = json.loads(header.decode("utf-8"))
     except (UnicodeDecodeError, json.JSONDecodeError) as error:
         raise ChainError(f"safetensors header is not valid JSON: {path}") from error
+    if not isinstance(raw, dict):
+        raise ChainError(f"safetensors header is not an object: {path}")
+    payload_bytes = path.stat().st_size - 8 - header_length
     tensors = {}
+    byte_ranges = []
     for key, value in raw.items():
         if key == "__metadata__":
             continue
+        if not isinstance(value, dict):
+            raise ChainError(f"safetensors tensor metadata is malformed for {key} in {path}")
         shape = value.get("shape")
         dtype = value.get("dtype")
-        if not isinstance(shape, list) or not all(isinstance(dim, int) for dim in shape) or not isinstance(dtype, str):
-            raise ChainError(f"safetensors tensor metadata is malformed for {key} in {path}")
+        offsets = value.get("data_offsets")
+        if not isinstance(shape, list) or not all(isinstance(dim, int) and dim >= 0 for dim in shape):
+            raise ChainError(f"safetensors tensor shape is malformed for {key} in {path}")
+        if not isinstance(dtype, str) or dtype not in SAFETENSORS_DTYPE_SIZES:
+            raise ChainError(f"safetensors tensor dtype is unsupported for {key} in {path}: {dtype}")
+        if (
+            not isinstance(offsets, list)
+            or len(offsets) != 2
+            or not all(isinstance(offset, int) for offset in offsets)
+        ):
+            raise ChainError(f"safetensors tensor byte offsets are malformed for {key} in {path}")
+        start, end = offsets
+        elements = 1
+        for dimension in shape:
+            elements *= dimension
+        expected_bytes = elements * SAFETENSORS_DTYPE_SIZES[dtype]
+        if start < 0 or end < start or end > payload_bytes or end - start != expected_bytes:
+            raise ChainError(
+                f"safetensors tensor payload is truncated or mis-sized for {key} in {path}: "
+                f"offsets {offsets}, expected {expected_bytes} bytes within {payload_bytes}"
+            )
+        byte_ranges.append((start, end, key))
         tensors[key] = TensorSpec(tuple(shape), dtype)
+    ordered_ranges = sorted(byte_ranges)
+    for (previous_start, previous_end, previous_key), (start, end, key) in zip(ordered_ranges, ordered_ranges[1:], strict=False):
+        if start < previous_end:
+            raise ChainError(
+                f"safetensors tensor payloads overlap in {path}: {previous_key} "
+                f"[{previous_start}, {previous_end}) and {key} [{start}, {end})"
+            )
     return tensors
 
 
@@ -249,10 +348,17 @@ def adapter_weight_path(directory: Path) -> Path:
 
 
 def scaling_snapshot(config: dict[str, Any]) -> dict[str, Any]:
+    rank = config.get("r")
+    alpha = config.get("lora_alpha")
+    use_rslora = bool(config.get("use_rslora", False))
+    scaling = None
+    if isinstance(rank, int | float) and rank > 0 and isinstance(alpha, int | float):
+        scaling = alpha / (rank**0.5 if use_rslora else rank)
     return {
-        "r": config.get("r"),
-        "lora_alpha": config.get("lora_alpha"),
-        "use_rslora": bool(config.get("use_rslora", False)),
+        "r": rank,
+        "lora_alpha": alpha,
+        "scaling": scaling,
+        "use_rslora": use_rslora,
         "use_dora": bool(config.get("use_dora", False)),
         "alpha_pattern": config.get("alpha_pattern") or {},
     }
@@ -338,6 +444,28 @@ def validate_tail_recipe(recipe: dict[str, Any], path: Path) -> None:
     datasets = recipe.get("dataset")
     if not isinstance(datasets, list) or len(datasets) != 1 or not all(isinstance(item, str) for item in datasets):
         raise ChainError("tail recipe must use exactly one assembled tail.jsonl dataset")
+
+
+def validate_stage3_recipe(recipe: dict[str, Any], path: Path) -> None:
+    required_true = ("use_peft", "train_on_completions_only", "train_on_last_assistant_only")
+    problems = [f"{key} must be true" for key in required_true if recipe.get(key) is not True]
+    for key in ("packing", "padding_free"):
+        if recipe.get(key) is not False:
+            problems.append(f"{key} must be false")
+    if recipe.get("loss_mode", "ce") != "ce":
+        problems.append(f"loss_mode {recipe.get('loss_mode')!r} is not ordinary ce")
+    if recipe.get("train_sampling_strategy") != "sequential":
+        problems.append("train_sampling_strategy must be sequential")
+    if recipe.get("resume_from_checkpoint"):
+        problems.append("resume_from_checkpoint must be unset: stage 3 starts a fresh optimizer")
+    datasets = recipe.get("dataset")
+    if not isinstance(datasets, list) or len(datasets) != 1 or not all(isinstance(item, str) for item in datasets):
+        problems.append("stage-3 recipe must use exactly one dataset file")
+    for key in ("per_device_train_batch_size", "gradient_accumulation_steps", "max_steps", "save_steps"):
+        if not isinstance(recipe.get(key), int) or isinstance(recipe.get(key), bool) or int(recipe[key]) < 1:
+            problems.append(f"{key} must be a positive integer")
+    if problems:
+        raise ChainError(f"stage-3 recipe is not an ordinary completion continuation at {path}: " + "; ".join(problems))
 
 
 def validate_tail_data(recipe: dict[str, Any]) -> dict[str, Any]:
@@ -525,6 +653,15 @@ def copy_adapter(source: Path, destination: Path) -> list[dict[str, object]]:
         raise ChainError(f"adapter copy lacks adapter_config.json from {source}")
     if not any(item["name"] in ADAPTER_WEIGHT_NAMES for item in copied):
         raise ChainError(f"adapter copy lacks adapter weights from {source}")
+    for item in copied:
+        copied_path = destination / str(item["name"])
+        copied_sha256 = sha256_file(copied_path)
+        if copied_sha256 != item["sha256"]:
+            raise ChainError(
+                f"copied adapter file hash mismatch for {copied_path}: "
+                f"source {item['sha256']}, copy {copied_sha256}"
+            )
+        item["destination_sha256"] = copied_sha256
     return sorted(copied, key=lambda item: str(item["name"]))
 
 
@@ -573,6 +710,54 @@ def run_checked(command: list[str], root: Path, env: dict[str, str], runner, lab
     return elapsed
 
 
+def adapter_restore_command(args: argparse.Namespace, adapter: Path, recipe: Path, output_path: Path) -> list[str]:
+    return [
+        "python",
+        "competition/initials/scripts/verify_adapter_restore.py",
+        "--adapter",
+        str(adapter),
+        "--recipe",
+        str(recipe),
+        "--fixture",
+        str(args.fixture),
+        "--atol",
+        str(args.logits_atol),
+        "--rtol",
+        str(args.logits_rtol),
+        "--output",
+        str(output_path),
+    ]
+
+
+def run_adapter_restore_check(
+    args: argparse.Namespace,
+    root: Path,
+    env: dict[str, str],
+    runner,
+    adapter: Path,
+    recipe: Path,
+    output_path: Path,
+    receipt: dict[str, object],
+    stage_key: str,
+    label: str,
+) -> None:
+    restore_command = adapter_restore_command(args, adapter, recipe, output_path)
+    elapsed = run_checked(restore_command, root, env, runner, label)
+    try:
+        restore_result = json.loads(output_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as error:
+        raise ChainError(f"{label} wrote no valid JSON result: {output_path}") from error
+    if not restore_result.get("passed"):
+        raise ChainError(f"{label} failed: {restore_result}")
+    receipt["stages"][stage_key] = {
+        "command": restore_command,
+        "seconds": elapsed,
+        "atol": args.logits_atol,
+        "rtol": args.logits_rtol,
+        "result": restore_result,
+    }
+
+
 def training_env(root: Path) -> dict[str, str]:
     env = dict(os.environ)
     env["PYTHONPATH"] = str(root) + (os.pathsep + env["PYTHONPATH"] if env.get("PYTHONPATH") else "")
@@ -581,6 +766,171 @@ def training_env(root: Path) -> dict[str, str]:
     env["INITIALS_SKIP_DATA_BUILD"] = "1"
     env["INITIALS_SKIP_COOLDOWN_BUILD"] = "1"
     return env
+
+
+def build_chain_plan(
+    args: argparse.Namespace,
+    output: Path,
+    materialized: dict[str, Path],
+    recipe_info: dict[str, object],
+    parent_recipe: dict[str, Any] | None,
+    cooldown_recipe: dict[str, Any] | None,
+    tail_recipe: dict[str, Any] | None,
+    stage3_recipe: dict[str, Any] | None,
+) -> dict[str, object]:
+    training_dir = output / "training"
+    stages: list[dict[str, object]] = []
+    data: dict[str, object] = {}
+    if parent_recipe is not None and args.parent_recipe is not None:
+        layout = data_layout(parent_recipe)
+        processed = processed_dir_for_layout(layout)
+        data["parent"] = planned_ordered_data(parent_recipe, args.parent_recipe, label="parent", require_pin=True)
+        build_command = data_build_command(layout, args.data_cache, processed)
+        stages.append(
+            {
+                "name": "parent_data_build",
+                "skipped": bool(args.skip_parent_data_build),
+                "layout": layout,
+                "command": None if args.skip_parent_data_build else build_command,
+                "output_dir": str(processed),
+            }
+        )
+        if cooldown_recipe is not None and args.parent_cooldown_recipe is not None:
+            cooldown_command = [
+                "python",
+                "-m",
+                "competition.initials.data.cooldown",
+                "--train",
+                str(processed / "train.jsonl"),
+                "--replay",
+                str(processed / "general-sd.jsonl"),
+                "--output",
+                str(processed / "cooldown-mix.jsonl"),
+                "--rows-per-class",
+                "2400",
+                "--seed",
+                "42",
+            ]
+            data["parent_cooldown"] = planned_ordered_data(
+                cooldown_recipe,
+                args.parent_cooldown_recipe,
+                label="parent cooldown",
+                require_pin=False,
+            )
+            stages.append({"name": "parent_cooldown_data_build", "command": cooldown_command})
+        train_command = ["bash", "competition/initials/scripts/train.sh", str(materialized["parent_main"])]
+        if "parent_cooldown" in materialized:
+            train_command.append(str(materialized["parent_cooldown"]))
+        parent_output = training_dir / "parent-cooldown" if "parent_cooldown" in materialized else training_dir / "parent-main"
+        stages.append({"name": "parent_training", "command": train_command, "output_dir": str(training_dir / "parent-main")})
+        parent_source: object = {
+            "rule": "newest complete checkpoint",
+            "directory": str(parent_output),
+        }
+    else:
+        parent_source = str(args.initial_adapter.resolve()) if args.initial_adapter is not None else None
+    initial_adapter = None
+    if args.initial_adapter is not None:
+        metadata = read_adapter_metadata(args.initial_adapter)
+        initial_adapter = {
+            "path": str(args.initial_adapter.resolve()),
+            "weights_file": metadata.weights_file,
+            "weights_sha256": metadata.weights_sha256,
+            "config_sha256": metadata.config_sha256,
+            "tensor_count": len(metadata.tensors),
+            "scaling": metadata.scaling,
+        }
+    stages.append(
+        {
+            "name": "parent_adapter_copy",
+            "source": parent_source,
+            "output": str(output / "parent-adapter"),
+            "verification": ["file byte hashes", "PEFT keys, shapes, dtypes and scaling"],
+        }
+    )
+    if tail_recipe is not None and args.tail_recipe is not None:
+        data["tail"] = planned_ordered_data(tail_recipe, args.tail_recipe, label="tail", require_pin=True)
+        if not args.skip_restore_check:
+            restore_output = output / "adapter-restore-check.json"
+            stages.append(
+                {
+                    "name": "parent_adapter_restore_check",
+                    "command": adapter_restore_command(
+                        args, output / "parent-adapter", materialized["tail"], restore_output
+                    ),
+                    "output": str(restore_output),
+                }
+            )
+        tail_command = [
+            "python",
+            "competition/initials/scripts/train_stage2.py",
+            str(materialized["tail"]),
+            "--initial-adapter",
+            str(output / "parent-adapter"),
+        ]
+        stages.append(
+            {
+                "name": "tail_training",
+                "command": tail_command,
+                "output_dir": str(training_dir / "tail"),
+                "initial_adapter": str(output / "parent-adapter"),
+            }
+        )
+        stages.append(
+            {
+                "name": "tail_adapter_copy",
+                "source": {"rule": "newest complete checkpoint", "directory": str(training_dir / "tail")},
+                "output": str(output / "final-adapter"),
+                "verification": ["file byte hashes", "PEFT keys, shapes, dtypes and scaling"],
+            }
+        )
+    if stage3_recipe is not None and args.stage3_recipe is not None:
+        data["stage3"] = planned_ordered_data(stage3_recipe, args.stage3_recipe, label="stage 3", require_pin=True)
+        stages.append({"name": "stage3_data_recheck", "ordered_manifest_sha256": data["stage3"]["ordered_manifest_sha256"]})
+        if not args.skip_restore_check:
+            tail_restore_output = output / "tail-adapter-restore-check.json"
+            stages.append(
+                {
+                    "name": "tail_adapter_restore_check_before_stage3",
+                    "command": adapter_restore_command(
+                        args, output / "final-adapter", materialized["stage3"], tail_restore_output
+                    ),
+                    "output": str(tail_restore_output),
+                }
+            )
+        stage3_command = [
+            "python",
+            "competition/initials/scripts/train_stage2.py",
+            str(materialized["stage3"]),
+            "--initial-adapter",
+            str(output / "final-adapter"),
+        ]
+        stages.append(
+            {
+                "name": "stage3_training",
+                "command": stage3_command,
+                "output_dir": str(training_dir / "stage3"),
+                "initial_adapter": str(output / "final-adapter"),
+            }
+        )
+        stages.append(
+            {
+                "name": "stage3_adapter_copy",
+                "source": {"rule": "newest complete checkpoint", "directory": str(training_dir / "stage3")},
+                "output": str(output / "stage3-adapter"),
+            }
+        )
+    return {
+        "schema": 1,
+        "kind": "initials-training-chain-plan",
+        "mode": args.mode,
+        "output_dir": str(output),
+        "smoke_steps": args.smoke_steps,
+        "initial_adapter": initial_adapter,
+        "stages": stages,
+        "data": data,
+        "recipes": recipe_info,
+    }
 
 
 def ensure_fresh_output(path: Path) -> None:
@@ -616,6 +966,8 @@ def validate_args(args: argparse.Namespace) -> None:
         raise ChainError("--mode tail starts from an existing parent and does not train a cooldown")
     if args.smoke_steps is not None and args.smoke_steps < 1:
         raise ChainError("--smoke-steps must be positive")
+    if args.stage3_recipe is not None and args.mode == "parent":
+        raise ChainError("--stage3-recipe requires a mode that trains the tail")
     if args.expected_parent_weight_sha256 is not None and not is_sha256(args.expected_parent_weight_sha256):
         raise ChainError("--expected-parent-weight-sha256 must be 64 lowercase hex characters")
 
@@ -665,6 +1017,7 @@ def run_chain(args: argparse.Namespace, runner=default_runner) -> dict[str, obje
         parent_recipe = load_recipe(args.parent_recipe) if args.parent_recipe else None
         cooldown_recipe = load_recipe(args.parent_cooldown_recipe) if args.parent_cooldown_recipe else None
         tail_recipe = load_recipe(args.tail_recipe) if args.tail_recipe else None
+        stage3_recipe = load_recipe(args.stage3_recipe) if args.stage3_recipe else None
         if parent_recipe is not None:
             require_model_pin(parent_recipe, "parent")
         if cooldown_recipe is not None:
@@ -672,6 +1025,9 @@ def run_chain(args: argparse.Namespace, runner=default_runner) -> dict[str, obje
         if tail_recipe is not None:
             require_model_pin(tail_recipe, "tail")
             validate_tail_recipe(tail_recipe, args.tail_recipe)
+        if stage3_recipe is not None:
+            require_model_pin(stage3_recipe, "stage 3")
+            validate_stage3_recipe(stage3_recipe, args.stage3_recipe)
         if parent_recipe is not None and tail_recipe is not None:
             validate_parent_tail_recipes(parent_recipe, tail_recipe)
         receipt["base_model"] = {"name": MODEL_NAME, "revision": MODEL_REVISION, "revision_verified": True}
@@ -693,6 +1049,11 @@ def run_chain(args: argparse.Namespace, runner=default_runner) -> dict[str, obje
             materialized["tail"] = materialize_recipe(
                 args.tail_recipe, runtime_dir, training_dir / "tail", args.smoke_steps
             )
+        if args.stage3_recipe:
+            original_recipes["stage3"] = (args.stage3_recipe, stage3_recipe or {})
+            materialized["stage3"] = materialize_recipe(
+                args.stage3_recipe, runtime_dir, training_dir / "stage3", args.smoke_steps
+            )
         for label, (source, data) in original_recipes.items():
             runtime_data = load_recipe(materialized[label])
             receipt["recipes"][label] = {
@@ -705,6 +1066,29 @@ def run_chain(args: argparse.Namespace, runner=default_runner) -> dict[str, obje
                 "smoke_steps": args.smoke_steps,
             }
 
+        if args.prepare_only:
+            plan = build_chain_plan(
+                args,
+                output,
+                materialized,
+                receipt["recipes"],
+                parent_recipe,
+                cooldown_recipe,
+                tail_recipe,
+                stage3_recipe,
+            )
+            receipt["status"] = "prepared"
+            receipt["completed_at"] = utc_now()
+            receipt["elapsed_seconds"] = time.monotonic() - started
+            receipt["verification"]["checks"].append("prepare_only_chain_plan_written")
+            receipt["verification"]["data"] = plan["data"]
+            receipt["chain_plan"] = plan
+            write_receipt(output / "chain-plan.json", plan)
+            write_receipt(output / "receipt.json", receipt)
+            print(f"chain_plan_path={output / 'chain-plan.json'}", flush=True)
+            print("chain_plan=" + json.dumps(plan, ensure_ascii=False, sort_keys=True, separators=(",", ":")), flush=True)
+            return receipt
+
         env = training_env(root)
         tail_data_initial = None
         if tail_recipe is not None:
@@ -712,6 +1096,13 @@ def run_chain(args: argparse.Namespace, runner=default_runner) -> dict[str, obje
             tail_data_initial["round10_shape"] = validate_tail_data(tail_recipe)
             receipt["verification"]["data"]["tail"] = tail_data_initial
             receipt["verification"]["checks"].append("tail_data_rows_and_sequential_layout")
+        stage3_data_initial = None
+        if stage3_recipe is not None:
+            stage3_data_initial = verify_ordered_data(
+                stage3_recipe, args.stage3_recipe, label="stage 3", require_pin=True
+            )
+            receipt["verification"]["data"]["stage3"] = stage3_data_initial
+            receipt["verification"]["checks"].append("stage3_data_ordered_manifest")
 
         parent_source: Path
         if args.mode in {"chain", "parent"}:
@@ -799,6 +1190,7 @@ def run_chain(args: argparse.Namespace, runner=default_runner) -> dict[str, obje
             )
         record_adapter(receipt, "parent", parent_source, copied, parent_metadata)
         receipt["verification"]["checks"].append("parent_adapter_copy_keys_shapes_scaling")
+        receipt["verification"]["checks"].append("parent_adapter_copy_file_hashes")
 
         if args.mode in {"chain", "tail"}:
             assert tail_recipe is not None
@@ -811,37 +1203,18 @@ def run_chain(args: argparse.Namespace, runner=default_runner) -> dict[str, obje
             validate_recipe_adapter_compatibility(tail_recipe, parent_metadata)
             receipt["verification"]["checks"].append("tail_recipe_lora_rank_scaling_targets")
             if not args.skip_restore_check:
-                restore_output = output / "adapter-restore-check.json"
-                restore_command = [
-                    "python",
-                    "competition/initials/scripts/verify_adapter_restore.py",
-                    "--adapter",
-                    str(parent_copy),
-                    "--recipe",
-                    str(materialized["tail"]),
-                    "--fixture",
-                    str(args.fixture),
-                    "--atol",
-                    str(args.logits_atol),
-                    "--rtol",
-                    str(args.logits_rtol),
-                    "--output",
-                    str(restore_output),
-                ]
-                elapsed = run_checked(restore_command, root, env, runner, "adapter restore logits check")
-                try:
-                    restore_result = json.loads(restore_output.read_text(encoding="utf-8"))
-                except (OSError, json.JSONDecodeError) as error:
-                    raise ChainError(f"adapter restore check wrote no valid JSON result: {restore_output}") from error
-                if not restore_result.get("passed"):
-                    raise ChainError(f"adapter restore logits comparison failed: {restore_result}")
-                receipt["stages"]["adapter_restore_check"] = {
-                    "command": restore_command,
-                    "seconds": elapsed,
-                    "atol": args.logits_atol,
-                    "rtol": args.logits_rtol,
-                    "result": restore_result,
-                }
+                run_adapter_restore_check(
+                    args,
+                    root,
+                    env,
+                    runner,
+                    parent_copy,
+                    materialized["tail"],
+                    output / "adapter-restore-check.json",
+                    receipt,
+                    "adapter_restore_check",
+                    "adapter restore logits check",
+                )
                 receipt["verification"]["checks"].append("restored_first_logits_match_parent")
             tail_command = [
                 "python",
@@ -867,6 +1240,60 @@ def run_chain(args: argparse.Namespace, runner=default_runner) -> dict[str, obje
             if layout_problems:
                 raise ChainError("final adapter layout differs from the parent: " + "; ".join(layout_problems))
             receipt["verification"]["checks"].append("final_adapter_keys_shapes_scaling_equal_parent")
+            receipt["verification"]["checks"].append("final_adapter_copy_file_hashes")
+
+            if stage3_recipe is not None:
+                assert args.stage3_recipe is not None
+                stage3_data_before_train = verify_ordered_data(
+                    stage3_recipe, args.stage3_recipe, label="stage 3", require_pin=True
+                )
+                assert stage3_data_initial is not None
+                if stage3_data_before_train["ordered_manifest_sha256"] != stage3_data_initial["ordered_manifest_sha256"]:
+                    raise ChainError("stage-3 data changed between the initial verification and the stage-3 stage")
+                receipt["verification"]["data"]["stage3"] = stage3_data_before_train
+                receipt["verification"]["checks"].append("stage3_data_rechecked_before_training")
+                validate_recipe_adapter_compatibility(stage3_recipe, final_metadata)
+                receipt["verification"]["checks"].append("stage3_recipe_lora_rank_scaling_targets")
+                if not args.skip_restore_check:
+                    run_adapter_restore_check(
+                        args,
+                        root,
+                        env,
+                        runner,
+                        final_copy,
+                        materialized["stage3"],
+                        output / "tail-adapter-restore-check.json",
+                        receipt,
+                        "tail_adapter_restore_check",
+                        "tail adapter restore logits check before stage 3",
+                    )
+                    receipt["verification"]["checks"].append("restored_tail_logits_match_before_stage3")
+                stage3_command = [
+                    "python",
+                    "competition/initials/scripts/train_stage2.py",
+                    str(materialized["stage3"]),
+                    "--initial-adapter",
+                    str(final_copy),
+                ]
+                elapsed = run_checked(stage3_command, root, env, runner, "stage-3 training")
+                stage3_checkpoint = newest_complete_adapter(training_dir / "stage3")
+                receipt["stages"]["stage3_training"] = {
+                    "command": stage3_command,
+                    "seconds": elapsed,
+                    "checkpoint": str(stage3_checkpoint),
+                    "step_count": read_step_count(stage3_checkpoint),
+                    "output_dir": str(training_dir / "stage3"),
+                }
+                stage3_copy = output / "stage3-adapter"
+                stage3_files = copy_adapter(stage3_checkpoint, stage3_copy)
+                stage3_metadata = read_adapter_metadata(stage3_copy)
+                record_adapter(receipt, "stage3", stage3_checkpoint, stage3_files, stage3_metadata)
+                stage3_layout_problems = compare_adapter_metadata(final_metadata, stage3_metadata)
+                if stage3_layout_problems:
+                    raise ChainError("stage-3 adapter layout differs from the tail: " + "; ".join(stage3_layout_problems))
+                if stage3_metadata.config != final_metadata.config:
+                    raise ChainError("stage-3 adapter config differs from the reproduced tail adapter config")
+                receipt["verification"]["checks"].append("stage3_adapter_config_and_layout_equal_tail")
 
         receipt["status"] = "success"
         receipt["completed_at"] = utc_now()
@@ -890,12 +1317,18 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--parent-cooldown-recipe", type=Path)
     parser.add_argument("--parent-had-cooldown", action="store_true")
     parser.add_argument("--tail-recipe", type=Path)
+    parser.add_argument("--stage3-recipe", type=Path)
     parser.add_argument("--initial-adapter", type=Path)
     parser.add_argument("--output-dir", type=Path, required=True)
     parser.add_argument("--expected-commit")
     parser.add_argument("--expected-parent-weight-sha256")
     parser.add_argument("--allow-dirty", action="store_true")
     parser.add_argument("--skip-restore-check", action="store_true")
+    parser.add_argument(
+        "--prepare-only",
+        action="store_true",
+        help="write and print the exact chain plan without running data builds, restore checks or training",
+    )
     parser.add_argument(
         "--skip-parent-data-build",
         action="store_true",
