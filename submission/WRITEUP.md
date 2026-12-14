@@ -207,7 +207,7 @@ The zero counts are not a proof for every future input. They are measured eviden
 - Training with letter-breaking tokens masked out of the probability distribution was cut during design review before any training run. The concern was that masking removes the normalization pressure that keeps raw samples letter-valid. The tested alternative used sample failures to choose a gold-word training weight and missed its registered ship gate.
 - A standalone one-word editor path was dropped before training. The miss anatomy was tested directly through token weighting instead, so no editor result is claimed.
 - Pinning earlier same-speaker phrases produced zero exact repeats in 3,024 validation rows and only three partial-match rows. The phrase shelf remains an interface feature.
-- The offline laptop path is not measured. A 6-bit export exists, but there is no laptop accuracy or latency measurement on the shipped adapter.
+- The offline laptop path is not measured: there is no laptop accuracy or latency measurement on the shipped adapter.
 - The sealed fresh evaluation is one set of 172 turns written by one person. All four registered comparisons passed, but the intervals are 8 to 16 points wide, and one writer cannot represent the people who use augmentative communication.
 - No people who use augmentative communication participated in these measurements. The motor-action results are simulations and need interface and user validation.
 
@@ -252,7 +252,7 @@ The rerun finished at 06:21 IST, six minutes after the planned cutoff for starti
 
 ### Offline laptop test
 
-Not measured. We produced a 6-bit llama.cpp file of the base model with this adapter merged (Q6_K GGUF, 3,840,483,648 bytes, SHA-256 `6b492cf4ce60837dc4dfc098384f7d6556b54dcda037163c2f86f2645f985b94`). NVIDIA describes the base model as 5 billion total and 2 billion effective parameters. We did not run the registered network-off test on an idle 16 GB laptop, so laptop accuracy, memory use and latency remain unmeasured, and no offline claim is made.
+Not measured. We did not run the registered network-off test on an idle 16 GB laptop, so laptop accuracy, memory use and latency are unmeasured, and no offline claim is made.
 
 ## 9. Modal showcase
 

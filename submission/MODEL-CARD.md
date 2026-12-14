@@ -234,7 +234,7 @@ The rerun finished at 06:21 IST, six minutes after the planned cutoff for starti
 
 ### Offline laptop test
 
-Not measured. We produced a 6-bit llama.cpp file of the base model with this adapter merged (Q6_K GGUF, 3,840,483,648 bytes, SHA-256 `6b492cf4ce60837dc4dfc098384f7d6556b54dcda037163c2f86f2645f985b94`). NVIDIA describes the base model as 5 billion total and 2 billion effective parameters. We did not run the registered network-off test on an idle 16 GB laptop, so laptop accuracy, memory use and latency remain unmeasured, and no offline claim is made.
+Not measured. We did not run the registered network-off test on an idle 16 GB laptop, so laptop accuracy, memory use and latency are unmeasured, and no offline claim is made.
 
 ## Limitations
 
