@@ -2,7 +2,7 @@
 
 Team lead: @HetanshWaghela
 
-A laptop-sized 2B model recovers the intended sentence in three suggestions 59.15% of the time, where even perfect selection from the valid 128-guess pool of the four-shot base model could recover only 8.27%. The same frozen comparison shows that post-training raises raw letter-valid generation from 9.62% to 74.68% before ranking.
+After post-training, Nemotron 3.5 Bolt E2B recovers the intended sentence in three suggestions 59.15% of the time on the frozen panels, where even perfect selection from the valid 128-guess pool of the four-shot base model could recover only 8.27%. The same frozen comparison shows that post-training raises raw letter-valid generation from 9.62% to 74.68% before ranking.
 
 | Measurement | Plain base | Four-shot base | Shipped adapter |
 |---|---:|---:|---:|
@@ -10,6 +10,8 @@ A laptop-sized 2B model recovers the intended sentence in three suggestions 59.1
 | Intended sentence anywhere in the valid 128-sample pool | 0.78% | 8.27% | 68.14% |
 | Exact@3 | 0.78% | 7.71% | 59.15% |
 | Exact@3 on unseen, non-near-duplicate wording | 0.16% | 2.51% | 44.23% |
+
+On 172 new conversational turns that were written and sealed before any model saw them and then evaluated once, the adapter put the intended sentence in its top three suggestions 42.05% of the time, against 1.36% for the four-shot base model. Its single first sample, at 11.05%, also beat the base model credited with any of its 128 samples, with or without letter constraints, and all four registered comparisons passed (Section 8).
 
 This entry post-trains `nvidia/NVIDIA-Nemotron-3.5-Bolt-E2B-BF16`, revision `a72c56a64fbff24246ca8ffb44e7e445c1d08631`, for first-letter sentence expansion in augmentative and alternative communication (AAC). The input is the conversation plus the first letter of each intended word. With constrained decoding, the output is a small ranked set of complete sentences that obey those letters. The shipped artifact is a LoRA adapter; constrained decoding is part of the evaluation stack around it.
 
@@ -205,23 +207,52 @@ The zero counts are not a proof for every future input. They are measured eviden
 - Training with letter-breaking tokens masked out of the probability distribution was cut during design review before any training run. The concern was that masking removes the normalization pressure that keeps raw samples letter-valid. The tested alternative trained against actual letter-breaking draws and missed its registered ship gate.
 - A standalone one-word editor path was dropped before training. The miss anatomy was tested directly through token weighting instead, so no editor result is claimed.
 - Pinning earlier same-speaker phrases produced zero exact repeats in 3,024 validation rows and only three partial-match rows. The phrase shelf remains an interface feature.
-- The offline laptop path is still pending. Export work exists, but there is no final batch-one latency measurement on the shipped adapter.
-- The sealed fresh-item evaluation is still pending. Because short generic exact overlaps remain in first-stage training data, the frozen comparison is not sufficient evidence of fresh-item generalization.
+- The offline laptop path is not measured. A 6-bit export exists, but there is no laptop accuracy or latency measurement on the shipped adapter.
+- The sealed fresh evaluation is one set of 172 turns written by one person. All four registered comparisons passed, but the intervals are 8 to 16 points wide, and one writer cannot represent the people who use augmentative communication.
 - No people who use augmentative communication participated in these measurements. The motor-action results are simulations and need interface and user validation.
 
-## 8. Pending measurements
+## 8. Fresh evaluation, reproduction and laptop status
 
 ### Fresh held-out evaluation
 
-PENDING-RESULT: fresh-held-out-evaluation
+The frozen panels were used during development, so they cannot show how the adapter does on sentences nobody tuned against. Before any model saw them, the entrant wrote 172 new conversational turns and sealed them under a SHA-256 commitment (`4bb677eb542013e0f0022f96a81d50eec08f293efd3960b17c10174e840c16d5`). The comparisons, the analysis code and the decision rule were fixed in advance. The set holds 100 stand-alone turns and 36 pairs of turns that share the same typed initials but need different sentences, so only the conversation history tells the two apart. The evaluation ran exactly once, on one H100, with the frozen-panel decoding settings: 128 draws, temperature 1.0, top-p 1.0, thinking disabled, seeds 42, 17 and 73. Before anyone read a number, every output file was checked byte for byte against hashes taken on the run's storage volume and against the hashes the generating process printed, and the record that the single permitted attempt had been used was confirmed.
+
+Rates below are means over the three seeds (172 turns each, 516 turn-seed cells per system).
+
+| System | Intended sentence in the top 3 suggestions | First raw sample is the intended sentence | Intended sentence anywhere in 128 samples |
+|---|---:|---:|---:|
+| Adapter, checkpoint 1,024, plain prompt | 42.05% | 11.05% | 49.81% |
+| Base model, four examples in the prompt | 1.36% | 0.00% | 1.36% |
+| Base model, four examples, output constrained to the typed initials | 0.78% | 0.19% | 4.65% |
+
+The four registered comparisons were tested in a fixed order, each counting only if every earlier one passed. Intervals are 95% percentile intervals from 10,000 bootstrap resamples of the 136 clusters (each stand-alone turn or pair is one cluster), with the same resample applied to every system and seed.
+
+| Step | Comparison | Difference, points | 95% interval |
+|---|---|---:|---:|
+| S1 | Adapter top 3 minus four-example base top 3 | +40.70 | [32.91, 48.53] |
+| S2 | Adapter first raw sample minus four-example base, intended sentence anywhere in 128 samples | +9.69 | [5.59, 14.17] |
+| S3 | Adapter top 3 minus constrained base top 3 | +41.28 | [33.14, 49.29] |
+| S4 | Adapter first raw sample minus constrained base, intended sentence anywhere in 128 samples | +6.40 | [2.28, 10.56] |
+
+All four pass. S2 and S4 are the strict checks: the adapter gets one unfiltered, unranked sample, while the base model is credited whenever the intended sentence appears anywhere among its 128 samples, the ceiling a perfect reranker could reach. Every seed is positive on all four comparisons, and all four still pass on the 100 stand-alone turns alone (S4 there is +6.00 points, 95% interval [2.00, 10.33]).
+
+The fresh top-3 rate, 42.05%, is lower than the frozen-panel mean of 59.15%. Stand-alone fresh turns score 31.67% and paired turns 56.48%. On the 168 fresh turns whose wording does not overlap training text the rate is 41.87%, close to the 44.23% the frozen panels give on unseen, non-near-duplicate wording.
+
+A separate diagnostic on the 36 pairs scores both intended sentences under each conversation history instead of generating. Swapping the history moves the adapter's preference to the correct sentence in 50 of 72 cases, against 30 of 72 for the four-example base model. This shows the adapter uses the conversation, but it is a scoring diagnostic, not a generation result.
+
+Limits: one person wrote all 172 turns, so phrasing and topics reflect one writer; the intervals are 8 to 16 points wide; the all-turns rate keeps four natural short replies whose text also occurs in training; and no people who use augmentative communication took part. The fresh sentences stay private. The evidence repository's `fresh/` folder holds the aggregates, per-turn hit flags under hashed identifiers, the panel summaries without text, the grid receipt, the file hashes and the pre-read verification log.
 
 ### From-scratch reproduction
 
-PENDING-RESULT: from-scratch-reproduction
+The published training command, `bash submission/reproduce.sh`, was rerun from a clean checkout on one Modal H100, downloading the public dataset at its pinned revision. The checkout's training script and recipes are byte-identical to this branch's. The rerun finished in 14,265 billed seconds, about 238 minutes: 131 seconds of data preparation, 13,068 seconds of first-stage training and 1,056 seconds of repair training. An audit of its receipts passed: the dataset revision, base-model revision, the hashes of both training files, the 13,252 and 1,024 optimizer-step counts, the adapter restore check and the adapter configuration hash all match the shipped run.
+
+The weights are not bit-identical. The reproduced adapter has SHA-256 `9685d9eb93f922978dc21dfeaf5d5c71b294b646463e94a53c8ab41c6ac03fc4`; the shipped adapter has `7e8c17b0174984f89546de06d92321bf6c29f2ef606317065b1d6a0250cd8560`. The recipes fix seed 42 and data seed 42 but do not switch on deterministic GPU kernels, so BF16 training is not bit-for-bit repeatable, and small differences grow over 14,276 optimizer steps. Across the 205 adapted weight matrices, the two weight updates have a median cosine similarity of 0.924, and their difference is 36% of the shipped update's norm.
+
+PENDING-RESULT: reproduced-adapter-behavior
 
 ### Offline laptop test
 
-PENDING-RESULT: offline-laptop-test
+Not measured. The shipped adapter has been merged into the base model and exported to a 6-bit llama.cpp file (Q6_K GGUF, 3,840,483,648 bytes, SHA-256 `6b492cf4ce60837dc4dfc098384f7d6556b54dcda037163c2f86f2645f985b94`). The registered laptop test requires the network to be switched off and a 16 GB laptop with no other heavy work, and that condition was not available before the deadline. No laptop accuracy, latency or offline claim is made.
 
 ## 9. Modal showcase
 
@@ -245,6 +276,9 @@ Modal ran every GPU stage of the shipped chain on H100 capacity. The run log rec
 | Sampling capability check | 616 | about $0.75 | Confirmed prompt memory under the fast decoder |
 | Full-panel escalation check | 1,494 | about $1.80 | Measured sample-first escalation on the shipped adapter |
 | Paired decoder check | 593 | about $0.71 | The pre-registered +1.0-point switch rule failed, so exact-search escalation did not replace 128-sample filtering |
+| Cue-position mechanism study | 899 | about $1.07 | Preregistered; completed inside its amended launch window with no phase cut |
+| Sealed fresh evaluation, one permitted attempt | 2,150 | about $2.56 | 75-minute cap; the single attempt was recorded before generation and checked before any number was read |
+| From-scratch rerun of the training command | 14,265 | about $17.00 | 300-minute cap; completed with every receipt check passing |
 
 The shipped training chain itself billed 11,555 Modal seconds: 10,603 for the first stage and 952 for the repair stage. The frozen adapter evaluation grid billed 4,023 seconds and the base comparison 4,375 seconds.
 

@@ -22,6 +22,8 @@ The First Lost Word experiment missed its pre-registered ship gate, so it is not
 
 The headline metric is exact words@3 equal-weighted across the six frozen panels. The three-seed means are 0.78 percent for the plain base model, 7.71 percent for the four-shot base model and 59.15 percent for the measured adapter. The four-shot comparison is the stronger reference because it uses examples in the prompt; both baseline rows and every panel and seed point are in the manifest.
 
+On a sealed fresh set of 172 new turns, evaluated once, exact words@3 is 42.05 percent for the adapter, 1.36 percent for the four-shot base and 0.78 percent for the letter-constrained four-shot base. The adapter's first raw sample, 11.05 percent, is above the share of turns where the intended sentence appears anywhere in the base model's 128 samples: 1.36 percent for the four-shot base and 4.65 percent for the constrained base. All four registered comparisons passed.
+
 The measurement conditions are seeds 42, 17 and 73; 128 draws; temperature 1.0; top-p 1.0; filter decoding; sequence-probability ranking; plain prompts for the plain base and adapter; a four-example prompt for the four-shot base; thinking disabled.
 
 ## How to reproduce
@@ -30,7 +32,7 @@ The measurement conditions are seeds 42, 17 and 73; 128 draws; temperature 1.0; 
 bash submission/reproduce.sh
 ```
 
-The command trains on one H100. It downloads the complete public dataset through `submission/reproduce.sh` at the immutable revision recorded there after publication. The manifest leaves the run-time field empty because no clean chained re-run has been measured.
+The command trains on one H100. It downloads the complete public dataset through `submission/reproduce.sh` at the immutable revision recorded there after publication. A from-scratch rerun on one H100 took 238 minutes and passed every receipt check; its weights are not bit-identical to the shipped adapter, as the writeup explains.
 
 The evaluation command is:
 
@@ -47,7 +49,7 @@ Use seeds 42, 17 and 73. Passing the base model identifier evaluates the plain b
 
 ## Limits
 
-The adapter is a research text-prediction component, not a complete communication aid and not a medical device. It needs a constrained decoder to guarantee that suggestions fit the typed letters. Exact search costs about 1 to 8 seconds per sentence on one H100 and is not the default interactive path. The sealed fresh-item evaluation has not been run. Short formulaic exact overlaps remain in the first-stage training data after decontamination, so the frozen comparison is not enough evidence of fresh-item generalization. The offline laptop path is not measured on this adapter. No people who use augmentative communication participated in these measurements.
+The adapter is a research text-prediction component, not a complete communication aid and not a medical device. It needs a constrained decoder to guarantee that suggestions fit the typed letters. Exact search costs about 1 to 8 seconds per sentence on one H100 and is not the default interactive path. The sealed fresh set is 172 turns written by one person. Short formulaic exact overlaps remain in the first-stage training data after decontamination, so the frozen comparison is not enough evidence of fresh-item generalization. The offline laptop path is not measured on this adapter. No people who use augmentative communication participated in these measurements.
 
 ## Acknowledgment
 

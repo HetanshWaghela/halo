@@ -2,25 +2,54 @@
 
 ## Status
 
-This reproduction plan covers one artifact, checkpoint 1,024 from the instruction-repair stage. The data preparation path has been checked on CPU with the exact staged input bytes. The full one-H100 first-stage plus repair-stage training chain is still being re-run from a clean public checkout.
+This reproduction plan covers one artifact, checkpoint 1,024 from the instruction-repair stage. The data preparation path has been checked on CPU with the exact staged input bytes. The full one-H100 first-stage plus repair-stage training chain was rerun from a clean checkout; the result is below.
 
 The complete training dataset is staged locally, including the 200,000-row first-stage `train.jsonl`. The immutable public dataset revision remains the explicit publication substitution value `__PUBLIC_DATASET_REVISION__` in this branch until `submission/pin_publication.sh` fills it.
 
 The First Lost Word experiment missed its pre-registered ship gate, and the two later training candidates failed confirmation, so checkpoint 1,024 remains the measured artifact. Its identity and hashes are centralized in `submission/final-artifact.conf`.
 
-## Pending measurements
+## Fresh evaluation, reproduction and laptop status
 
 ### Fresh held-out evaluation
 
-PENDING-RESULT: fresh-held-out-evaluation
+The frozen panels were used during development, so they cannot show how the adapter does on sentences nobody tuned against. Before any model saw them, the entrant wrote 172 new conversational turns and sealed them under a SHA-256 commitment (`4bb677eb542013e0f0022f96a81d50eec08f293efd3960b17c10174e840c16d5`). The comparisons, the analysis code and the decision rule were fixed in advance. The set holds 100 stand-alone turns and 36 pairs of turns that share the same typed initials but need different sentences, so only the conversation history tells the two apart. The evaluation ran exactly once, on one H100, with the frozen-panel decoding settings: 128 draws, temperature 1.0, top-p 1.0, thinking disabled, seeds 42, 17 and 73. Before anyone read a number, every output file was checked byte for byte against hashes taken on the run's storage volume and against the hashes the generating process printed, and the record that the single permitted attempt had been used was confirmed.
+
+Rates below are means over the three seeds (172 turns each, 516 turn-seed cells per system).
+
+| System | Intended sentence in the top 3 suggestions | First raw sample is the intended sentence | Intended sentence anywhere in 128 samples |
+|---|---:|---:|---:|
+| Adapter, checkpoint 1,024, plain prompt | 42.05% | 11.05% | 49.81% |
+| Base model, four examples in the prompt | 1.36% | 0.00% | 1.36% |
+| Base model, four examples, output constrained to the typed initials | 0.78% | 0.19% | 4.65% |
+
+The four registered comparisons were tested in a fixed order, each counting only if every earlier one passed. Intervals are 95% percentile intervals from 10,000 bootstrap resamples of the 136 clusters (each stand-alone turn or pair is one cluster), with the same resample applied to every system and seed.
+
+| Step | Comparison | Difference, points | 95% interval |
+|---|---|---:|---:|
+| S1 | Adapter top 3 minus four-example base top 3 | +40.70 | [32.91, 48.53] |
+| S2 | Adapter first raw sample minus four-example base, intended sentence anywhere in 128 samples | +9.69 | [5.59, 14.17] |
+| S3 | Adapter top 3 minus constrained base top 3 | +41.28 | [33.14, 49.29] |
+| S4 | Adapter first raw sample minus constrained base, intended sentence anywhere in 128 samples | +6.40 | [2.28, 10.56] |
+
+All four pass. S2 and S4 are the strict checks: the adapter gets one unfiltered, unranked sample, while the base model is credited whenever the intended sentence appears anywhere among its 128 samples, the ceiling a perfect reranker could reach. Every seed is positive on all four comparisons, and all four still pass on the 100 stand-alone turns alone (S4 there is +6.00 points, 95% interval [2.00, 10.33]).
+
+The fresh top-3 rate, 42.05%, is lower than the frozen-panel mean of 59.15%. Stand-alone fresh turns score 31.67% and paired turns 56.48%. On the 168 fresh turns whose wording does not overlap training text the rate is 41.87%, close to the 44.23% the frozen panels give on unseen, non-near-duplicate wording.
+
+A separate diagnostic on the 36 pairs scores both intended sentences under each conversation history instead of generating. Swapping the history moves the adapter's preference to the correct sentence in 50 of 72 cases, against 30 of 72 for the four-example base model. This shows the adapter uses the conversation, but it is a scoring diagnostic, not a generation result.
+
+Limits: one person wrote all 172 turns, so phrasing and topics reflect one writer; the intervals are 8 to 16 points wide; the all-turns rate keeps four natural short replies whose text also occurs in training; and no people who use augmentative communication took part. The fresh sentences stay private. The evidence repository's `fresh/` folder holds the aggregates, per-turn hit flags under hashed identifiers, the panel summaries without text, the grid receipt, the file hashes and the pre-read verification log.
 
 ### From-scratch reproduction
 
-PENDING-RESULT: from-scratch-reproduction
+The published training command, `bash submission/reproduce.sh`, was rerun from a clean checkout on one Modal H100, downloading the public dataset at its pinned revision. The checkout's training script and recipes are byte-identical to this branch's. The rerun finished in 14,265 billed seconds, about 238 minutes: 131 seconds of data preparation, 13,068 seconds of first-stage training and 1,056 seconds of repair training. An audit of its receipts passed: the dataset revision, base-model revision, the hashes of both training files, the 13,252 and 1,024 optimizer-step counts, the adapter restore check and the adapter configuration hash all match the shipped run.
+
+The weights are not bit-identical. The reproduced adapter has SHA-256 `9685d9eb93f922978dc21dfeaf5d5c71b294b646463e94a53c8ab41c6ac03fc4`; the shipped adapter has `7e8c17b0174984f89546de06d92321bf6c29f2ef606317065b1d6a0250cd8560`. The recipes fix seed 42 and data seed 42 but do not switch on deterministic GPU kernels, so BF16 training is not bit-for-bit repeatable, and small differences grow over 14,276 optimizer steps. Across the 205 adapted weight matrices, the two weight updates have a median cosine similarity of 0.924, and their difference is 36% of the shipped update's norm.
+
+PENDING-RESULT: reproduced-adapter-behavior
 
 ### Offline laptop test
 
-PENDING-RESULT: offline-laptop-test
+Not measured. The shipped adapter has been merged into the base model and exported to a 6-bit llama.cpp file (Q6_K GGUF, 3,840,483,648 bytes, SHA-256 `6b492cf4ce60837dc4dfc098384f7d6556b54dcda037163c2f86f2645f985b94`). The registered laptop test requires the network to be switched off and a 16 GB laptop with no other heavy work, and that condition was not available before the deadline. No laptop accuracy, latency or offline claim is made.
 
 ## One command
 
@@ -182,7 +211,7 @@ A separate saved-pool replay diagnostic measured extra-letter value without runn
 
 On 100 synthetic name rows, exact@3 rose from 7 percent without memory text to 54 percent with user-provided memory text under the 32-draw constrained sampled decoder. On 50 control rows that need no remembered name, top-three success went from 26 to 29 when memory was added: 4 controls gained and 1 lost its correct answer (row tm2d-000008-t05-clean), so memory can displace a correct guess. With at most two correction searches, final success was 44 of 50 augmentative and alternative communication (AAC) dialogue rows after a 36-of-50 first screen and 40 of 50 development rows after a 22-of-50 first screen. The measured correction runs had zero regressions, zero locked-word violations and zero typed-letter violations. The correction user is simulated.
 
-The sealed fresh-item evaluation of the final artifact is still pending. Do not train on or select against the sealed fresh-item set.
+The sealed fresh evaluation of the final artifact ran once; its result is at the top of this file. The fresh sentences stay private and must not be used for training or selection.
 
 ## Additional measured training-candidate results
 
