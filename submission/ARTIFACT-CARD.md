@@ -33,4 +33,4 @@ Every JSON file is UTF-8 encoded. The upload commit is the immutable revision fo
 
 ## Limitations
 
-These artifacts do not replace the model or dataset cards. They do not include model weights, private Modal volume paths, access tokens or unredacted session logs.
+These artifacts do not replace the model or dataset cards. Apart from the reproduced LoRA adapter in `reproduction/` (48 MB, adapter weights only), they include no model weights, no access tokens and no unredacted session logs.

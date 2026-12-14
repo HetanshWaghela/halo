@@ -16,7 +16,7 @@ This submission post-trains Nemotron 3.5 Bolt E2B for first-letter sentence expa
 
 The measured artifact is checkpoint 1,024 from the instruction-repair stage. A rank-16 LoRA adapter first trains on 200,000 first-letter rows and 12,030 replay rows, then continues for 1,024 optimizer steps on 16,384 typing and replay rows. The first stage improved typing but regressed instruction following. The repair stage reduced that regression while retaining the typing behavior.
 
-The First Lost Word experiment missed its pre-registered ship gate, so it is not part of the shipped artifact. The artifact identity and hashes are centralized in `submission/final-artifact.conf` in case the approved overnight hill climb replaces this checkpoint with a newly measured winner.
+The First Lost Word experiment missed its pre-registered ship gate, so it is not part of the shipped artifact. The artifact identity and hashes are centralized in `submission/final-artifact.conf`.
 
 ## Result
 
