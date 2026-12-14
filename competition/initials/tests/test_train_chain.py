@@ -551,12 +551,29 @@ class TrainChainTest(unittest.TestCase):
             with patched_code(), self.assertRaisesRegex(ChainError, "not fresh"):
                 run_chain(args, runner=FakeRunner())
 
-    def test_checkout_without_git_metadata_uses_the_launcher_commit(self):
+    def test_checkout_without_git_metadata_records_the_launcher_commit_as_unverified(self):
         with temporary_directory() as directory:
             result = verify_code_checkout(Path(directory), "d" * 40, allow_dirty=False)
             self.assertEqual("d" * 40, result["commit"])
-            self.assertTrue(result["commit_verified"])
+            self.assertFalse(result["commit_verified"])
+            self.assertIsNone(result["clean"])
+            self.assertEqual("launcher", result["commit_source"])
             with self.assertRaisesRegex(ChainError, "no --expected-commit"):
+                verify_code_checkout(Path(directory), None, allow_dirty=False)
+
+    def test_checkout_without_git_metadata_can_use_the_launcher_commit_environment(self):
+        with temporary_directory() as directory:
+            with patch.dict("os.environ", {"INITIALS_EXPECTED_COMMIT": "e" * 40}):
+                result = verify_code_checkout(Path(directory), None, allow_dirty=False)
+            self.assertEqual("e" * 40, result["commit"])
+            self.assertFalse(result["commit_verified"])
+            self.assertIsNone(result["clean"])
+            self.assertEqual("launcher", result["commit_source"])
+            self.assertEqual("absent; commit supplied by the launcher but not independently verified", result["git_metadata"])
+            with (
+                patch.dict("os.environ", {"INITIALS_EXPECTED_COMMIT": "main"}),
+                self.assertRaisesRegex(ChainError, "40 lowercase hex"),
+            ):
                 verify_code_checkout(Path(directory), None, allow_dirty=False)
 
     def test_v3_ordered_manifest_pin_matches_its_recipe_order(self):

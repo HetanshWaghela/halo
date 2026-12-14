@@ -64,6 +64,7 @@ from competition.initials.evaluation.run import load_rows  # noqa: E402
 from competition.initials.evaluation.server import free_port  # noqa: E402
 from competition.initials.scripts import pick_checkpoint  # noqa: E402
 from competition.initials.scripts.beam_eval import base_scores  # noqa: E402
+from competition.initials.scripts.modal_detached import wait_for_detached_call  # noqa: E402
 from competition.initials.scripts.score_authorship import score_file  # noqa: E402
 
 IMAGE_TAG = "public.ecr.aws/whitecircle/halo:vllm-0.32.0-1.3.0"
@@ -3350,22 +3351,42 @@ def write_fresh_smoke_only_outputs(
 FROZEN_PUBLIC_VARIANTS = ("plain", "instructed")
 
 
-def frozen_public_invocations() -> list[tuple[str, int]]:
-    return [(variant, seed) for variant in FROZEN_PUBLIC_VARIANTS for seed in REPEAT_SEEDS]
+def frozen_public_served_model(model_or_adapter: str) -> str:
+    return BASE_MODEL if model_or_adapter == BASE_MODEL else "initials"
 
 
-def eval_public_command(variant: str, seed: int) -> list[str]:
+def frozen_public_invocations(model_or_adapter: str = BASE_MODEL) -> list[tuple[str, int]]:
+    variants = FROZEN_PUBLIC_VARIANTS if model_or_adapter == BASE_MODEL else ("plain",)
+    return [(variant, seed) for variant in variants for seed in REPEAT_SEEDS]
+
+
+def eval_public_command(variant: str, seed: int, model_or_adapter: str = BASE_MODEL) -> list[str]:
     if variant not in FROZEN_PUBLIC_VARIANTS:
         raise ValueError(f"unknown frozen public prompt variant {variant!r}")
-    command = ["bash", "submission/eval_public.sh", BASE_MODEL, str(seed)]
+    if model_or_adapter != BASE_MODEL and variant != "plain":
+        raise ValueError("an adapter frozen public evaluation uses the plain prompt variant")
+    command = ["bash", "submission/eval_public.sh", model_or_adapter, str(seed)]
     if variant != "plain":
         command.append(variant)
     return command
 
 
-def frozen_public_work_dir(output_root: Path, variant: str, seed: int) -> Path:
-    model_slug = BASE_MODEL.replace("/", "-")
+def frozen_public_work_dir(
+    output_root: Path, variant: str, seed: int, model_or_adapter: str = BASE_MODEL
+) -> Path:
+    model_slug = frozen_public_served_model(model_or_adapter).replace("/", "-")
     return output_root / "evaluations" / f"frozen-{variant}-{model_slug}-seed-{seed}"
+
+
+def frozen_public_adapter_path(value: str) -> Path:
+    path = volume_path(value)
+    if not path.is_dir():
+        raise FileNotFoundError(f"frozen public adapter directory does not exist: {path}")
+    if not (path / "adapter_config.json").is_file():
+        raise FileNotFoundError(f"frozen public adapter is missing adapter_config.json: {path}")
+    if not any((path / name).is_file() for name in ("adapter_model.safetensors", "adapter_model.bin")):
+        raise FileNotFoundError(f"frozen public adapter is missing adapter weights: {path}")
+    return path
 
 
 def frozen_public_stopped(
@@ -3402,6 +3423,7 @@ def write_frozen_public_outputs(
     hard_cap_minutes: float,
     stopped: dict[str, Any] | None = None,
     failure: str | None = None,
+    model_or_adapter: str = BASE_MODEL,
 ) -> dict[str, Any]:
     billed = math.ceil(time.time() - start)
     document: dict[str, Any] = {
@@ -3410,10 +3432,11 @@ def write_frozen_public_outputs(
         "run_name": run_name,
         "commit": commit,
         "image_digest": digest,
-        "model": BASE_MODEL,
+        "model": model_or_adapter,
+        "served_model": frozen_public_served_model(model_or_adapter),
         "base_revision": BASE_REVISION,
         "seeds": list(REPEAT_SEEDS),
-        "prompt_variants": list(FROZEN_PUBLIC_VARIANTS),
+        "prompt_variants": list(FROZEN_PUBLIC_VARIANTS if model_or_adapter == BASE_MODEL else ("plain",)),
         "invocations": records,
         "stage_times": stage_times,
         "hard_cap_minutes": float(hard_cap_minutes),
@@ -3829,7 +3852,9 @@ def evaluate_fresh_smoke_only(
 
 
 @app.function(image=image, gpu="H100", volumes={"/mnt/halo": volume}, timeout=MODAL_TIMEOUT_MARGIN_SECONDS)
-def evaluate_frozen_public(run_name: str, commit: str, digest: str, hard_cap_minutes: float = 0.0) -> dict[str, Any]:
+def evaluate_frozen_public(
+    run_name: str, commit: str, digest: str, hard_cap_minutes: float = 0.0, adapter: str = ""
+) -> dict[str, Any]:
     start = time.time()
     monotonic_start = time.monotonic()
     hard_cap_seconds = required_hard_cap_seconds(hard_cap_minutes, "frozen-public evaluation")
@@ -3842,6 +3867,9 @@ def evaluate_frozen_public(run_name: str, commit: str, digest: str, hard_cap_min
     print(f"commit={commit}", flush=True)
     print(f"serve_image_digest={digest}", flush=True)
     print(f"results={output_root} hard_cap_minutes={hard_cap_minutes}", flush=True)
+    adapter_path = frozen_public_adapter_path(adapter) if adapter else None
+    model_or_adapter = str(adapter_path) if adapter_path is not None else BASE_MODEL
+    served_model = frozen_public_served_model(model_or_adapter)
     records: list[dict[str, Any]] = []
     stage_times: dict[str, float] = {}
     stopped = None
@@ -3849,16 +3877,20 @@ def evaluate_frozen_public(run_name: str, commit: str, digest: str, hard_cap_min
     try:
         try:
             server_start = time.monotonic()
-            with vllm_server([], output_root / "vllm.server.log", deadline=deadline) as endpoint:
+            server_adapters = [] if adapter_path is None else [("initials", adapter_path)]
+            server_rank = adapter_rank(adapter_path) if adapter_path is not None else 64
+            with vllm_server(
+                server_adapters, output_root / "vllm.server.log", max_lora_rank=server_rank, deadline=deadline
+            ) as endpoint:
                 stage_times["vllm_ready"] = print_timing("vllm-ready", server_start)
-                for variant, seed in frozen_public_invocations():
+                for variant, seed in frozen_public_invocations(model_or_adapter):
                     label = f"{variant}-seed-{seed}"
                     reject_evaluation_deadline_passed(deadline, f"frozen public evaluation {label}")
-                    work_dir = frozen_public_work_dir(output_root, variant, seed)
+                    work_dir = frozen_public_work_dir(output_root, variant, seed, model_or_adapter)
                     log_path = output_root / f"{label}.log"
                     if work_dir.exists() or log_path.exists():
                         raise RuntimeError(f"frozen public output already exists for {label}: {work_dir}")
-                    command = eval_public_command(variant, seed)
+                    command = eval_public_command(variant, seed, model_or_adapter)
                     env = subprocess_env()
                     env.update(
                         {
@@ -3888,7 +3920,7 @@ def evaluate_frozen_public(run_name: str, commit: str, digest: str, hard_cap_min
                         )
                     if aggregate.get("panel_suite") != "frozen":
                         raise RuntimeError(f"{label} aggregate panel suite mismatch: {aggregate.get('panel_suite')}")
-                    if aggregate.get("model_arg") != BASE_MODEL or aggregate.get("served_model") != BASE_MODEL:
+                    if aggregate.get("model_arg") != model_or_adapter or aggregate.get("served_model") != served_model:
                         raise RuntimeError(f"{label} aggregate model mismatch")
                     totals = aggregate.get("totals", {}).get("all", {})
                     records.append(
@@ -3933,6 +3965,7 @@ def evaluate_frozen_public(run_name: str, commit: str, digest: str, hard_cap_min
             hard_cap_minutes,
             stopped=stopped,
             failure=failure,
+            model_or_adapter=model_or_adapter,
         )
         print(f"modal_billed_seconds={document['billed_seconds']}", flush=True)
         if stopped is not None:
@@ -4224,41 +4257,12 @@ def require_detached_receipt(document: Any, call: Any, label: str) -> Any:
     raise SystemExit(1)
 
 
-def wait_for_detached_call(call: Any, label: str, attempts: int = 60, poll_seconds: float = 3600.0) -> Any:
-    """Wait for a spawned long job without letting a dropped client connection cancel it.
-
-    `modal run --detach` keeps a spawned call running after the local entrypoint returns, but an
-    exception raised locally stops the app and cancels the call (11 Dec: a client-side
-    `ConnectionError: Deadline exceeded` cancelled a training job near its end). Only local timeout,
-    transport and service errors are retried; a remote failure propagates instead of being mistaken
-    for a dropped client connection.
-    """
-    print(f"{label} function_call_id={call.object_id}", flush=True)
-    for attempt in range(1, attempts + 1):
-        try:
-            return call.get(timeout=poll_seconds)
-        except (modal.exception.RemoteError, modal.exception.FunctionTimeoutError, modal.exception.ExecutionError):
-            raise
-        except TimeoutError:
-            print(f"{label} job still running after wait {attempt}", flush=True)
-        except (ConnectionError, OSError, modal.exception.ConnectionError, modal.exception.ServiceError) as error:
-            print(
-                f"{label} local wait {attempt} failed ({type(error).__name__}: {error}); the job keeps running",
-                flush=True,
-            )
-            time.sleep(30)
-    print(
-        f"{label} result not collected locally; the detached job keeps running; read the summary on the volume",
-        flush=True,
-    )
-    return None
-
-
 @app.local_entrypoint()
 def main(
     recipe: str = "competition/initials/recipes/pilot.yaml",
     mode: str = "preflight",
     model: str = "base",
+    adapter: str = "",
     panels: str = "dev",
     run_name: str = "pilot",
     checkpoints: str = "",
@@ -4347,7 +4351,14 @@ def main(
         return
     if mode == "frozen-public":
         call = spawn_capped_function(
-            evaluate_frozen_public, "frozen-public", hard_cap_minutes, run_name, commit, digest, hard_cap_minutes=hard_cap_minutes
+            evaluate_frozen_public,
+            "frozen-public",
+            hard_cap_minutes,
+            run_name,
+            commit,
+            digest,
+            hard_cap_minutes=hard_cap_minutes,
+            adapter=adapter,
         )
         document = require_detached_receipt(wait_for_detached_call(call, "frozen-public"), call, "frozen-public")
         print_frozen_public_summary(document)

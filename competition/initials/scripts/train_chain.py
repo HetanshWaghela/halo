@@ -529,15 +529,19 @@ def copy_adapter(source: Path, destination: Path) -> list[dict[str, object]]:
 
 
 def verify_code_checkout(root: Path, expected_commit: str | None, allow_dirty: bool) -> dict[str, object]:
+    expected_commit = expected_commit or os.environ.get("INITIALS_EXPECTED_COMMIT")
+    if expected_commit is not None and not re.fullmatch(r"[0-9a-f]{40}", expected_commit):
+        raise ChainError("expected code commit must be 40 lowercase hex characters")
     if not (root / ".git").exists():
         if expected_commit is None:
             raise ChainError(f"code checkout has no .git metadata and no --expected-commit was given: {root}")
         return {
             "commit": expected_commit,
             "expected_commit": expected_commit,
-            "clean": True,
-            "commit_verified": True,
-            "git_metadata": "absent; commit supplied by the launcher",
+            "clean": None,
+            "commit_verified": False,
+            "commit_source": "launcher",
+            "git_metadata": "absent; commit supplied by the launcher but not independently verified",
         }
 
     def git_text(arguments: list[str]) -> str:
