@@ -20,9 +20,9 @@ The First Lost Word experiment missed its pre-registered ship gate, so it is not
 
 ## Result
 
-The headline metric is exact words@3 equal-weighted across the six frozen panels. The three-seed means are 0.78 percent for the plain base model, 7.71 percent for the four-shot base model and 59.15 percent for the measured adapter. The four-shot comparison is the stronger reference because it uses examples in the prompt; both baseline rows and every panel and seed point are in the manifest.
+The headline metric is exact words@3 equal-weighted across the six frozen panels. The three-seed means are 0.79 percent for the plain base model, 7.72 percent for the four-shot base model and 59.15 percent for the measured adapter. The four-shot comparison is the stronger reference because it uses examples in the prompt; both baseline rows and every panel and seed point are in the manifest.
 
-On a sealed fresh set of 172 new turns, evaluated once, exact words@3 is 42.05 percent for the adapter, 1.36 percent for the four-shot base and 0.78 percent for the letter-constrained four-shot base. The adapter's first raw sample, 11.05 percent, is above the share of turns where the intended sentence appears anywhere in the base model's 128 samples: 1.36 percent for the four-shot base and 4.65 percent for the constrained base. All four registered comparisons passed.
+On a sealed fresh set of 172 new turns, evaluated once, exact words@3 is 42.05 percent for the adapter, 1.36 percent for the four-shot base and 0.78 percent for the four-shot base with regex decoding for the initials. The adapter's first raw draw alone, 11.04 percent, is above the share of turns where any letter-valid base draw contained the intended sentence: 1.36 and 4.66 percent. All four registered comparisons passed. One person wrote the set, and there was no user study. Adapter rates here are rounded down and base rates up; the manifest holds the exact values.
 
 The measurement conditions are seeds 42, 17 and 73; 128 draws; temperature 1.0; top-p 1.0; filter decoding; sequence-probability ranking; plain prompts for the plain base and adapter; a four-example prompt for the four-shot base; thinking disabled.
 
@@ -32,7 +32,7 @@ The measurement conditions are seeds 42, 17 and 73; 128 draws; temperature 1.0; 
 bash submission/reproduce.sh
 ```
 
-The command trains on one H100. It downloads the complete public dataset through `submission/reproduce.sh` at the immutable revision recorded there after publication. A from-scratch rerun on one H100 took 238 minutes and passed every receipt check; its weights are not bit-identical to the shipped adapter, as the writeup explains.
+The command trains on one H100. It downloads the complete public dataset through `submission/reproduce.sh` at the immutable revision recorded there after publication. A from-scratch rerun on one H100 took 238 minutes; its data, step, restore and configuration checks passed, and its weights differ from the shipped adapter, as the writeup explains.
 
 The evaluation command is:
 
