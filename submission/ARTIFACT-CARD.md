@@ -14,15 +14,18 @@ This dataset is for the White Circle Halo Competition. It contains evidence arti
 
 ## Layout
 
-- `training/`: instruction-tail training receipts, adapter publication receipts, trainer-state hashes and the original tail manifest.
+- `training/`: instruction-repair training receipts, adapter publication receipts, trainer-state hashes and the original repair-stage manifest. Historical file names that use `tail` refer to the same instruction-repair stage.
 - `validation/`: checkpoint-selection and three-seed general-capability summaries used when checkpoint 1,024 was selected.
 - `frozen/`: the recomputed frozen-result manifest, base-model aggregate summaries and a compressed archive of the 54 scored row files.
 - `capabilities/`: exact-search, sampling, memory and correction evaluation summaries.
-- `flw/`: evaluation grid, verification and analysis receipts for the First Lost Word negative result.
+- `flw/` (the First Lost Word experiment): evaluation grid, verification and analysis receipts for its negative result.
+- `mechanism/`: byte-identical receipts and the registered analysis for the cue-position mechanism study, with a local checksum file for the copied files.
+- `fresh/`: the single sealed fresh evaluation. `fresh-aggregates.json` holds the registered comparisons, per-system rates, subsets and diagnostic counts; `per-turn-hits.jsonl` holds 0 or 1 hit flags per system, seed and turn under hashed identifiers; `panels/` holds each panel summary with every text, row and candidate field removed; `grid-summary.json` is the run's own receipt, byte-identical; `source-map.json` lists every run file's size and SHA-256 as hashed on the run's storage volume; `pre-unblinding-verification.txt` is the provenance check that passed before any number was read. The 172 fresh sentences stay private; their SHA-256 seal is `4bb677eb542013e0f0022f96a81d50eec08f293efd3960b17c10174e840c16d5`.
+- `reproduction/`: the from-scratch rerun of `bash submission/reproduce.sh` on one H100: its receipts, the compressed training log, the reproduced adapter, the receipt audit script and its output, and the weight comparison with the shipped adapter.
 - `scrub/`: final secret-scan and text-scan outputs for the public package.
 - `REDACTIONS.md`: the path redactions applied before publication.
 
-Fresh-item and clean-checkout reproduction evidence are absent because those runs have not happened. Trajectory archives are published separately only if the participant approves them.
+Offline laptop evidence is absent because that test was not run. The agent session logs are published separately as `hetanshwaghela/initials-trajectories`.
 
 ## Integrity
 
