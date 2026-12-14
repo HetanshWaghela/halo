@@ -336,9 +336,15 @@ class SFTScriptArguments(
             "Requires train_on_completions_only=True."
         },
     )
+    loss_mode: str = field(
+        default="ce",
+        metadata={"help": "SFT loss mode. Only ordinary cross-entropy ('ce') is available in this checkout."},
+    )
 
     def _validate_fields(self) -> None:
         super()._validate_fields()
+        if self.loss_mode != "ce":
+            raise ValueError(f"{type(self).__name__}: loss_mode must be ce, got {self.loss_mode!r}")
         if self.token_sources is None:
             return
         if self.train_on_completions_only:

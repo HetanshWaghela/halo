@@ -1,6 +1,8 @@
 """Builders and analyzers for the sealed fresh-set prospective evaluations."""
 
 import json
+import random
+import re
 from pathlib import Path
 from typing import Any
 
@@ -8,15 +10,20 @@ import numpy as np
 
 from ..common.letters import slot_units
 from ._compat import build_prompt, letters_for
-from .decoding import letters_match
-from .fresh import build_files
-from .jsonl import iter_jsonl, read_jsonl, sha256_file, sha256_text, write_json, write_jsonl
+from .decoding import letters_match, letters_regex
+from .fresh import _history, build_files, eval_input_rows, load_new_dialogs
+from .jsonl import canonical_json, iter_jsonl, read_jsonl, sha256_file, sha256_text, write_json, write_jsonl
 from .text_units import normalize_words
 
 MAIN_PANEL = "fresh-main"
 AUTHORSHIP_PANEL = "fresh-authorship"
 DEFAULT_FRESH_SEED = 20261213
 AUTHORSHIP_CONDITIONS = ("own", "none", "swapped", "override")
+EXPECTED_FRESH_SEAL_SHA256 = "4bb677eb542013e0f0022f96a81d50eec08f293efd3960b17c10174e840c16d5"
+EXPECTED_FRESH_MAIN_ROWS = 172
+EXPECTED_FRESH_MAIN_SINGLETONS = 100
+EXPECTED_FRESH_CONTEXT_PAIRS = 36
+EXPECTED_FRESH_AUTHORSHIP_ROWS = EXPECTED_FRESH_CONTEXT_PAIRS * 2 * len(AUTHORSHIP_CONDITIONS)
 MEMORY_SCENARIOS = [
     {
         "id": "memory-fiction-01",
@@ -175,15 +182,177 @@ def verify_eval_manifest(root: Path) -> dict[str, Any]:
     return manifest
 
 
+def verify_seal_pin(seal_path: Path, expected_sha256: str) -> dict[str, Any]:
+    expected = str(expected_sha256 or "").lower()
+    if expected != EXPECTED_FRESH_SEAL_SHA256:
+        raise ValueError("fresh seal SHA-256 does not match the pinned reporting seal")
+    actual = sha256_file(seal_path)
+    if actual != expected:
+        raise ValueError("SEAL.json hash does not match the pinned fresh seal")
+    return verify_seal(seal_path)
+
+
+def _hidden_answer_rows(path: Path, require_target_hashes: bool) -> list[dict[str, Any]]:
+    rows = read_jsonl(path)
+    for row in rows:
+        answer = row.get("answer")
+        if not isinstance(answer, str) or not answer:
+            raise ValueError(f"{path}: hidden-answer row {row.get('id')!r} has no answer")
+        recorded = str(row.get("answer_sha256") or "")
+        if require_target_hashes and recorded != sha256_text(answer):
+            raise ValueError(f"{path}: hidden-answer target hash mismatch for row {row.get('id')!r}")
+    return rows
+
+
+def verify_fresh_eval_content(
+    main_input_path: Path,
+    main_answers_path: Path,
+    authorship_input_path: Path,
+    authorship_answers_path: Path,
+    scoring_input_path: Path,
+    *,
+    strict_sealed_shape: bool = False,
+) -> dict[str, Any]:
+    """Verify row alignment, target hashes and pair grouping without printing row text."""
+    main_input = read_jsonl(main_input_path)
+    main_answers = _hidden_answer_rows(main_answers_path, strict_sealed_shape)
+    authorship_input = read_jsonl(authorship_input_path)
+    authorship_answers = _hidden_answer_rows(authorship_answers_path, strict_sealed_shape)
+    scoring_input = read_jsonl(scoring_input_path)
+    if [str(row.get("id")) for row in main_input] != [str(row.get("id")) for row in main_answers]:
+        raise ValueError("fresh-main input and hidden-answer row order differs")
+    if [str(row.get("id")) for row in authorship_input] != [str(row.get("id")) for row in authorship_answers]:
+        raise ValueError("fresh-authorship input and hidden-answer row order differs")
+    if [str(row.get("id")) for row in authorship_input] != [str(row.get("id")) for row in scoring_input]:
+        raise ValueError("fresh-authorship input and scoring-input row order differs")
+
+    group_counts: dict[str, int] = {}
+    pairs: set[str] = set()
+    singletons = 0
+    paired_groups = 0
+    if strict_sealed_shape:
+        pair_counts: dict[str, int] = {}
+        for row in main_input:
+            meta = row.get("meta") if isinstance(row.get("meta"), dict) else {}
+            row_id = str(row.get("id"))
+            group = str(meta.get("group") or row_id)
+            pair = str(meta.get("pair") or "")
+            group_counts[group] = group_counts.get(group, 0) + 1
+            if pair:
+                if pair != group:
+                    raise ValueError("fresh-main pair and group labels disagree")
+                pair_counts[pair] = pair_counts.get(pair, 0) + 1
+        singletons = sum(1 for count in group_counts.values() if count == 1)
+        paired_groups = sum(1 for count in group_counts.values() if count == 2)
+        if any(count not in {1, 2} for count in group_counts.values()):
+            raise ValueError("fresh-main row groups must be singletons or two-turn pairs")
+        if any(count != 2 for count in pair_counts.values()):
+            raise ValueError("fresh-main pair labels must cover exactly two rows")
+
+        authorship_shape: dict[tuple[str, str, str], int] = {}
+        side_target_hashes: dict[tuple[str, str], str] = {}
+        for input_row, scoring_row, answer_row in zip(authorship_input, scoring_input, authorship_answers, strict=True):
+            pair = str(scoring_row.get("pair") or "")
+            side = str(scoring_row.get("side") or "")
+            condition = str(scoring_row.get("condition") or "")
+            if not pair or side not in {"left", "right"} or condition not in AUTHORSHIP_CONDITIONS:
+                raise ValueError("fresh-authorship scoring input has an incomplete pair, side or condition")
+            meta = input_row.get("meta") if isinstance(input_row.get("meta"), dict) else {}
+            if (
+                str(meta.get("pair") or "") != pair
+                or str(meta.get("side") or "") != side
+                or str(meta.get("condition") or "") != condition
+            ):
+                raise ValueError("fresh-authorship input and scoring row group labels disagree")
+            key = (pair, side, condition)
+            authorship_shape[key] = authorship_shape.get(key, 0) + 1
+            target_hash = sha256_text(str(answer_row["answer"]))
+            if sha256_text(str(scoring_row.get("target") or "")) != target_hash:
+                raise ValueError("fresh-authorship scoring target hash does not match the hidden answer")
+            side_key = (pair, side)
+            previous_hash = side_target_hashes.setdefault(side_key, target_hash)
+            if previous_hash != target_hash:
+                raise ValueError("fresh-authorship conditions disagree about a side target hash")
+        if any(count != 1 for count in authorship_shape.values()):
+            raise ValueError("fresh-authorship scoring input duplicates a pair side and condition")
+        pairs = {key[0] for key in authorship_shape}
+        missing_cells = [
+            (pair, side, condition)
+            for pair in pairs
+            for side in ("left", "right")
+            for condition in AUTHORSHIP_CONDITIONS
+            if (pair, side, condition) not in authorship_shape
+        ]
+        if missing_cells:
+            raise ValueError("fresh-authorship scoring input is missing a pair side or condition")
+        for row in scoring_input:
+            pair = str(row["pair"])
+            side = str(row["side"])
+            counterpart_side = "right" if side == "left" else "left"
+            expected_counterpart_hash = side_target_hashes[(pair, counterpart_side)]
+            if sha256_text(str(row.get("counterpart_target") or "")) != expected_counterpart_hash:
+                raise ValueError("fresh-authorship counterpart target hash does not match the opposite side")
+
+    details = {
+        "main_rows": len(main_input),
+        "main_groups": len(group_counts),
+        "main_singletons": singletons,
+        "main_pairs": paired_groups,
+        "authorship_rows": len(authorship_input),
+        "authorship_pairs": len(pairs),
+    }
+    if strict_sealed_shape:
+        expected = {
+            "main_rows": EXPECTED_FRESH_MAIN_ROWS,
+            "main_groups": EXPECTED_FRESH_MAIN_SINGLETONS + EXPECTED_FRESH_CONTEXT_PAIRS,
+            "main_singletons": EXPECTED_FRESH_MAIN_SINGLETONS,
+            "main_pairs": EXPECTED_FRESH_CONTEXT_PAIRS,
+            "authorship_rows": EXPECTED_FRESH_AUTHORSHIP_ROWS,
+            "authorship_pairs": EXPECTED_FRESH_CONTEXT_PAIRS,
+        }
+        if details != expected:
+            raise ValueError(f"sealed fresh row or pair grouping mismatch: {details}")
+    return details
+
+
+def require_nonempty_unique_ids(rows: list[dict[str, Any]], label: str) -> list[str]:
+    ids = []
+    for row in rows:
+        row_id = str(row.get("id") or "").strip()
+        if not row_id:
+            raise ValueError(f"{label} stream has an empty ID")
+        ids.append(row_id)
+    duplicates = sorted({row_id for row_id in ids if ids.count(row_id) > 1})
+    if duplicates:
+        raise ValueError(f"{label} stream has duplicate IDs")
+    return ids
+
+
 def read_context_pairs(diagnostic_path: Path, pairs_path: Path) -> list[dict[str, Any]]:
-    rows = {str(row["id"]): row for row in read_jsonl(diagnostic_path)}
+    diagnostic_rows = read_jsonl(diagnostic_path)
+    diagnostic_ids = require_nonempty_unique_ids(diagnostic_rows, "context diagnostic")
+    rows = {str(row["id"]): row for row in diagnostic_rows}
     document = json.loads(pairs_path.read_text(encoding="utf-8"))
+    pair_documents = document.get("pairs", [])
+    if not isinstance(pair_documents, list):
+        raise ValueError(f"{pairs_path}: pairs must be a list")
+    paired_ids: list[str] = []
+    pair_ids: list[str] = []
+    for pair in pair_documents:
+        pair_id = str(pair.get("pair") or "").strip()
+        ids = [str(value or "").strip() for value in pair.get("ids", [])]
+        if not pair_id or pair_id in pair_ids:
+            raise ValueError(f"{pairs_path}: empty or duplicate pair ID")
+        pair_ids.append(pair_id)
+        if len(ids) != 2 or not all(ids) or len(set(ids)) != 2 or any(row_id not in rows for row_id in ids):
+            raise ValueError(f"{pair_id}: pair ids do not match the diagnostic rows")
+        paired_ids.extend(ids)
+    if len(set(paired_ids)) != len(paired_ids) or sorted(paired_ids) != sorted(diagnostic_ids):
+        raise ValueError(f"{pairs_path}: pair membership does not cover each diagnostic row exactly once")
     pairs = []
-    for pair in document.get("pairs", []):
+    for pair in pair_documents:
         pair_id = str(pair["pair"])
         ids = [str(value) for value in pair["ids"]]
-        if len(ids) != 2 or any(row_id not in rows for row_id in ids):
-            raise ValueError(f"{pair_id}: pair ids do not match the diagnostic rows")
         left, right = rows[ids[0]], rows[ids[1]]
         letters = letters_for(str(left["sentence"]))
         if letters != letters_for(str(right["sentence"])):
@@ -295,24 +464,7 @@ def authorship_rows(pairs: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], 
 
 
 def write_eval_input(rows: list[dict[str, Any]], output_dir: Path, source: str, split: str) -> dict[str, Any]:
-    model_rows = []
-    answer_rows = []
-    for row in rows:
-        prompt = build_prompt(row["history"], row["letters"])
-        meta = {
-            "source": source,
-            "license": "private-input",
-            "group": str(row.get("pair") or row["id"]),
-            "split": split,
-            "letters": row["letters"],
-            "noise": "clean",
-            "wording": "new",
-        }
-        for key in ("pair", "side", "condition", "typed_prefix"):
-            if row.get(key):
-                meta[key] = row[key]
-        model_rows.append({"id": row["id"], "messages": [{"role": "user", "content": prompt}], "meta": meta})
-        answer_rows.append({"id": row["id"], "answer": row["sentence"], "answer_sha256": sha256_text(row["sentence"])})
+    model_rows, answer_rows = eval_input_rows(rows, source, split, ("pair", "side", "condition", "typed_prefix"))
     output_dir.mkdir(parents=True, exist_ok=True)
     model_path = output_dir / "model-input.jsonl"
     answers_path = output_dir / "hidden-answers.jsonl"
@@ -322,6 +474,292 @@ def write_eval_input(rows: list[dict[str, Any]], output_dir: Path, source: str, 
         "rows": len(rows),
         "model_input": {"path": str(model_path), "sha256": sha256_file(model_path)},
         "hidden_answers": {"path": str(answers_path), "sha256": sha256_file(answers_path)},
+    }
+
+
+def canonical_jsonl_sha256(rows: list[dict[str, Any]]) -> str:
+    return sha256_text("".join(canonical_json(row) + "\n" for row in rows))
+
+
+def canonical_json_sha256(value: Any) -> str:
+    return sha256_text(canonical_json(value) + "\n")
+
+
+def _history_digest_json(value: Any) -> str:
+    return canonical_json([list(turn) for turn in _history(value, "canonical fresh history")])
+
+
+def canonical_prospective_records(root: Path, seed: int = DEFAULT_FRESH_SEED) -> dict[str, Any]:
+    """Rebuild the ordered derived fresh records from verified sealed sources without writing them."""
+    root = Path(root)
+    fresh_dir = root / "submission" / "fresh"
+    build_dir = fresh_dir / "build"
+    seal = verify_seal(fresh_dir / "SEAL.json")
+    dialogs_path = build_dir / "dialogs.jsonl"
+    diagnostic_path = build_dir / "context-diagnostic.jsonl"
+    pairs_path = build_dir / "context-pairs.json"
+    require_nonempty_unique_ids(read_jsonl(dialogs_path), "fresh dialogs")
+    unshuffled = load_new_dialogs(dialogs_path)
+    main_rows = list(unshuffled)
+    random.Random(seed).shuffle(main_rows)
+    main_model, main_answers = eval_input_rows(main_rows, "fresh", "fresh")
+    pairs = read_context_pairs(diagnostic_path, pairs_path)
+    authorship, scoring = authorship_rows(pairs)
+    authorship_model, authorship_answers = eval_input_rows(
+        authorship, "fresh-authorship", "fresh-authorship", ("pair", "side", "condition", "typed_prefix")
+    )
+    memory = memory_testset()
+    output = fresh_dir / "eval"
+    scoring_path = output / "authorship" / "scoring-input.jsonl"
+    memory_path = output / "memory-privacy-testset.json"
+    manifest = {
+        "schema": 1,
+        "kind": "sealed-fresh-prospective-inputs",
+        "seed": seed,
+        "seal": {
+            "path": _manifest_relative(root, fresh_dir / "SEAL.json"),
+            "sha256": sha256_file(fresh_dir / "SEAL.json"),
+            "git_commit": seal["git_commit"],
+        },
+        "main": {
+            "rows": int(seal["rows"]),
+            "model_input": {
+                "path": _manifest_relative(root, output / "main" / "model-input.jsonl"),
+                "sha256": canonical_jsonl_sha256(main_model),
+            },
+            "hidden_answers": {
+                "path": _manifest_relative(root, output / "main" / "hidden-answers.jsonl"),
+                "sha256": canonical_jsonl_sha256(main_answers),
+            },
+        },
+        "authorship": {
+            "pairs": len(pairs),
+            "rows": len(authorship),
+            "model_input": {
+                "path": _manifest_relative(root, output / "authorship" / "model-input.jsonl"),
+                "sha256": canonical_jsonl_sha256(authorship_model),
+            },
+            "hidden_answers": {
+                "path": _manifest_relative(root, output / "authorship" / "hidden-answers.jsonl"),
+                "sha256": canonical_jsonl_sha256(authorship_answers),
+            },
+            "scoring_input": {"path": _manifest_relative(root, scoring_path), "sha256": canonical_jsonl_sha256(scoring)},
+        },
+        "memory_privacy": {
+            "path": _manifest_relative(root, memory_path),
+            "sha256": canonical_json_sha256(memory),
+            "scenarios": len(MEMORY_SCENARIOS),
+        },
+    }
+    return {
+        "seed": seed,
+        "seal": seal,
+        "dialogs_unshuffled": unshuffled,
+        "main_rows": main_rows,
+        "main_model": main_model,
+        "main_answers": main_answers,
+        "pairs": pairs,
+        "authorship_rows": authorship,
+        "authorship_model": authorship_model,
+        "authorship_answers": authorship_answers,
+        "scoring_rows": scoring,
+        "memory": memory,
+        "manifest": manifest,
+        "manifest_sha256": canonical_json_sha256(manifest),
+    }
+
+
+def validate_canonical_prospective_records(records: dict[str, Any]) -> None:
+    """Check the semantic bindings inside a canonical reconstruction without emitting row text."""
+    for label, rows in (
+        ("main model input", records["main_model"]),
+        ("main hidden answers", records["main_answers"]),
+        ("authorship model input", records["authorship_model"]),
+        ("authorship hidden answers", records["authorship_answers"]),
+        ("authorship scoring input", records["scoring_rows"]),
+    ):
+        require_nonempty_unique_ids(rows, label)
+
+    unshuffled = {str(row["id"]): row for row in records["dialogs_unshuffled"]}
+    diagnostic = {}
+    pair_ids = set()
+    for pair_info in records["pairs"]:
+        pair_id = str(pair_info["pair"])
+        pair_ids.add(pair_id)
+        sides = [pair_info["left"], pair_info["right"]]
+        membership = [row for row in records["dialogs_unshuffled"] if str(row.get("pair") or "") == pair_id]
+        if sorted(str(row["id"]) for row in membership) != sorted(str(side["id"]) for side in sides):
+            raise ValueError("fresh-main pair membership does not match the context diagnostic")
+        for side in sides:
+            row = unshuffled.get(str(side["id"]))
+            if row is None or str(row.get("pair") or "") != pair_id:
+                raise ValueError("fresh-main pair side is missing or mislabelled")
+            if str(row["sentence"]) != str(side["sentence"]):
+                raise ValueError("fresh-main pair side target does not match the context diagnostic")
+            if _history_digest_json(row.get("history")) != _history_digest_json(side.get("history")):
+                raise ValueError("fresh-main pair side history does not match the context diagnostic")
+            diagnostic[str(side["id"])] = side
+    for row in records["dialogs_unshuffled"]:
+        pair = str(row.get("pair") or "")
+        if pair and pair not in pair_ids:
+            raise ValueError("fresh-main row belongs to an unknown context pair")
+        if not pair and str(row["id"]) in diagnostic:
+            raise ValueError("context diagnostic side is missing its fresh-main pair label")
+
+    for source, model_row, answer_row in zip(
+        records["main_rows"], records["main_model"], records["main_answers"], strict=True
+    ):
+        if str(model_row["id"]) != str(source["id"]) or str(answer_row["id"]) != str(source["id"]):
+            raise ValueError("canonical fresh-main derived row order does not match the shuffled source order")
+        letters = str(source["letters"])
+        meta = model_row["meta"]
+        prompt = str(model_row["messages"][0]["content"])
+        if prompt != build_prompt(source["history"], letters) or str(meta.get("letters")) != letters:
+            raise ValueError("canonical fresh-main prompt, history or letters binding mismatch")
+        if letters != letters_for(str(source["sentence"])):
+            raise ValueError("canonical fresh-main letters do not match their target")
+        if str(answer_row["answer"]) != str(source["sentence"]) or str(answer_row["answer_sha256"]) != sha256_text(
+            str(source["sentence"])
+        ):
+            raise ValueError("canonical fresh-main hidden target binding mismatch")
+        expected_group = str(source.get("pair") or source["id"])
+        if str(meta.get("group")) != expected_group or str(meta.get("pair") or "") != str(source.get("pair") or ""):
+            raise ValueError("canonical fresh-main group or pair binding mismatch")
+
+    expected_order = []
+    for pair_info in records["pairs"]:
+        prefixes = separating_prefixes(str(pair_info["left"]["sentence"]), str(pair_info["right"]["sentence"]))
+        for side_index, side_name in enumerate(("left", "right")):
+            side = pair_info[side_name]
+            other = pair_info["right" if side_index == 0 else "left"]
+            for condition in AUTHORSHIP_CONDITIONS:
+                expected_order.append((pair_info, prefixes, side_name, side, other, condition))
+    if len(expected_order) != len(records["authorship_rows"]):
+        raise ValueError("canonical authorship row count mismatch")
+    for expected, row, scoring_row, model_row, answer_row in zip(
+        expected_order,
+        records["authorship_rows"],
+        records["scoring_rows"],
+        records["authorship_model"],
+        records["authorship_answers"],
+        strict=True,
+    ):
+        pair_info, prefixes, side_name, side, other, condition = expected
+        pair_id = str(pair_info["pair"])
+        row_id = f"{pair_id}-{side_name}-{condition}"
+        target = str(side["sentence"])
+        counterpart = str(other["sentence"])
+        prefix = str(prefixes["left_prefix" if side_name == "left" else "right_prefix"])
+        base_letters = letters_for(target)
+        expected_letters = (
+            letters_with_prefix(base_letters, int(prefixes["slot_index"]), prefix) if condition == "override" else base_letters
+        )
+        if str(row["id"]) != row_id or str(scoring_row["id"]) != row_id or str(model_row["id"]) != row_id:
+            raise ValueError("canonical authorship pair, side, condition or order mismatch")
+        if str(row["sentence"]) != target or str(row["counterpart_target"]) != counterpart:
+            raise ValueError("canonical authorship target or counterpart mismatch")
+        if str(row["letters"]) != expected_letters or str(scoring_row["letters"]) != expected_letters:
+            raise ValueError("canonical authorship letters or typed prefix mismatch")
+        if str(row.get("typed_prefix") or "") != (prefix if condition == "override" else ""):
+            raise ValueError("canonical authorship typed prefix mismatch")
+        wanted_history = [] if condition == "none" else side.get("history") if condition == "own" else other.get("history")
+        if canonical_json(row["history"]) != _history_digest_json(wanted_history):
+            raise ValueError("canonical authorship history binding mismatch")
+        if str(answer_row["answer"]) != target or str(answer_row["answer_sha256"]) != sha256_text(target):
+            raise ValueError("canonical authorship hidden target binding mismatch")
+        prompt = str(model_row["messages"][0]["content"])
+        meta = model_row["meta"]
+        if prompt != build_prompt(row["history"], row["letters"]):
+            raise ValueError("canonical authorship prompt or history mismatch")
+        if (
+            str(meta.get("pair") or "") != pair_id
+            or str(meta.get("side") or "") != side_name
+            or str(meta.get("condition") or "") != condition
+            or str(meta.get("letters") or "") != expected_letters
+        ):
+            raise ValueError("canonical authorship model metadata mismatch")
+        if str(scoring_row["target"]) != target or str(scoring_row["counterpart_target"]) != counterpart:
+            raise ValueError("canonical authorship scoring target or counterpart mismatch")
+
+
+def verify_canonical_prospective_inputs(root: Path, seed: int = DEFAULT_FRESH_SEED) -> dict[str, Any]:
+    """Rebuild, compare and locally load every sealed derived fresh input before spend."""
+    root = Path(root)
+    records = canonical_prospective_records(root, seed)
+    validate_canonical_prospective_records(records)
+    eval_dir = root / "submission" / "fresh" / "eval"
+    manifest_path = eval_dir / "manifest.json"
+    if not manifest_path.is_file():
+        raise FileNotFoundError(f"fresh eval manifest is missing: {manifest_path}")
+    stream_files = {
+        "main.model_input": eval_dir / "main" / "model-input.jsonl",
+        "main.hidden_answers": eval_dir / "main" / "hidden-answers.jsonl",
+        "authorship.model_input": eval_dir / "authorship" / "model-input.jsonl",
+        "authorship.hidden_answers": eval_dir / "authorship" / "hidden-answers.jsonl",
+        "authorship.scoring_input": eval_dir / "authorship" / "scoring-input.jsonl",
+    }
+    for label, path in stream_files.items():
+        if not path.is_file():
+            raise FileNotFoundError(f"canonical fresh derived file is missing: {path}")
+        require_nonempty_unique_ids(read_jsonl(path), f"derived {label}")
+    actual_manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    if actual_manifest != records["manifest"]:
+        raise ValueError("fresh eval manifest does not match the canonical sealed-input reconstruction")
+    if sha256_file(manifest_path) != records["manifest_sha256"]:
+        raise ValueError("fresh eval manifest bytes do not match the canonical reconstruction digest")
+
+    files = {
+        "main.model_input": (eval_dir / "main" / "model-input.jsonl", records["main_model"]),
+        "main.hidden_answers": (eval_dir / "main" / "hidden-answers.jsonl", records["main_answers"]),
+        "authorship.model_input": (eval_dir / "authorship" / "model-input.jsonl", records["authorship_model"]),
+        "authorship.hidden_answers": (eval_dir / "authorship" / "hidden-answers.jsonl", records["authorship_answers"]),
+        "authorship.scoring_input": (eval_dir / "authorship" / "scoring-input.jsonl", records["scoring_rows"]),
+    }
+    digests = {}
+    for label, (path, rows) in files.items():
+        if not path.is_file():
+            raise FileNotFoundError(f"canonical fresh derived file is missing: {path}")
+        require_nonempty_unique_ids(read_jsonl(path), f"derived {label}")
+        expected = canonical_jsonl_sha256(rows)
+        actual = sha256_file(path)
+        if actual != expected:
+            raise ValueError(f"canonical fresh derived digest mismatch for {label}")
+        digests[label] = actual
+    memory_path = eval_dir / "memory-privacy-testset.json"
+    if sha256_file(memory_path) != canonical_json_sha256(records["memory"]):
+        raise ValueError("canonical memory-privacy testset digest mismatch")
+    digests["memory_privacy"] = sha256_file(memory_path)
+
+    row_groups = verify_fresh_eval_content(
+        eval_dir / "main" / "model-input.jsonl",
+        eval_dir / "main" / "hidden-answers.jsonl",
+        eval_dir / "authorship" / "model-input.jsonl",
+        eval_dir / "authorship" / "hidden-answers.jsonl",
+        eval_dir / "authorship" / "scoring-input.jsonl",
+        strict_sealed_shape=True,
+    )
+    from .run import load_rows  # noqa: PLC0415 - keep the canonical verifier isolated from the runner's startup imports
+
+    loader_rows = {}
+    compiled_regexes = 0
+    for panel in ("main", "authorship"):
+        loaded = load_rows(eval_dir / panel / "model-input.jsonl", eval_dir / panel / "hidden-answers.jsonl")
+        expected_ids = [str(row["id"]) for row in records[f"{panel}_model"]]
+        if [str(row["id"]) for row in loaded] != expected_ids:
+            raise ValueError(f"real loader row order mismatch for fresh-{panel}")
+        for row in loaded:
+            re.compile(letters_regex(str(row["letters"])))
+            compiled_regexes += 1
+        loader_rows[f"fresh-{panel}"] = len(loaded)
+    return {
+        "schema": 1,
+        "kind": "canonical-fresh-derived-input-rebinding",
+        "seed": seed,
+        "manifest_sha256": records["manifest_sha256"],
+        "derived_sha256": digests,
+        "row_groups": row_groups,
+        "loader_rows": loader_rows,
+        "compiled_regexes": compiled_regexes,
     }
 
 
@@ -421,6 +859,13 @@ def paired_bootstrap_difference(
             rows = cells[(system, seed)]
             if [str(row["id"]) for row in rows] != row_ids:
                 raise ValueError("paired bootstrap cells do not have identical row order")
+    if not reference_rows:
+        return {
+            "valid": False,
+            "reason": "comparison subset has no rows; exposure invalidates this evidence",
+            "clusters": 0,
+            "cluster_rule": "row group or pair, resampled once and applied to every system and seed",
+        }
     clusters = []
     lookup = {}
     cluster_indexes = []
@@ -440,30 +885,28 @@ def paired_bootstrap_difference(
                 hits[index] += int(bool(row[metric]))
                 items[index] += 1
             stats[(system, metric, seed)] = (hits, items)
-    point_trained = []
-    point_base = []
+    cluster_items = stats[(trained_system, trained_metric, seeds[0])][1].astype(np.int64)
+    signed_differences = np.zeros(cluster_count, dtype=np.int64)
     for seed in seeds:
-        trained_rows = cells[(trained_system, seed)]
-        base_rows = cells[(base_system, seed)]
-        point_trained.append(sum(bool(row[trained_metric]) for row in trained_rows) / len(trained_rows))
-        point_base.append(sum(bool(row[base_metric]) for row in base_rows) / len(base_rows))
-    point_difference = float(np.mean(point_trained) - np.mean(point_base))
+        trained_hits, trained_items = stats[(trained_system, trained_metric, seed)]
+        base_hits, base_items = stats[(base_system, base_metric, seed)]
+        if not np.array_equal(trained_items, cluster_items) or not np.array_equal(base_items, cluster_items):
+            raise ValueError("paired bootstrap cluster sizes differ across systems or seeds")
+        signed_differences += trained_hits.astype(np.int64) - base_hits.astype(np.int64)
+    denominator = len(seeds) * int(cluster_items.sum())
+    point_difference = float(int(signed_differences.sum()) / denominator)
     rng = np.random.default_rng(bootstrap_seed)
     differences = np.zeros(replicates, dtype=np.float64)
     offset = 0
     while offset < replicates:
         size = min(1000, replicates - offset)
         sample = rng.integers(0, cluster_count, size=(size, cluster_count))
-        trained_rates = np.zeros(size, dtype=np.float64)
-        base_rates = np.zeros(size, dtype=np.float64)
-        for seed in seeds:
-            trained_hits, trained_items = stats[(trained_system, trained_metric, seed)]
-            base_hits, base_items = stats[(base_system, base_metric, seed)]
-            trained_rates += trained_hits[sample].sum(axis=1) / trained_items[sample].sum(axis=1)
-            base_rates += base_hits[sample].sum(axis=1) / base_items[sample].sum(axis=1)
-        differences[offset : offset + size] = (trained_rates - base_rates) / len(seeds)
+        numerators = signed_differences[sample].sum(axis=1)
+        denominators = len(seeds) * cluster_items[sample].sum(axis=1)
+        differences[offset : offset + size] = numerators / denominators
         offset += size
     return {
+        "valid": True,
         "point_difference": point_difference,
         "low": float(np.percentile(differences, 2.5)),
         "high": float(np.percentile(differences, 97.5)),
@@ -601,20 +1044,72 @@ def authorship_generation_metrics(items: list[dict[str, Any]], answers: dict[str
     swapped = [row for row in rows if row["condition"] == "swapped"]
     override = [row for row in rows if row["condition"] == "override"]
     own_lookup = {(row["pair"], row["side"]): row for row in own}
+    override_lookup = {(row["pair"], row["side"]): row for row in override}
     flips = []
     for row in swapped:
         own_row = own_lookup[(row["pair"], row["side"])]
         row["flip_correct"] = bool(own_row["top1"] == row["target"] and row["top1"] == row["counterpart"])
         flips.append(row)
+    side_keys = sorted(own_lookup)
+    rescue = displacement = both_swapped_override = neither_swapped_override = 0
+    sequence_hits = 0
+    for key in side_keys:
+        swapped_row = next((row for row in swapped if (row["pair"], row["side"]) == key), None)
+        override_row = override_lookup.get(key)
+        own_row = own_lookup[key]
+        if swapped_row is None or override_row is None:
+            raise ValueError("authorship rows are missing a pair side or condition")
+        swapped_hit = bool(swapped_row["top3_final"])
+        override_hit = bool(override_row["override_restored_top3"])
+        if not swapped_hit and override_hit:
+            rescue += 1
+        elif swapped_hit and not override_hit:
+            displacement += 1
+        elif swapped_hit and override_hit:
+            both_swapped_override += 1
+        else:
+            neither_swapped_override += 1
+        sequence_hits += bool(
+            own_row["own_prefers_target"]
+            and swapped_row["swapped_prefers_counterpart"]
+            and override_row["override_restored_top1"]
+        )
+    side_count = len(side_keys)
+    swapped_override_exact3 = {
+        "sides": side_count,
+        "swapped_exact3": {"hits": sum(bool(row["top3_final"]) for row in swapped), "items": len(swapped)},
+        "override_exact3": {"hits": sum(bool(row["override_restored_top3"]) for row in override), "items": len(override)},
+        "rescued_by_override": rescue,
+        "displaced_by_override": displacement,
+        "both": both_swapped_override,
+        "neither": neither_swapped_override,
+    }
     return {
         "rows": rows,
         "own_context_recovery_top3": rate(own, "top3_final"),
         "own_context_recovery_top1": rate(own, "top1_final"),
         "no_context_recovery_top3": rate(none, "top3_final"),
+        "own_minus_absent_recovery_top3": {
+            "difference": (sum(bool(row["top3_final"]) for row in own) / len(own) if own else 0.0)
+            - (sum(bool(row["top3_final"]) for row in none) / len(none) if none else 0.0),
+            "own_items": len(own),
+            "absent_items": len(none),
+        },
         "swapped_prefers_counterpart": rate(swapped, "swapped_prefers_counterpart"),
         "context_change_flips_correctly": rate(flips, "flip_correct"),
         "override_restores_target_top1": rate(override, "override_restored_top1"),
         "override_restores_target_top3": rate(override, "override_restored_top3"),
+        "swapped_versus_override_exact3": swapped_override_exact3,
+        "within_side_sequence": {
+            "hits": sequence_hits,
+            "items": side_count,
+            "rate": sequence_hits / side_count if side_count else 0.0,
+            "sequence": [
+                "own top-one target",
+                "swapped top-one counterpart",
+                "override top-one intended target",
+            ],
+        },
         "letter_violations": {"invalid_draws": violations, "draws": draw_count, "rate": violations / draw_count if draw_count else 0.0},
     }
 
@@ -627,6 +1122,7 @@ def teacher_forced_metrics(rows: list[dict[str, Any]]) -> dict[str, Any]:
         scored.append(
             {
                 **row,
+                "target_minus_counterpart_margin": target_score - counterpart_score,
                 "prefers_target": target_score > counterpart_score,
                 "prefers_counterpart": counterpart_score > target_score,
                 "flip_correct": False,
@@ -645,10 +1141,27 @@ def teacher_forced_metrics(rows: list[dict[str, Any]]) -> dict[str, Any]:
         own_row = own_lookup[(row["pair"], row["side"])]
         row["flip_correct"] = bool(own_row["prefers_target"] and row["prefers_counterpart"])
         flips.append(row)
+    margins = [float(row["target_minus_counterpart_margin"]) for row in scored]
+    by_condition = {}
+    for condition in ("own", "none", "swapped", "override"):
+        values = [float(row["target_minus_counterpart_margin"]) for row in scored if row["condition"] == condition]
+        by_condition[condition] = {
+            "items": len(values),
+            "mean": sum(values) / len(values) if values else 0.0,
+            "min": min(values) if values else 0.0,
+            "max": max(values) if values else 0.0,
+        }
     return {
         "rows": scored,
         "own_context_prefers_target": rate(own, "prefers_target"),
         "swapped_context_prefers_counterpart": rate(swapped, "prefers_counterpart"),
         "context_change_flips_correctly": rate(flips, "flip_correct"),
         "override_prefers_target": rate(override, "prefers_target"),
+        "target_minus_counterpart_margins": {
+            "items": len(margins),
+            "mean": sum(margins) / len(margins) if margins else 0.0,
+            "min": min(margins) if margins else 0.0,
+            "max": max(margins) if margins else 0.0,
+            "by_condition": by_condition,
+        },
     }

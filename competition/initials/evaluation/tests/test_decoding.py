@@ -127,6 +127,20 @@ class DecodingTest(unittest.TestCase):
         self.assertIsNotNone(re.fullmatch(pattern, target))
         self.assertIsNone(re.fullmatch(pattern, same_initials))
 
+    def test_digit_slots_require_exact_integer_equality(self):
+        self.assertTrue(letters_match("Room 10 is ready.", "r 10 i r"))
+        self.assertFalse(letters_match("Room 100 is ready.", "r 10 i r"))
+        self.assertFalse(letters_match("Room 10 is ready.", "r 100 i r"))
+        self.assertEqual(["Room 10 is ready."], matching_draws(["Room 100 is ready.", "Room 10 is ready."], "r 10 i r"))
+        self.assertIsNotNone(re.fullmatch(letters_regex("r 10 i r"), "Room 10 is ready."))
+        self.assertIsNone(re.fullmatch(letters_regex("r 10 i r"), "Room 100 is ready."))
+
+    def test_digit_slot_prefixes_reject_overlong_integer_units(self):
+        self.assertTrue(letters_prefix_match("Room 1", "r 10 i r"))
+        self.assertTrue(letters_prefix_match("Room 10", "r 10 i r"))
+        self.assertFalse(letters_prefix_match("Room 100", "r 10 i r"))
+        self.assertFalse(letters_prefix_match("Room 1 ", "r 10 i r"))
+
     def test_truncated_surface_prefixes_stay_compatible_with_slot_completions(self):
         accepted = [
             ("", "su w c g"),

@@ -58,6 +58,7 @@ TOP_P = 0.9
 MAX_TOKENS = 40
 PROMPT_VARIANTS = ("plain", "instructed")
 BASE_MODEL_NAME = "nvidia/NVIDIA-Nemotron-3.5-Bolt-E2B-BF16"
+BASE_MODEL_REVISION = "a72c56a64fbff24246ca8ffb44e7e445c1d08631"
 INSTRUCTED_EXAMPLES_PATH = Path(__file__).with_name("instructed_examples.json")
 
 
@@ -271,8 +272,10 @@ def _draw_limit_error(error: RuntimeError) -> bool:
     return "n" in message and any(word in message for word in ("max", "exceed", "invalid", "greater"))
 
 
-def completion_draws(client: ChatClient, payload: dict[str, Any], expected: int) -> tuple[list[str], dict[str, Any]]:
-    """Ask for all draws in one response, filling a short or refused response in smaller batches."""
+def completion_draws(
+    client: ChatClient, payload: dict[str, Any], expected: int, strict_single_request: bool = False
+) -> tuple[list[str], dict[str, Any]]:
+    """Ask for all draws in one response, optionally refusing any short first response."""
     prompt_text = None
     prompt_token_ids = None
     usage = {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}
@@ -288,6 +291,23 @@ def completion_draws(client: ChatClient, payload: dict[str, Any], expected: int)
         for key in usage:
             usage[key] += int(response_usage.get(key, 0) or 0)
 
+    def request_info(requests: int, batch_size: int) -> dict[str, Any]:
+        template_kwargs = payload.get("chat_template_kwargs") if isinstance(payload.get("chat_template_kwargs"), dict) else {}
+        return {
+            "requests": requests,
+            "batched": requests > 1,
+            "batch_size": batch_size,
+            "seed": int(payload.get("seed", 0) or 0),
+            "requested_draws": int(payload.get("n", expected) or expected),
+            "temperature": float(payload.get("temperature", 0.0) or 0.0),
+            "top_p": float(payload.get("top_p", 0.0) or 0.0),
+            "thinking_off": template_kwargs.get("enable_thinking") is False,
+            "prompt_text": prompt_text,
+            "prompt_token_ids": prompt_token_ids,
+            "usage": usage,
+            "choice_records": choice_records,
+        }
+
     try:
         response = client.chat_completion(payload)
         remember(response)
@@ -296,10 +316,19 @@ def completion_draws(client: ChatClient, payload: dict[str, Any], expected: int)
         choice_records.extend(choices)
         requests = 1
     except RuntimeError as error:
-        if expected <= 8 or not _draw_limit_error(error):
+        if strict_single_request or expected <= 8 or not _draw_limit_error(error):
             raise
         texts = []
         requests = 0
+    if strict_single_request:
+        if len(texts) != expected:
+            raise RuntimeError(f"server returned {len(texts)} choices in the first response, expected exactly {expected}")
+        for position, choice in enumerate(choices):
+            if not isinstance(choice, dict) or choice.get("index") != position:
+                raise RuntimeError("server choice indexes are not exactly 0 through the final draw in response order")
+            if not str(choice.get("finish_reason") or ""):
+                raise RuntimeError("server returned a choice without finish metadata")
+        return texts, request_info(1, expected)
     if len(texts) > expected:
         raise RuntimeError(f"server returned {len(texts)} draws, expected at most {expected}")
     batch_size = max(1, min(8, len(texts) or 8))
@@ -321,15 +350,7 @@ def completion_draws(client: ChatClient, payload: dict[str, Any], expected: int)
             raise RuntimeError(f"server returned {len(part)} draws in a batch of {retry['n']}")
         texts.extend(part)
         choice_records.extend(choices)
-    return texts, {
-        "requests": requests,
-        "batched": requests > 1,
-        "batch_size": batch_size if requests > 1 else expected,
-        "prompt_text": prompt_text,
-        "prompt_token_ids": prompt_token_ids,
-        "usage": usage,
-        "choice_records": choice_records,
-    }
+    return texts, request_info(requests, batch_size if requests > 1 else expected)
 
 
 def _agreement(draws: list[str], ranked: list[dict[str, Any]]) -> dict[str, Any]:
@@ -364,6 +385,7 @@ def _request_and_rank(
     score_candidates_requested: bool = False,
     min_p: float = 0.0,
     record_finish_reasons: bool = False,
+    strict_single_request: bool = False,
 ) -> dict[str, Any]:
     pattern = letters_regex(constraint_letters) if decode == "regex" else None
     max_tokens = max_tokens_for_letters(constraint_letters)
@@ -382,7 +404,7 @@ def _request_and_rank(
         sequence_logprobs,
     )
     try:
-        draws, request_info = completion_draws(client, payload, draws_count)
+        draws, request_info = completion_draws(client, payload, draws_count, strict_single_request=strict_single_request)
     except RuntimeError as error:
         raise RuntimeError(f"{row['id']}: {error}") from error
     if len(draws) != draws_count:
@@ -453,7 +475,7 @@ def _request_and_rank(
         public_request["rendered_prompt_sha256"] = sha256_text(prompt_text)
     if isinstance(prompt_token_ids, list):
         public_request["prompt_tokens_rendered"] = len(prompt_token_ids)
-    if record_finish_reasons:
+    if record_finish_reasons or strict_single_request:
         public_request["finish_reasons"] = finish_reasons
     return {
         "draws": draws,
@@ -562,6 +584,7 @@ def _generate_one(
     repair_max_steps: int = 0,
     record_wall_seconds: bool = False,
     record_finish_reasons: bool = False,
+    strict_single_request: bool = False,
 ) -> dict[str, Any]:
     min_p = float(sampler.get("min_p", 0.0))
     generation_start = time.monotonic()
@@ -586,6 +609,7 @@ def _generate_one(
         score_candidates_requested,
         min_p,
         record_finish_reasons=record_finish_reasons,
+        strict_single_request=strict_single_request,
     )
     item: dict[str, Any] = {
         "id": row["id"],
@@ -735,6 +759,7 @@ def generate_items(
     server_logprobs_mode: str | None = None,
     record_wall_seconds: bool = False,
     record_finish_reasons: bool = False,
+    strict_single_request: bool = False,
 ) -> list[dict[str, Any]]:
     output: list[dict[str, Any]] = []
     validate_rank_decode(rank, decode)
@@ -766,6 +791,7 @@ def generate_items(
                 repair_max_steps,
                 record_wall_seconds=record_wall_seconds,
                 record_finish_reasons=record_finish_reasons,
+                strict_single_request=strict_single_request,
             )
 
         with ThreadPoolExecutor(max_workers=max(1, min(workers, len(batch)))) as pool:
@@ -828,11 +854,9 @@ def agreement_summary(items: list[dict[str, Any]]) -> dict[str, Any]:
     return result
 
 
-def reject_contaminated_fresh_rows(
-    rows: list[dict[str, Any]], split: str, training_files: list[Path]
-) -> None:
+def contaminated_fresh_rows(rows: list[dict[str, Any]], split: str, training_files: list[Path]) -> list[dict[str, Any]]:
     if split not in {"fresh-main", "fresh-authorship"}:
-        return
+        return []
     if not training_files:
         raise ValueError(f"fresh panel {split} requires training files for a freshness check")
     contaminated = []
@@ -841,9 +865,18 @@ def reject_contaminated_fresh_rows(
         wording = str(row.get("wording") or meta.get("wording") or "unknown")
         near_duplicate = bool(row.get("near_duplicate") or meta.get("near_duplicate"))
         if wording != "new" or near_duplicate:
-            contaminated.append(f"{row['id']}:{wording}:near_duplicate={near_duplicate}")
+            contaminated.append({"id": str(row["id"]), "wording": wording, "near_duplicate": near_duplicate})
+    return contaminated
+
+
+def reject_contaminated_fresh_rows(
+    rows: list[dict[str, Any]], split: str, training_files: list[Path]
+) -> None:
+    contaminated = contaminated_fresh_rows(rows, split, training_files)
     if contaminated:
-        shown = ", ".join(contaminated[:5])
+        shown = ", ".join(
+            f"{row['id']}:{row['wording']}:near_duplicate={row['near_duplicate']}" for row in contaminated[:5]
+        )
         raise ValueError(
             f"fresh panel {split} is contaminated before generation: "
             f"{len(contaminated)} rows match training text ({shown})"
@@ -885,7 +918,12 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
     training_files = [Path(path) for path in (getattr(args, "training_file", None) or [])]
     if training_files:
         rows = relabel_rows(rows, training_texts_from_files(training_files))
-    reject_contaminated_fresh_rows(rows, str(args.split), training_files)
+    fresh_overlap_policy = str(getattr(args, "fresh_overlap_policy", "abort"))
+    if fresh_overlap_policy not in {"abort", "report"}:
+        raise ValueError("--fresh-overlap-policy must be abort or report")
+    fresh_overlaps = contaminated_fresh_rows(rows, str(args.split), training_files)
+    if fresh_overlaps and fresh_overlap_policy == "abort":
+        reject_contaminated_fresh_rows(rows, str(args.split), training_files)
     all_rows = list(rows)
     if args.wording:
         rows = [row for row in rows if row["wording"] == args.wording]
@@ -949,6 +987,12 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
             "recipe": panel_manifest["recipe"],
             "files": panel_manifest["training_files"],
             "label_source": panel_manifest["label_source"],
+            "fresh_overlap_policy": fresh_overlap_policy,
+            "fresh_overlaps": {
+                "count": len(fresh_overlaps),
+                "rows": fresh_overlaps,
+                "retained": fresh_overlap_policy == "report",
+            },
         },
         "data": panel_manifest["data"],
         "sampler": sampler,
@@ -977,6 +1021,7 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
             "panel_manifest_sha256": sha256_file(output_dir / "panel-manifest.json"),
         },
         "scores": summarize_scores(scored),
+        "base_model": {"model": BASE_MODEL_NAME, "revision": BASE_MODEL_REVISION},
     }
     write_json(output_dir / "summary.json", summary)
     elapsed = time.monotonic() - start
@@ -1042,6 +1087,7 @@ def _generate_with_endpoint(args: argparse.Namespace, rows: list[dict[str, Any]]
         getattr(args, "server_logprobs_mode", None),
         record_wall_seconds=bool(getattr(args, "record_row_times", False)),
         record_finish_reasons=bool(getattr(args, "record_row_times", False)),
+        strict_single_request=bool(getattr(args, "strict_single_request", False)),
     )
 
 
@@ -1072,6 +1118,7 @@ def main() -> None:
     parser.add_argument("--score-candidates", action="store_true")
     parser.add_argument("--score-base", action="store_true")
     parser.add_argument("--training-file", type=Path, action="append", default=[])
+    parser.add_argument("--fresh-overlap-policy", choices=("abort", "report"), default="abort")
     parser.add_argument("--training-recipe", help="recipe path or name known to have produced the evaluated model")
     parser.add_argument("--data-version", default="unknown", help="processed training-data version, for provenance")
     parser.add_argument("--processed-manifest-sha256", default="", help="SHA-256 of the processed-data manifest")
@@ -1096,6 +1143,7 @@ def main() -> None:
     parser.add_argument("--repair-sim", choices=("none", "strategy1"), default="none")
     parser.add_argument("--repair-max-steps", type=int, default=0)
     parser.add_argument("--record-row-times", action="store_true")
+    parser.add_argument("--strict-single-request", action="store_true")
     args = parser.parse_args()
     if args.batch_size < 1 or args.workers < 1:
         parser.error("--batch-size and --workers must be positive")

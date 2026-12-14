@@ -5,14 +5,20 @@ import json
 import math
 import os
 import re
+import signal
 import subprocess
+import sys
+import threading
 import time
+import traceback
 import urllib.request
 from pathlib import Path
 
 import modal
 
+from competition.initials.evaluation.jsonl import sha256_file, write_json
 from competition.initials.scripts.modal_checkpoints import link_checkpoints
+from competition.initials.scripts.modal_detached import wait_for_detached_call
 from competition.initials.scripts.recipe_pins import data_hash_pin_path
 
 _HERE = Path(__file__).resolve()
@@ -22,6 +28,12 @@ IMAGE_TAG = "public.ecr.aws/whitecircle/halo:hopper-1.3.0"
 VOLUME_NAME = "initials-halo-runs"
 SMOKE_STEPS = 5
 SMOKE_ROWS = 80
+REPRODUCE_COMMAND = ["bash", "submission/reproduce.sh"]
+REPRODUCE_DEFAULT_CAP_MINUTES = 300.0
+REPRODUCE_MAX_CAP_MINUTES = 300.0
+REPRODUCE_TIMEOUT_MARGIN_MINUTES = 10.0
+H100_HOURLY_COST_USD = 4.29
+NON_TRAINING_LIMIT_SECONDS = 30 * 60
 
 
 def require_clean_worktree() -> None:
@@ -319,6 +331,339 @@ def chain_billing_record(
     }
 
 
+def validate_reproduce_data_revision(value: str) -> str:
+    if not re.fullmatch(r"[0-9a-f]{40}", value):
+        raise ValueError("--data-revision must be a 40-character lowercase immutable public dataset commit")
+    return value
+
+
+def validate_reproduce_run_name(value: str) -> str:
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}", value):
+        raise ValueError("--run-name must start alphanumeric and contain only letters, numbers, dots, underscores or dashes")
+    return value
+
+
+def validate_reproduce_cap_minutes(value: float) -> float:
+    cap = float(value)
+    if not math.isfinite(cap) or cap <= 0 or cap > REPRODUCE_MAX_CAP_MINUTES:
+        raise ValueError(
+            f"--cap-minutes must be positive and at most {REPRODUCE_MAX_CAP_MINUTES:g} minutes"
+        )
+    return cap
+
+
+def reproduce_volume_root(run_name: str) -> Path:
+    return Path("/mnt/halo/reproduce") / validate_reproduce_run_name(run_name)
+
+
+def create_reproduce_root(path: Path) -> Path:
+    if path.exists():
+        raise FileExistsError(f"reproduce root already exists; choose a new run name: {path}")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.mkdir()
+    return path
+
+
+def reproduce_command() -> list[str]:
+    return list(REPRODUCE_COMMAND)
+
+
+def reproduce_environment(data_revision: str, root: Path, commit: str = "") -> dict[str, str]:
+    env = {
+        key: value
+        for key, value in os.environ.items()
+        if key not in {"HF_TOKEN", "HUGGING_FACE_HUB_TOKEN"} and not key.startswith("INITIALS_")
+    }
+    env["HF_HUB_DISABLE_IMPLICIT_TOKEN"] = "1"
+    env["HF_HOME"] = str(root / "hf")
+    env["HF_DATASETS_CACHE"] = str(root / "hf" / "datasets")
+    env["INITIALS_DATA_REVISION"] = validate_reproduce_data_revision(data_revision)
+    env["INITIALS_REPRODUCE_ROOT"] = str(root)
+    if commit:
+        env["INITIALS_EXPECTED_COMMIT"] = commit
+    return env
+
+
+def create_reproduce_runtime_dirs(root: Path) -> None:
+    (Path("/mnt/halo") / "tmp").mkdir(parents=True, exist_ok=True)
+    (root / "hf" / "datasets").mkdir(parents=True, exist_ok=True)
+
+
+def write_stdout_bytes(payload: bytes) -> None:
+    buffer = getattr(sys.stdout, "buffer", None)
+    if buffer is None:
+        sys.stdout.write(payload.decode(errors="replace"))
+        sys.stdout.flush()
+    else:
+        buffer.write(payload)
+        buffer.flush()
+
+
+def mirror_process_output(process: subprocess.Popen, log, lock: threading.Lock) -> None:
+    if process.stdout is None:
+        return
+    for chunk in iter(lambda: process.stdout.read(4096), b""):
+        with lock:
+            log.write(chunk)
+            log.flush()
+            write_stdout_bytes(chunk)
+
+
+def terminate_reproduce_process_group(process: subprocess.Popen) -> None:
+    try:
+        os.killpg(process.pid, signal.SIGTERM)
+    except ProcessLookupError:
+        return
+    try:
+        process.wait(timeout=10.0)
+        return
+    except subprocess.TimeoutExpired:
+        pass
+    try:
+        os.killpg(process.pid, signal.SIGKILL)
+    except ProcessLookupError:
+        return
+    process.wait(timeout=5.0)
+
+
+def write_tee_line(log, lock: threading.Lock, line: str) -> None:
+    payload = (line + "\n").encode("utf-8")
+    with lock:
+        log.write(payload)
+        log.flush()
+        write_stdout_bytes(payload)
+
+
+def run_reproduce_with_tee(
+    command: list[str],
+    log_path: Path,
+    env: dict[str, str],
+    cap_seconds: float,
+    prologue: list[str],
+    cwd: str = "/workspace",
+) -> dict[str, object]:
+    start = time.monotonic()
+    lock = threading.Lock()
+    log_path.parent.mkdir(parents=True, exist_ok=True)
+    with log_path.open("wb") as log:
+        for line in prologue:
+            write_tee_line(log, lock, line)
+        process = subprocess.Popen(
+            command,
+            cwd=cwd,
+            env=env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            start_new_session=True,
+        )
+        mirror = threading.Thread(target=mirror_process_output, args=(process, log, lock), daemon=True)
+        mirror.start()
+        cap_exceeded = False
+        while True:
+            try:
+                returncode = process.wait(timeout=0.2)
+                break
+            except subprocess.TimeoutExpired:
+                if time.monotonic() - start < cap_seconds:
+                    continue
+                cap_exceeded = True
+                write_tee_line(log, lock, f"reproduce_cap_exceeded_seconds={cap_seconds:.3f}")
+                terminate_reproduce_process_group(process)
+                returncode = process.wait()
+                break
+        mirror.join(timeout=10.0)
+    seconds = time.monotonic() - start
+    if cap_exceeded:
+        returncode = 124
+    return {"returncode": returncode, "seconds": seconds, "cap_exceeded": cap_exceeded, "log_path": str(log_path)}
+
+
+def final_artifact_values(path: Path) -> dict[str, str]:
+    values: dict[str, str] = {}
+    if not path.is_file():
+        return values
+    for line in path.read_text(encoding="utf-8").splitlines():
+        key, separator, value = line.partition("=")
+        if separator and re.fullmatch(r"[A-Z0-9_]+", key.strip()):
+            values[key.strip()] = value.strip()
+    return values
+
+
+def read_json_object(path: Path) -> dict[str, object]:
+    if not path.is_file():
+        return {}
+    try:
+        value = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return {}
+    return value if isinstance(value, dict) else {}
+
+
+def reproduce_phase_seconds(chain_receipt: dict[str, object], script_seconds: float) -> dict[str, float | None]:
+    stages = chain_receipt.get("stages") if isinstance(chain_receipt.get("stages"), dict) else {}
+
+    def stage_seconds(name: str) -> float | None:
+        stage = stages.get(name) if isinstance(stages, dict) else None
+        value = stage.get("seconds") if isinstance(stage, dict) else None
+        return float(value) if isinstance(value, int | float) else None
+
+    parent = stage_seconds("parent_training")
+    tail = stage_seconds("tail_training")
+    preparation = None
+    if parent is not None and tail is not None:
+        preparation = max(0.0, script_seconds - parent - tail)
+    return {"data_preparation": preparation, "parent_training": parent, "tail_training": tail}
+
+
+def reproduce_phase_records(chain_receipt: dict[str, object], script_seconds: float) -> dict[str, dict[str, object]]:
+    records = {}
+    for name, seconds in reproduce_phase_seconds(chain_receipt, script_seconds).items():
+        record: dict[str, object] = {"seconds": None, "billed_seconds": None}
+        if seconds is not None:
+            record["seconds"] = round(seconds, 3)
+            record["billed_seconds"] = math.ceil(seconds)
+            if name == "data_preparation":
+                record["within_non_training_limit"] = seconds <= NON_TRAINING_LIMIT_SECONDS
+        if name == "data_preparation":
+            record["non_training_limit_seconds"] = NON_TRAINING_LIMIT_SECONDS
+        records[name] = record
+    return records
+
+
+def reproduced_adapter_fields(final_dir: Path) -> dict[str, object]:
+    config_path = final_dir / "adapter_config.json"
+    weight_path = final_dir / "adapter_model.safetensors"
+    state_path = final_dir / "trainer_state.json"
+    state = read_json_object(state_path)
+    state_summary: dict[str, object] = {
+        "path": str(state_path),
+        "sha256": sha256_file(state_path) if state_path.is_file() else None,
+        "global_step": state.get("global_step"),
+        "max_steps": state.get("max_steps"),
+    }
+    return {
+        "path": str(final_dir),
+        "weight_sha256": sha256_file(weight_path) if weight_path.is_file() else None,
+        "config_sha256": sha256_file(config_path) if config_path.is_file() else None,
+        "trainer_state": state_summary,
+        "step": state.get("global_step"),
+    }
+
+
+def json_int(value: object) -> int | None:
+    return value if isinstance(value, int) and not isinstance(value, bool) else None
+
+
+def chain_checkpoint_step_summary(stage: object) -> dict[str, object]:
+    summary: dict[str, object] = {"checkpoint": None, "global_step": None, "max_steps": None}
+    if not isinstance(stage, dict):
+        return summary
+    checkpoint = stage.get("checkpoint")
+    if isinstance(checkpoint, str):
+        summary["checkpoint"] = checkpoint
+    for key in ("global_step", "max_steps"):
+        value = json_int(stage.get(key))
+        if summary[key] is None:
+            summary[key] = value
+    step_count = json_int(stage.get("step_count"))
+    if summary["global_step"] is None:
+        summary["global_step"] = step_count
+    if isinstance(checkpoint, str) and (summary["global_step"] is None or summary["max_steps"] is None):
+        state = read_json_object(Path(checkpoint) / "trainer_state.json")
+        for key in ("global_step", "max_steps"):
+            if summary[key] is None:
+                summary[key] = json_int(state.get(key))
+    return summary
+
+
+def chain_training_step_summaries(chain_receipt: dict[str, object]) -> dict[str, dict[str, object]]:
+    stages = chain_receipt.get("stages") if isinstance(chain_receipt.get("stages"), dict) else {}
+    parent_stage = stages.get("parent_training") if isinstance(stages, dict) else None
+    parent_checkpoint_stage = None
+    if isinstance(parent_stage, dict):
+        if isinstance(parent_stage.get("cooldown"), dict):
+            parent_checkpoint_stage = parent_stage["cooldown"]
+        else:
+            parent_checkpoint_stage = parent_stage.get("main")
+    tail_stage = stages.get("tail_training") if isinstance(stages, dict) else None
+    return {
+        "parent": chain_checkpoint_step_summary(parent_checkpoint_stage),
+        "tail": chain_checkpoint_step_summary(tail_stage),
+    }
+
+
+def reproduce_receipt_document(
+    root: Path,
+    run_name: str,
+    commit: str,
+    digest: str,
+    data_revision: str,
+    cap_minutes: float,
+    script: dict[str, object],
+    chain_receipt: dict[str, object],
+    artifact_values: dict[str, str],
+    modal_billed_seconds: int,
+) -> dict[str, object]:
+    reproduced = reproduced_adapter_fields(root / "shipped-checkpoint-1024")
+    script_seconds = float(script.get("seconds") or 0.0)
+    original = {
+        "artifact_id": artifact_values.get("ARTIFACT_ID"),
+        "checkpoint": artifact_values.get("ARTIFACT_CHECKPOINT"),
+        "weight_sha256": artifact_values.get("ARTIFACT_WEIGHT_SHA256"),
+        "config_sha256": artifact_values.get("ARTIFACT_CONFIG_SHA256"),
+        "trainer_state_sha256": artifact_values.get("ARTIFACT_TRAINER_STATE_SHA256"),
+    }
+    cap_seconds = cap_minutes * 60.0
+    trainer_state = reproduced["trainer_state"]
+    return {
+        "schema": 1,
+        "kind": "initials-reproduce",
+        "run_name": run_name,
+        "commit": commit,
+        "image_digest": digest,
+        "data_revision": data_revision,
+        "reproduce_root": str(root),
+        "command": reproduce_command(),
+        "environment": {
+            "HF_DATASETS_CACHE": str(root / "hf" / "datasets"),
+            "HF_HOME": str(root / "hf"),
+            "HF_HUB_DISABLE_IMPLICIT_TOKEN": "1",
+            "INITIALS_DATA_REVISION": data_revision,
+            "INITIALS_REPRODUCE_ROOT": str(root),
+        },
+        "script": script,
+        "chain_receipt": str(root / "chain" / "receipt.json"),
+        "phases": reproduce_phase_records(chain_receipt, script_seconds),
+        "chain_training_steps": chain_training_step_summaries(chain_receipt),
+        "reproduced": reproduced,
+        "reproduced_weight_sha256": reproduced["weight_sha256"],
+        "reproduced_config_sha256": reproduced["config_sha256"],
+        "trainer_state": trainer_state,
+        "step": reproduced["step"],
+        "original": original,
+        "verification": {
+            "config_sha256_matches_original": reproduced["config_sha256"] == original["config_sha256"],
+            "step_is_1024": reproduced["step"] == 1024 and trainer_state.get("max_steps") == 1024,
+            "weight_sha256_matches_original": reproduced["weight_sha256"] == original["weight_sha256"],
+            "weight_equality": "reported_only",
+            "config_and_step_equality": "enforced_by_reproduce_script",
+        },
+        "cap_minutes": cap_minutes,
+        "cap_seconds": cap_seconds,
+        "h100_hourly_cost_usd": H100_HOURLY_COST_USD,
+        "cap_cost_usd": round(H100_HOURLY_COST_USD * cap_seconds / 3600.0, 4),
+        "modal_billed_seconds": modal_billed_seconds,
+    }
+
+
+def write_reproduce_billing(record: dict[str, object], run_name: str) -> Path:
+    billing_dir = Path("/mnt/halo/billing")
+    billing_dir.mkdir(parents=True, exist_ok=True)
+    path = billing_dir / f"reproduce-{run_name}-{time.strftime('%Y%m%dT%H%M%SZ', time.gmtime())}.json"
+    write_json(path, record)
+    return path
+
+
 def rebuild_data() -> None:
     rc = run_checked(
         [
@@ -463,6 +808,83 @@ def chain(
     Path("/mnt/halo/billing", name).write_text(json.dumps(record, sort_keys=True) + "\n")
     volume.commit()
     return rc
+
+
+@app.function(
+    image=image,
+    gpu="H100",
+    volumes={"/mnt/halo": volume},
+    timeout=int((REPRODUCE_MAX_CAP_MINUTES + REPRODUCE_TIMEOUT_MARGIN_MINUTES) * 60),
+)
+def reproduce(run_name: str, data_revision: str, commit: str, digest: str, cap_minutes: float) -> int:
+    start = time.time()
+    cap_minutes = validate_reproduce_cap_minutes(cap_minutes)
+    data_revision = validate_reproduce_data_revision(data_revision)
+    run_name = validate_reproduce_run_name(run_name)
+    root = create_reproduce_root(reproduce_volume_root(run_name))
+    create_reproduce_runtime_dirs(root)
+    os.chdir("/workspace")
+    print_identity(commit, digest)
+    log_path = root / "reproduce.log"
+    command = reproduce_command()
+    env = reproduce_environment(data_revision, root, commit)
+    prologue = [
+        f"reproduce_checkout_commit={commit}",
+        "reproduce_checkout_clean_at_launch=true",
+        f"reproduce_data_revision={data_revision}",
+        f"reproduce_root={root}",
+        "command=" + " ".join(command),
+        f"reproduce_cap_minutes={cap_minutes}",
+    ]
+    failure = None
+    script: dict[str, object] = {"returncode": 1, "seconds": 0.0, "cap_exceeded": False, "log_path": str(log_path)}
+    try:
+        script = run_reproduce_with_tee(command, log_path, env, cap_minutes * 60.0, prologue)
+    except Exception as error:  # noqa: BLE001 - the volume receipt must exist even when the wrapper itself fails
+        failure = repr(error)
+        traceback.print_exc()
+    modal_billed = math.ceil(time.time() - start)
+    chain_receipt = read_json_object(root / "chain" / "receipt.json")
+    artifact = final_artifact_values(Path("submission/final-artifact.conf"))
+    receipt = reproduce_receipt_document(
+        root,
+        run_name,
+        commit,
+        digest,
+        data_revision,
+        cap_minutes,
+        script,
+        chain_receipt,
+        artifact,
+        modal_billed,
+    )
+    if failure is not None:
+        receipt["failure"] = failure
+    receipt_path = root / "reproduce-receipt.json"
+    write_json(receipt_path, receipt)
+    billing = {
+        "run_name": run_name,
+        "commit": commit,
+        "image_digest": digest,
+        "data_revision": data_revision,
+        "reproduce_root": str(root),
+        "receipt": str(receipt_path),
+        "log": str(log_path),
+        "billed_seconds": modal_billed,
+        "returncode": 1 if failure is not None else script["returncode"],
+        "phases": receipt["phases"],
+        "cap_minutes": cap_minutes,
+        "cap_cost_usd": receipt["cap_cost_usd"],
+    }
+    billing_path = write_reproduce_billing(billing, run_name)
+    print(f"reproduce_receipt={receipt_path}", flush=True)
+    print(f"reproduce_log={log_path}", flush=True)
+    print(f"modal_billed_seconds={modal_billed}", flush=True)
+    print(f"reproduce_billing={billing_path}", flush=True)
+    volume.commit()
+    if failure is not None:
+        raise RuntimeError(f"reproduce wrapper failed after writing {receipt_path}: {failure}")
+    return int(script["returncode"])
 
 
 @app.function(image=image, gpu="H100", volumes={"/mnt/halo": volume}, timeout=55 * 60)
@@ -646,6 +1068,9 @@ def main(
     skip_restore_check: bool = False,
     expected_adapter_hash: str = "",
     gradient_checkpointing: bool = False,
+    run_name: str = "",
+    data_revision: str = "",
+    cap_minutes: float = REPRODUCE_DEFAULT_CAP_MINUTES,
 ) -> None:
     commit = repo_commit()
     if mode in {"chain", "parent", "tail"} and repo_is_dirty():
@@ -684,6 +1109,22 @@ def main(
             commit,
             digest,
         )
+    elif mode == "reproduce":
+        validate_reproduce_run_name(run_name)
+        validate_reproduce_data_revision(data_revision)
+        cap_minutes = validate_reproduce_cap_minutes(cap_minutes)
+        require_clean_worktree()
+        call = reproduce.spawn(run_name, data_revision, commit, digest, cap_minutes)
+        result = wait_for_detached_call(call, "reproduce")
+        if result is None:
+            print(
+                "reproduce result not collected locally; the detached job keeps running; check its status before any retry",
+                file=sys.stderr,
+                flush=True,
+            )
+            rc = 1
+        else:
+            rc = int(result)
     elif mode in {"klrescue", "klrescue-smoke"}:
         if not initial_adapter:
             raise ValueError(f"{mode} needs --initial-adapter, a path in the run volume")
@@ -699,5 +1140,5 @@ def main(
                 recipe, initial_adapter, commit, digest, expected_adapter_hash, gradient_checkpointing
             )
     else:
-        raise ValueError("mode must be preflight, train, beam, chain, parent, tail, klrescue or klrescue-smoke")
+        raise ValueError("mode must be preflight, train, beam, chain, parent, tail, reproduce, klrescue or klrescue-smoke")
     raise SystemExit(rc)

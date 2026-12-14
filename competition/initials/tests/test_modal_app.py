@@ -1,7 +1,8 @@
+import json
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from competition.initials.scripts import modal_app
 
@@ -313,6 +314,279 @@ class ModalAppTest(unittest.TestCase):
         with patch("competition.initials.scripts.modal_app.subprocess.check_output", return_value=""):
             self.assertFalse(modal_app.repo_is_dirty())
 
+
+
+    def test_reproduce_revision_must_be_an_immutable_lowercase_commit(self):
+        valid = "ab1aa9571719e15153a97bf4495f39bbeb0f8613"
+        self.assertEqual(valid, modal_app.validate_reproduce_data_revision(valid))
+        for bad in ("main", "AB1AA9571719E15153A97BF4495F39BBEB0F8613", "ab1aa957", "z" * 40):
+            with self.subTest(bad=bad), self.assertRaisesRegex(ValueError, "40-character lowercase"):
+                modal_app.validate_reproduce_data_revision(bad)
+
+    def test_reproduce_entry_rejects_a_bad_revision_before_remote_launch(self):
+        with (
+            patch.object(modal_app, "repo_commit", return_value="c" * 40),
+            patch.object(modal_app, "image_digest", return_value="sha256:image"),
+            patch.object(modal_app, "require_clean_worktree") as clean,
+            patch.object(modal_app.reproduce, "remote") as remote,
+            self.assertRaisesRegex(ValueError, "40-character lowercase"),
+        ):
+            modal_app.main(mode="reproduce", run_name="run-1", data_revision="main")
+        clean.assert_not_called()
+        remote.assert_not_called()
+
+    def test_reproduce_volume_root_is_run_scoped_and_refuses_to_exist(self):
+        self.assertEqual(
+            Path("/mnt/halo/reproduce/r10-repro-run"),
+            modal_app.reproduce_volume_root("r10-repro-run"),
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory) / "reproduce" / "run-1"
+            created = modal_app.create_reproduce_root(root)
+            self.assertEqual(root, created)
+            with self.assertRaisesRegex(FileExistsError, "already exists"):
+                modal_app.create_reproduce_root(root)
+
+    def test_reproduce_command_is_exact_and_environment_is_explicit(self):
+        root = Path("/mnt/halo/reproduce/run-1")
+        revision = "ab1aa9571719e15153a97bf4495f39bbeb0f8613"
+        inherited = {
+            "HF_TOKEN": "token",
+            "HUGGING_FACE_HUB_TOKEN": "token",
+            "INITIALS_PREPARE_ONLY": "1",
+            "INITIALS_REBUILD_PARENT_DATA": "1",
+            "INITIALS_PARENT_DATA_DIR": "/tmp/parent",
+            "INITIALS_TAIL_ARTIFACT_DIR": "/tmp/tail",
+            "INITIALS_DATA_REPO": "example/other",
+            "INITIALS_ARTIFACT_ENV": "/tmp/artifact.conf",
+            "INITIALS_UNKNOWN_OVERRIDE": "1",
+        }
+        with patch.dict("os.environ", inherited):
+            env = modal_app.reproduce_environment(revision, root, "c" * 40)
+        self.assertEqual(["bash", "submission/reproduce.sh"], modal_app.reproduce_command())
+        self.assertEqual(revision, env["INITIALS_DATA_REVISION"])
+        self.assertEqual(str(root), env["INITIALS_REPRODUCE_ROOT"])
+        self.assertEqual("c" * 40, env["INITIALS_EXPECTED_COMMIT"])
+        self.assertEqual("1", env["HF_HUB_DISABLE_IMPLICIT_TOKEN"])
+        self.assertEqual(str(root / "hf"), env["HF_HOME"])
+        self.assertEqual(str(root / "hf" / "datasets"), env["HF_DATASETS_CACHE"])
+        self.assertNotIn("HF_TOKEN", env)
+        self.assertNotIn("HUGGING_FACE_HUB_TOKEN", env)
+        self.assertEqual(
+            {"INITIALS_DATA_REVISION", "INITIALS_REPRODUCE_ROOT", "INITIALS_EXPECTED_COMMIT"},
+            {key for key in env if key.startswith("INITIALS_")},
+        )
+
+    def test_reproduce_tee_writes_stdout_and_stderr_to_the_volume_log(self):
+        with tempfile.TemporaryDirectory() as directory:
+            log = Path(directory) / "reproduce.log"
+            result = modal_app.run_reproduce_with_tee(
+                ["/bin/bash", "-c", "printf 'out\\n'; printf 'err\\n' >&2"],
+                log,
+                {},
+                5.0,
+                ["command=bash submission/reproduce.sh"],
+                cwd="/",
+            )
+            content = log.read_text(encoding="utf-8")
+        self.assertEqual(0, result["returncode"])
+        self.assertFalse(result["cap_exceeded"])
+        self.assertIn("command=bash submission/reproduce.sh\n", content)
+        self.assertIn("out\n", content)
+        self.assertIn("err\n", content)
+
+    def test_reproduce_cap_stops_the_script_process_group(self):
+        with tempfile.TemporaryDirectory() as directory:
+            log = Path(directory) / "reproduce.log"
+            result = modal_app.run_reproduce_with_tee(
+                ["/bin/bash", "-c", "printf 'start\\n'; sleep 10"],
+                log,
+                {},
+                0.2,
+                [],
+                cwd="/",
+            )
+            content = log.read_text(encoding="utf-8")
+        self.assertEqual(124, result["returncode"])
+        self.assertTrue(result["cap_exceeded"])
+        self.assertLess(result["seconds"], 5.0)
+        self.assertIn("start\n", content)
+        self.assertIn("reproduce_cap_exceeded_seconds", content)
+
+    def test_reproduce_receipt_contains_identity_phase_and_original_fields(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            final = root / "shipped-checkpoint-1024"
+            final.mkdir()
+            (final / "adapter_config.json").write_text('{"r":16}\n', encoding="utf-8")
+            (final / "adapter_model.safetensors").write_bytes(b"weights")
+            (final / "trainer_state.json").write_text(
+                json.dumps({"global_step": 1024, "max_steps": 1024}), encoding="utf-8"
+            )
+            chain_dir = root / "chain"
+            parent_checkpoint = chain_dir / "training" / "parent-main" / "checkpoint-13252"
+            tail_checkpoint = chain_dir / "training" / "tail" / "checkpoint-1024"
+            parent_checkpoint.mkdir(parents=True)
+            tail_checkpoint.mkdir(parents=True)
+            (parent_checkpoint / "trainer_state.json").write_text(
+                json.dumps({"global_step": 13252, "max_steps": 13252}), encoding="utf-8"
+            )
+            (tail_checkpoint / "trainer_state.json").write_text(
+                json.dumps({"global_step": 1024, "max_steps": 1024}), encoding="utf-8"
+            )
+            (chain_dir / "receipt.json").write_text(
+                json.dumps(
+                    {
+                        "stages": {
+                            "parent_training": {
+                                "seconds": 10.0,
+                                "main": {"checkpoint": str(parent_checkpoint), "step_count": 13252},
+                            },
+                            "tail_training": {
+                                "seconds": 20.0,
+                                "checkpoint": str(tail_checkpoint),
+                                "step_count": 1024,
+                            },
+                        }
+                    }
+                ),
+                encoding="utf-8",
+            )
+            chain_receipt = json.loads((chain_dir / "receipt.json").read_text(encoding="utf-8"))
+            artifact = {
+                "ARTIFACT_ID": "friday-instruction-tail/checkpoint-1024",
+                "ARTIFACT_CHECKPOINT": "checkpoint-1024",
+                "ARTIFACT_WEIGHT_SHA256": modal_app.sha256_file(final / "adapter_model.safetensors"),
+                "ARTIFACT_CONFIG_SHA256": modal_app.sha256_file(final / "adapter_config.json"),
+                "ARTIFACT_TRAINER_STATE_SHA256": modal_app.sha256_file(final / "trainer_state.json"),
+            }
+            receipt = modal_app.reproduce_receipt_document(
+                root,
+                "run-1",
+                "c" * 40,
+                "sha256:image",
+                "ab1aa9571719e15153a97bf4495f39bbeb0f8613",
+                300.0,
+                {"returncode": 0, "seconds": 100.0, "cap_exceeded": False, "log_path": str(root / "reproduce.log")},
+                chain_receipt,
+                artifact,
+                101,
+            )
+        self.assertEqual("initials-reproduce", receipt["kind"])
+        self.assertEqual(["bash", "submission/reproduce.sh"], receipt["command"])
+        self.assertEqual(artifact["ARTIFACT_WEIGHT_SHA256"], receipt["reproduced"]["weight_sha256"])
+        self.assertEqual(artifact["ARTIFACT_CONFIG_SHA256"], receipt["reproduced"]["config_sha256"])
+        self.assertEqual(1024, receipt["reproduced"]["trainer_state"]["global_step"])
+        self.assertEqual(1024, receipt["reproduced"]["step"])
+        self.assertEqual(artifact["ARTIFACT_WEIGHT_SHA256"], receipt["reproduced_weight_sha256"])
+        self.assertEqual(artifact["ARTIFACT_CONFIG_SHA256"], receipt["reproduced_config_sha256"])
+        self.assertEqual(1024, receipt["trainer_state"]["global_step"])
+        self.assertEqual(1024, receipt["step"])
+        self.assertEqual(artifact["ARTIFACT_WEIGHT_SHA256"], receipt["original"]["weight_sha256"])
+        self.assertEqual(artifact["ARTIFACT_CONFIG_SHA256"], receipt["original"]["config_sha256"])
+        self.assertEqual(artifact["ARTIFACT_TRAINER_STATE_SHA256"], receipt["original"]["trainer_state_sha256"])
+        self.assertTrue(receipt["verification"]["config_sha256_matches_original"])
+        self.assertTrue(receipt["verification"]["step_is_1024"])
+        self.assertTrue(receipt["verification"]["weight_sha256_matches_original"])
+        self.assertEqual("reported_only", receipt["verification"]["weight_equality"])
+        self.assertEqual(13252, receipt["chain_training_steps"]["parent"]["global_step"])
+        self.assertEqual(13252, receipt["chain_training_steps"]["parent"]["max_steps"])
+        self.assertEqual(1024, receipt["chain_training_steps"]["tail"]["global_step"])
+        self.assertEqual(1024, receipt["chain_training_steps"]["tail"]["max_steps"])
+        self.assertEqual(70.0, receipt["phases"]["data_preparation"]["seconds"])
+        self.assertEqual(10, receipt["phases"]["parent_training"]["billed_seconds"])
+        self.assertEqual(20, receipt["phases"]["tail_training"]["billed_seconds"])
+        self.assertEqual(21.45, receipt["cap_cost_usd"])
+
+    def test_reproduce_entry_spawns_and_waits_for_the_detached_call(self):
+        revision = "ab1aa9571719e15153a97bf4495f39bbeb0f8613"
+        call = Mock()
+        call.object_id = "fc-reproduce"
+        with (
+            patch.object(modal_app, "repo_commit", return_value="c" * 40),
+            patch.object(modal_app, "image_digest", return_value="sha256:image"),
+            patch.object(modal_app, "require_clean_worktree") as clean,
+            patch.object(modal_app.reproduce, "spawn", return_value=call) as spawn,
+            patch.object(modal_app, "wait_for_detached_call", return_value=0) as wait,
+            self.assertRaises(SystemExit) as raised,
+        ):
+            modal_app.main(mode="reproduce", run_name="run-1", data_revision=revision, cap_minutes=12.5)
+        self.assertEqual(0, raised.exception.code)
+        clean.assert_called_once_with()
+        spawn.assert_called_once_with("run-1", revision, "c" * 40, "sha256:image", 12.5)
+        wait.assert_called_once_with(call, "reproduce")
+        source = Path(modal_app.__file__).read_text(encoding="utf-8")
+        self.assertIn("reproduce.spawn(", source)
+        self.assertNotIn("reproduce.remote(", source)
+
+    def test_reproduce_entry_tolerates_a_transient_connection_error(self):
+        class Call:
+            object_id = "fc-reproduce"
+
+            def __init__(self):
+                self.calls = 0
+
+            def get(self, timeout):
+                self.calls += 1
+                if self.calls == 1:
+                    raise ConnectionError("Deadline exceeded")
+                return 0
+
+        revision = "ab1aa9571719e15153a97bf4495f39bbeb0f8613"
+        call = Call()
+        with (
+            patch.object(modal_app, "repo_commit", return_value="c" * 40),
+            patch.object(modal_app, "image_digest", return_value="sha256:image"),
+            patch.object(modal_app, "require_clean_worktree"),
+            patch.object(modal_app.reproduce, "spawn", return_value=call),
+            patch("time.sleep"),
+            self.assertRaises(SystemExit) as raised,
+        ):
+            modal_app.main(mode="reproduce", run_name="run-1", data_revision=revision, cap_minutes=12.5)
+        self.assertEqual(0, raised.exception.code)
+        self.assertEqual(2, call.calls)
+
+    def test_reproduce_remote_writes_receipt_billing_and_propagates_failure(self):
+        revision = "ab1aa9571719e15153a97bf4495f39bbeb0f8613"
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory) / "run"
+            root.mkdir()
+            log_path = root / "reproduce.log"
+            billing_path = Path(directory) / "billing.json"
+            script = {"returncode": 7, "seconds": 12.5, "cap_exceeded": False, "log_path": str(log_path)}
+            volume = Mock()
+
+            def write_billing(record, run_name):
+                billing_path.write_text(json.dumps(record, sort_keys=True) + "\n", encoding="utf-8")
+                return billing_path
+
+            with (
+                patch.object(modal_app, "volume", volume),
+                patch.object(modal_app, "create_reproduce_root", return_value=root) as create_root,
+                patch.object(modal_app, "create_reproduce_runtime_dirs"),
+                patch.object(modal_app.os, "chdir"),
+                patch.object(modal_app, "print_identity"),
+                patch.object(modal_app, "run_reproduce_with_tee", return_value=script) as runner,
+                patch.object(modal_app, "final_artifact_values", return_value={}) as artifact_parser,
+                patch.object(modal_app, "write_reproduce_billing", side_effect=write_billing) as write_billing_mock,
+            ):
+                rc = modal_app.reproduce.local("run-1", revision, "c" * 40, "sha256:image", 12.5)
+
+            receipt_path = root / "reproduce-receipt.json"
+            self.assertEqual(7, rc)
+            create_root.assert_called_once_with(Path("/mnt/halo/reproduce/run-1"))
+            runner.assert_called_once()
+            artifact_parser.assert_called_once()
+            volume.commit.assert_called_once_with()
+            write_billing_mock.assert_called_once()
+            self.assertTrue(receipt_path.is_file())
+            self.assertTrue(billing_path.is_file())
+            receipt = json.loads(receipt_path.read_text(encoding="utf-8"))
+            billing = json.loads(billing_path.read_text(encoding="utf-8"))
+            self.assertEqual(str(receipt_path), billing["receipt"])
+            self.assertEqual(str(log_path), billing["log"])
+            self.assertEqual(7, receipt["script"]["returncode"])
+            self.assertEqual(7, billing["returncode"])
 
 if __name__ == "__main__":
     unittest.main()

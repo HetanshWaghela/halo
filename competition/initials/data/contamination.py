@@ -5,6 +5,12 @@ import unicodedata
 from collections import defaultdict
 from pathlib import Path
 
+PINNED_ROUND10_TRAINING_STAGE_SHA256 = {
+    "parent": "58db44304b5758eddb76caff94508bac88ba1c521ab8b00b39b0f230985f7438",
+    "replay": "af40d15af19bb5617cd05d499eabdfa25990bdae9564b2520d4631c2eaab1232",
+    "tail": "cf82ed9b80b9c53e9235dd9b55013e2e0b133e19e1d5d29890488bc57cc7bf73",
+}
+
 
 def normalize_words(text: str) -> str:
     chars = []
