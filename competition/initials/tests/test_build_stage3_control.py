@@ -1,4 +1,5 @@
 import json
+import os
 import tempfile
 import unittest
 from pathlib import Path
@@ -17,7 +18,7 @@ from competition.initials.scripts.build_stage3_control import (
     repair_control_rows,
 )
 
-PINNED_CONTROL = Path("/Users/Hetansh/halo-comp/research-r10/wce-fix/out/launch/weighted-arms-v1/arm-ce.jsonl")
+PINNED_CONTROL = Path(os.environ.get("INITIALS_PINNED_CONTROL", "arm-ce.jsonl"))
 
 
 def typing_row(row_id, target, letters=None):

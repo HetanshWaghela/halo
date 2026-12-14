@@ -40,7 +40,7 @@ tags:
 
 # Initials training and evaluation data
 
-This dataset is for the White Circle Halo Competition. It contains the complete public training data for the first-letter typing LoRA adapter on `nvidia/NVIDIA-Nemotron-3.5-Bolt-E2B-BF16`, the tail inputs needed to audit that data, and the frozen evaluation panels. The adapter is a text-prediction component for augmentative and alternative communication interfaces.
+This dataset is for the White Circle Halo Competition. Public writeup: [First-letter typing with Nemotron](https://huggingface.co/spaces/hetanshwaghela/initials-aac-writeup). It contains the complete public training data for the first-letter typing LoRA adapter on `nvidia/NVIDIA-Nemotron-3.5-Bolt-E2B-BF16`, the tail inputs needed to audit that data, and the frozen evaluation panels. The adapter is a text-prediction component for augmentative and alternative communication interfaces.
 
 The training data has two parts. The v3 parent trained on `parent/train.jsonl` and `replay/general-sd.jsonl`, in that order. The instruction tail then trained on `tail/tail.jsonl` alone. The exact input order matters because the parent recipe concatenates its two files in recipe order.
 

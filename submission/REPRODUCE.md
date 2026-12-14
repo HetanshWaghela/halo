@@ -4,7 +4,7 @@
 
 This reproduction plan covers one artifact, checkpoint 1,024 from the instruction-repair stage. The data preparation path has been checked on CPU with the exact staged input bytes. The full one-H100 first-stage plus repair-stage training chain was rerun from a clean checkout; the result is below.
 
-The complete training dataset is staged locally, including the 200,000-row first-stage `train.jsonl`. The immutable public dataset revision is `ab1aa9571719e15153a97bf4495f39bbeb0f8613`, pinned into `submission/reproduce.sh` as its default.
+The complete training dataset is public on Hugging Face, including the 200,000-row first-stage `train.jsonl`. The immutable public dataset revision is `ab1aa9571719e15153a97bf4495f39bbeb0f8613`, pinned into `submission/reproduce.sh` as its default.
 
 The First Lost Word experiment missed its pre-registered ship gate, and the two later training candidates failed confirmation, so checkpoint 1,024 remains the measured artifact. Its identity and hashes are centralized in `submission/final-artifact.conf`.
 
@@ -33,7 +33,7 @@ The four registered comparisons were tested in a fixed order, each counting only
 
 All four comparisons pass. S2 and S4 are deliberately lopsided. Only the adapter's first raw draw counts, and a draw that breaks the typed letters is a miss. A base system is credited if any of its letter-valid draws matches the intended words, and invalid draws are never replaced. That is an upper bound for any selector working on the base model's fixed pool; it does not measure a working reranker, runtime or conversation speed. Every seed is positive on all four comparisons. In a sensitivity analysis on the 100 stand-alone turns alone, all four lower bounds also stay above zero; S4 there is +6.00 points, 95% interval [2.00, 10.34].
 
-The fresh top-3 rate, 42.05%, is lower than the frozen-panel mean of 59.15%. Stand-alone fresh turns score 95 of 300 cases (31.66%) and paired turns 122 of 216 (56.48%). On the 168 fresh turns that are neither exact matches nor near-duplicates of the training text by the evaluation's matching rule, the adapter scores 211 of 504 cases (41.86%), close to the 44.23% the frozen panels give on unseen, non-near-duplicate wording.
+The fresh top-3 rate, 42.05%, is lower than the frozen-panel mean of 59.15%. Stand-alone fresh turns score 95 of 300 cases (31.66%) and paired turns 122 of 216 (56.48%). On the 168 fresh turns that are neither exact matches nor near-duplicates of the training text by the evaluation's matching rule, the adapter scores 211 of 504 cases (41.86%), close to the 44.22% the frozen panels give on unseen, non-near-duplicate wording.
 
 A separate diagnostic on the 36 pairs scores both supplied replies under each conversation history instead of generating. The preference changed in the expected direction in 50 of 72 directional checks for the adapter and 30 of 72 for the four-example base model. The adapter responds to the conversation, but this is a scoring diagnostic, not a generation result, and its 72 checks come from 36 pairs.
 
@@ -41,7 +41,7 @@ Limits: one person wrote all 172 turns, so phrasing and topics reflect one write
 
 ### From-scratch reproduction
 
-On one H100, the training command `bash submission/reproduce.sh` completed from scratch from launcher revision `80da7abc`, with the public dataset revision `ab1aa9571719e15153a97bf4495f39bbeb0f8613` supplied through `INITIALS_DATA_REVISION`; the publication step later writes that revision into the script as its default. The script and recipe files matched this branch before that pinning. The container had no Git metadata, so the commit is the one the launcher reported. The rerun billed 14,265 seconds, about 238 minutes: 131 seconds of data preparation, 13,068 seconds of first-stage training, 1,056 seconds of repair training and 10 more billed seconds outside those phases. The training-file hashes, the 13,252 and 1,024 optimizer-step counts, the adapter restore check and the adapter configuration hash all matched the shipped run.
+On one H100, the training command `bash submission/reproduce.sh` completed from scratch from launcher revision `80da7abc`, with the public dataset revision `ab1aa9571719e15153a97bf4495f39bbeb0f8613` supplied through `INITIALS_DATA_REVISION`; the published script now pins that same revision by default. The wrapper script and recipe files matched this branch before that pinning; the training-chain script it calls was changed afterwards by a tested merge, so the rerun does not cover its final bytes. The container had no Git metadata, so the commit is the one the launcher reported. The rerun billed 14,265 seconds, about 238 minutes: 131 seconds of data preparation, 13,068 seconds of first-stage training, 1,056 seconds of repair training and 10 more billed seconds outside those phases. The training-file hashes, the 13,252 and 1,024 optimizer-step counts, the adapter restore check and the adapter configuration hash all matched the shipped run.
 
 The resulting weights differ. The reproduced adapter has SHA-256 `9685d9eb93f922978dc21dfeaf5d5c71b294b646463e94a53c8ab41c6ac03fc4`; the shipped adapter has `7e8c17b0174984f89546de06d92321bf6c29f2ef606317065b1d6a0250cd8560`. Deterministic execution was not demonstrated: the recipes fix seed 42 and data seed 42 but do not switch on deterministic GPU kernels. Across the 205 adapted weight matrices, the median cosine similarity between the two LoRA updates is 0.924 (minimum 0.647). Over all matrices together, the Frobenius norm of the difference between the two updates is 36% of the shipped update's norm, while the two updates have almost the same total norm (ratio 0.999). These numbers describe the weights, not accuracy.
 
@@ -138,7 +138,7 @@ The updated script's pre-publication preparation path was run on CPU with the st
 - the assembled repair mixture had 16,384 rows, 14,336 typing rows, 2,048 replay rows, 1,025 binding rule rows, `layout_valid=True` and `over1024=0`;
 - the assembled repair-mixture SHA-256 matched `cf82ed9b80b9c53e9235dd9b55013e2e0b133e19e1d5d29890488bc57cc7bf73`.
 
-No GPU training was run during this package preparation. The original integrated training run's trainer state records global step 1,024 of 1,024, final logged loss 0.2202 and final mean token accuracy 0.9650.
+The preparation-only check ran on CPU; the separate end-to-end retrain ran on one H100. The original integrated training run's trainer state records global step 1,024 of 1,024, final logged loss 0.2202 and final mean token accuracy 0.9650.
 
 The original first-stage run billed 10,603 Modal seconds and the repair stage billed 952 Modal seconds, for 11,555 seconds or 192.58 minutes in all. The manifest's run time, 238 minutes, comes instead from the from-scratch rerun of the full command, 14,265 billed seconds.
 
@@ -171,25 +171,25 @@ Panel values are means over seeds 42, 17 and 73. Every row uses 128 draws, tempe
 
 | frozen panel | plain base | four-shot base | measured adapter |
 |---|---:|---:|---:|
-| `tm1-cai` | 0.16% | 8.31% | 64.20% |
+| `tm1-cai` | 0.16% | 8.31% | 64.19% |
 | `turk` | 0.00% | 9.62% | 69.96% |
-| `turk-corrected` | 0.00% | 10.67% | 72.33% |
+| `turk-corrected` | 0.00% | 10.68% | 72.33% |
 | `dev` | 0.20% | 0.80% | 51.33% |
-| `tm3` | 3.25% | 10.40% | 46.59% |
+| `tm3` | 3.25% | 10.41% | 46.58% |
 | `tm1` first 1,000 | 1.10% | 6.47% | 50.50% |
-| equal-weight mean | 0.78% | 7.71% | 59.15% |
-| micro mean | 0.93% | 7.16% | 56.09% |
+| equal-weight mean | 0.79% | 7.72% | 59.15% |
+| micro mean | 0.94% | 7.16% | 56.09% |
 
 Per-seed equal-weight means:
 
 | seed | plain base | four-shot base | measured adapter | adapter minus four-shot |
 |---:|---:|---:|---:|---:|
-| 42 | 0.79% | 7.69% | 58.94% | +51.25 points |
-| 17 | 0.74% | 7.70% | 59.37% | +51.67 points |
-| 73 | 0.82% | 7.74% | 59.14% | +51.40 points |
-| mean | 0.78% | 7.71% | 59.15% | +51.44 points |
+| 42 | 0.79% | 7.70% | 58.94% | +51.25 points |
+| 17 | 0.74% | 7.70% | 59.36% | +51.67 points |
+| 73 | 0.83% | 7.75% | 59.14% | +51.39 points |
+| mean | 0.79% | 7.72% | 59.15% | +51.44 points |
 
-The adapter gain over the plain base is +58.37 points. The comparison validator recomputed 18,858 base rows from their row files across the plain and four-shot runs. The adapter rows were validated from their summaries, with zero fallback rows and exact matches to the committed panel hashes, row counts, seeds, sampler, decoder and scorer.
+The adapter gain over the plain base is +58.36 points. An earlier comparison validator recomputed 18,858 base rows from their row files across the plain and four-shot runs. The adapter rows were validated from their summaries, with zero fallback rows and exact matches to the committed panel hashes, row counts, seeds, sampler, decoder and scorer.
 
 ### Evaluation cost
 
@@ -201,15 +201,15 @@ Selected measured Modal bills for the final evidence are 4,023 seconds, about $4
 
 ### General capability check
 
-The full 1,428-item general check ran at seeds 42, 17 and 73. Instruction drops were 2.01, 1.34 and 1.34 points, mean 1.57 and worst 2.01. Length-cap excesses were +1, +4 and +1, mean +2.00. The worst other-category drop was 1.00 point. On 154 checks in 135 held-out rule-family items at seed 42, the repair stage's regression minus the first-stage adapter's regression was -3.90 points [-8.44, 0.00], and the repair stage's drop against the base was 0.0 points.
+The full 1,428-item general check ran at seeds 42, 17 and 73. Instruction drops were 2.02, 1.35 and 1.35 points, mean 1.57 and worst 2.02. Length-cap excesses were +1, +4 and +1, mean +2.00. The worst other-category drop was 1.00 point. On 154 checks in 135 held-out rule-family items at seed 42, the repair stage's regression minus the first-stage adapter's regression was -3.90 points [-8.44, 0.00], and the repair stage's drop against the base was 0.0 points.
 
 ### Decoder and interaction checks
 
-On 900 paired calibration rows at seed 42, two-stage exact search tied 128-draw filtering, with paired exact@3 gain -0.20 points [-1.76, +1.31]. The public evaluation command therefore keeps 128-draw filtering. The two-stage path can use a quarter of the sampling guesses, but exact search adds latency on selected rows.
+On 900 paired calibration rows at seed 42, two-stage exact search changed exact@3 by -0.20 points [-1.76, +1.31] against 128-draw filtering, which does not rule out a one-point difference either way. The public evaluation command therefore keeps 128-draw filtering. The two-stage path can use a quarter of the sampling guesses, but exact search adds latency on selected rows.
 
-A separate saved-pool replay diagnostic measured extra-letter value without running a product decoder. Exact@3 rose from 56.59 percent with no extra letters to 59.63 percent with one model-chosen extra letter, 61.18 percent with two, 61.76 percent with three and 62.86 percent with every word spelled. On rows selected for deep search, one model-chosen letter gained +1.69 points [+1.19, +2.24] at 0.275 extra letters per row. It does not measure a decoded feature, and no extra-letter feature is shipped in the measured artifact.
+A separate saved-pool replay diagnostic measured extra-letter value without running a product decoder. Exact@3 rose from 56.59 percent with no extra letters to 59.63 percent with one model-chosen extra letter, 61.18 percent with two, 61.76 percent with three and 62.85 percent after supplying the second letter at every eligible slot in the saved list. On rows selected for deep search, one model-chosen letter gained +1.69 points [+1.19, +2.24] at 0.275 extra letters per row. It does not measure a decoded feature, and no extra-letter feature is shipped in the measured artifact.
 
-On 100 synthetic name rows, exact@3 rose from 7 percent without memory text to 54 percent with user-provided memory text under the 32-draw constrained sampled decoder. On 50 control rows that need no remembered name, top-three success went from 26 to 29 when memory was added: 4 controls gained and 1 lost its correct answer (row tm2d-000008-t05-clean), so memory can displace a correct guess. With at most two correction searches, final success was 44 of 50 augmentative and alternative communication (AAC) dialogue rows after a 36-of-50 first screen and 40 of 50 development rows after a 22-of-50 first screen. The measured correction runs had zero regressions, zero locked-word violations and zero typed-letter violations. The correction user is simulated.
+On 100 synthetic name rows, exact@3 rose from 7 percent without memory text to 54 percent with user-provided memory text with 32 raw draws followed by letter filtering. On 50 control rows that need no remembered name, top-three success went from 26 to 29 when memory was added: 4 controls gained and 1 lost its correct answer (row tm2d-000008-t05-clean), so memory can displace a correct guess. With at most two correction searches, final success was 44 of 50 augmentative and alternative communication (AAC) dialogue rows after a 36-of-50 first screen and 40 of 50 development rows after a 22-of-50 first screen. The measured correction runs had zero regressions, zero locked-word violations and zero typed-letter violations. The correction user is simulated.
 
 The sealed fresh evaluation of the final artifact ran once; its result is at the top of this file. The fresh sentences stay private and were not used for training or selection.
 
@@ -252,7 +252,7 @@ Control checks that repeated the clean run, replaced a position with itself or t
 
 At least one of the four single-cue preferences reversed in 61 of 126 dialogues after the late-read replacement. The separate counts were 27 of 126 for the true cue at the intended position, 32 of 126 for the rival cue at the intended position, 3 of 126 for the true cue at the decoy position and 1 of 126 for the rival cue at the decoy position. No dialogue reversed in all four single-cue tests.
 
-With the adapter disabled, the same late-read drop was 0.06 nats [0.00, 0.13]. The paired adapter-minus-disabled difference was 5.84 nats [5.23, 6.33], positive in 126 of 126 dialogues. This comparison used the plain prompt, where the base model is off-task. It shows that the adapter adds this late-read dependence on that prompt. It does not show that a base model prompted with four examples lacks the dependence.
+With the adapter disabled, the same late-read drop was 0.06 nats [0.00, 0.13]. The paired adapter-minus-disabled difference was 5.83 nats [5.23, 6.33], positive in 126 of 126 dialogues. This comparison used the plain prompt, where the base model is off-task. It shows that the adapter adds this late-read dependence on that prompt. It does not show that a base model prompted with four examples lacks the dependence.
 
 The two experiments are separate. They do not show that the late reads explain the simultaneous exchange. A smaller roughly 0.8-nat path before block 14 remains when the four later reads are replaced, and a 0.25-nat decoy-position effect remains outside those reads.
 

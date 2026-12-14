@@ -2,16 +2,16 @@
 
 Team lead: @HetanshWaghela
 
-After post-training, Nemotron 3.5 Bolt E2B recovers the intended sentence in three suggestions 59.15% of the time on the frozen panels, where even perfect selection from the valid 128-guess pool of the four-shot base model could recover only 8.27%. The same frozen comparison shows that post-training raises raw letter-valid generation from 9.62% to 74.68% before ranking.
+After post-training, Nemotron 3.5 Bolt E2B recovers the intended sentence in three suggestions 59.15% of the time on the frozen panels, where even perfect selection from the letter-valid subset of 128 raw guesses of the four-shot base model could recover only 8.27%. The same frozen comparison shows that post-training raises raw letter-valid generation from 9.62% to 74.68% before ranking.
 
 | Measurement | Plain base | Four-shot base | Shipped adapter |
 |---|---:|---:|---:|
 | Raw samples satisfying the initials | 2.37% | 9.62% | 74.68% |
-| Intended sentence anywhere in the valid 128-sample pool | 0.78% | 8.27% | 68.14% |
-| Exact@3 | 0.78% | 7.71% | 59.15% |
-| Exact@3 on unseen, non-near-duplicate wording | 0.16% | 2.51% | 44.23% |
+| Intended sentence anywhere in the letter-valid subset of 128 raw samples | 0.79% | 8.28% | 68.13% |
+| Exact@3 | 0.79% | 7.72% | 59.15% |
+| Exact@3 on unseen, non-near-duplicate wording | 0.17% | 2.52% | 44.22% |
 
-On 172 new conversational turns, sealed before the registered evaluation and evaluated once, the adapter put the intended sentence in its top three suggestions in 217 of 516 turn-seed cases (42.05%), against 7 (1.36%) for the four-shot base model. Its first raw draw alone matched in 57 cases (11.04%), more often than the base model's letter-valid draws contained the intended sentence at all: 7 cases with four examples, 24 with regex decoding. All four registered comparisons passed (Section 8). Percentages in this document are rounded to two decimals; the manifest and evidence hold the exact values.
+On 172 new conversational turns, sealed before the registered evaluation and evaluated once, the adapter put the intended sentence in its top three suggestions in 217 of 516 turn-seed cases (42.05%), against 7 (1.36%) for the four-shot base model. Its first raw draw alone matched in 57 cases (11.04%), more often than the base model's letter-valid draws contained the intended sentence at all: 7 cases with four examples, 24 with regex decoding. All four registered comparisons passed (Section 8). Reported accuracy gains and adapter rates are rounded down, comparison rates up and interval ends outward; exact counts, the manifest and the evidence hold the exact values.
 
 This entry post-trains `nvidia/NVIDIA-Nemotron-3.5-Bolt-E2B-BF16`, revision `a72c56a64fbff24246ca8ffb44e7e445c1d08631`, for first-letter sentence expansion in augmentative and alternative communication (AAC). The input is the conversation plus the first letter of each intended word. With constrained decoding, the output is a small ranked set of complete sentences that obey those letters. The shipped artifact is a LoRA adapter; constrained decoding is part of the evaluation stack around it.
 
@@ -35,19 +35,19 @@ The next-stage diagnostic asked whether the model's first unresolved word could 
 
 The failure analysis used 3,024 saved validation rows and compared the shipped adapter's sampled guesses with its deeper exact-search candidates. Exact@3 means that at least one of the first three displayed sentences exactly matches the intended words after the evaluation normalization.
 
-Most failure happens before ranking. In final exact@3 misses, the intended sentence is absent from every saved candidate pool in 83.7% of cases [81.6, 85.8]. Ranking cannot recover those rows because the right sentence was never generated. The strict oracle headroom from exact-search candidates already sitting at ranks 4 to 10 is only 3.02 equal-weighted panel points, or 4.30 points when every deeper candidate is counted. Pool-absent misses exactly one word away from a displayed sentence account for 15.55 points. That anatomy motivated training generation directly.
+Most failure happens before ranking. In final exact@3 misses, the intended sentence is absent from every saved candidate pool in 83.7% of cases [81.6, 85.8], averaging three validation panels equally (1,012 of 1,210 misses pooled). Ranking cannot recover those rows because the right sentence was never generated. The strict oracle headroom from exact-search candidates already sitting at ranks 4 to 10 is only 3.02 equal-weighted panel points, or 4.30 points when every deeper candidate is counted. Pool-absent misses exactly one word away from a displayed sentence account for 15.55 points. That anatomy motivated training generation directly.
 
-The uncertainty result is a system capability of the trained adapter plus the constrained sampling stack. It does not compare training against the base model. The system carries usable information about where it is uncertain. The agreement share of the most common sampled candidate predicts final exact@3 with an equal-weighted AUROC of 0.855. On 482 one-word-away misses where the wrong position is unambiguous, the most uncertain word position is the wrong one 58.1% of the time [53.9, 62.4], against 16.9% for a random position. For proper names the rate is 81.0% [72.2, 89.5]. The signal is uncalibrated, and it is much weaker on long turns. It is evidence that the model localizes some of its own errors; a stand-alone confidence score remains unmeasured.
+The uncertainty result is a system capability of the trained adapter plus the constrained sampling stack. It does not compare training against the base model. The system carries usable information about where it is uncertain. The agreement share of the most common sampled candidate predicts final exact@3 with an equal-weighted AUROC of 0.855. On 482 one-word-away misses, with the wrong position taken from a reference draft and three panels averaged equally, the most uncertain word position is the wrong one 58.1% of the time (324 of 482 pooled) [53.9, 62.4], against 16.9% for a random position. For proper names the rate is 81.0% [72.2, 89.5]. The signal is uncalibrated, and it is much weaker on long turns. It is evidence that the model localizes some of its own errors; a stand-alone confidence score remains unmeasured.
 
-This capability result and the miss anatomy point to the same conclusion. The model often knows which word it cannot resolve, and in the pool-absent rows the needed word is not in any candidate list. Filtering, paging and reranking cannot create that word. The training stage in the Method section is the direct response.
+This capability result and the miss anatomy point to the same conclusion. The model often knows which word it cannot resolve. Reranking cannot recover a sentence that was never generated, although another guess sometimes already holds the needed word in the right position. The training stage in the Method section is the direct response.
 
 ## 3. Controlled training experiments
 
 The controlled experiment compared three training arms under one pre-registered contract. Every arm started from checkpoint 1,024, saw the same correct answers, row multiplicities, replay rows, length mix and update count, and saved checkpoints at the same steps. The First Lost Word arm up-weighted the measured first dropped word. The plain control trained ordinary completion cross-entropy. The random control up-weighted an equal-length random position. The attribution rule was strict: the method was credited only if it beat both controls.
 
-The registered accuracy gate required at least +2.0 exact@3 points over the shipped adapter under identical 128-draw constrained decoding, with a positive paired lower bound and no validation panel worse by more than 2.5 points. The method missed that bar. First Lost Word training gained 1.08 exact@3 points over the shipped adapter [+0.27, +1.91]. Plain continuation gained 1.50 [+0.75, +2.23], and random-word weighting gained 1.23 [+0.49, +1.98]. Directly against plain continuation, First Lost Word training was at -0.42 points [-0.89, +0.05]. On long sentences it was at -1.34 points [-2.57, -0.13].
+The registered accuracy gate required at least +2.0 exact@3 points over the shipped adapter under identical decoding (128 raw draws followed by letter filtering), with a positive paired lower bound and no validation panel worse by more than 2.5 points. The method missed that bar. First Lost Word training gained 1.08 exact@3 points over the shipped adapter [+0.27, +1.91]. Plain continuation gained 1.49 [+0.75, +2.23], and random-word weighting gained 1.23 [+0.49, +1.98]. Directly against plain continuation, First Lost Word training was at -0.42 points [-0.89, +0.05]. On long sentences it was at -1.34 points [-2.57, -0.13].
 
-The mechanism explains the sign. Against the controls, the method's ranking was neutral, but its coverage fell: more right answers dropped out of its 128 samples than entered. The weighting narrowed the sample pool, the opposite of its aim. It missed the registered bar and stays outside the shipped artifact. Each arm was trained once and evaluated with three decoding seeds; the intervals quantify dialogue-sampling uncertainty, not variation across independent training runs.
+The mechanism explains the sign. Against the controls, the method's ranking was neutral, but its coverage fell: more right answers dropped out of its 128 samples than entered. The weighted arm recovered fewer target sentences in its valid pools than both controls, the opposite of its aim. It missed the registered bar and stays outside the shipped artifact. Each arm was trained once and evaluated with three decoding seeds; the intervals quantify dialogue-sampling uncertainty, not variation across independent training runs.
 
 Plain continuation's +1.50 points is a side finding. It was selected only after all three arms had been seen, and it had no general-skills check at the decision point.
 
@@ -90,7 +90,7 @@ Control checks that repeated the clean run, replaced a position with itself or t
 
 At least one of the four single-cue preferences reversed in 61 of 126 dialogues after the late-read replacement. The separate counts were 27 of 126 for the true cue at the intended position, 32 of 126 for the rival cue at the intended position, 3 of 126 for the true cue at the decoy position and 1 of 126 for the rival cue at the decoy position. No dialogue reversed in all four single-cue tests.
 
-With the adapter disabled, the same late-read drop was 0.06 nats [0.00, 0.13]. The paired adapter-minus-disabled difference was 5.84 nats [5.23, 6.33], positive in 126 of 126 dialogues. This comparison used the plain prompt, where the base model is off-task. It shows that the adapter adds this late-read dependence on that prompt. It does not show that a base model prompted with four examples lacks the dependence.
+With the adapter disabled, the same late-read drop was 0.06 nats [0.00, 0.13]. The paired adapter-minus-disabled difference was 5.83 nats [5.23, 6.33], positive in 126 of 126 dialogues. This comparison used the plain prompt, where the base model is off-task. It shows that the adapter adds this late-read dependence on that prompt. It does not show that a base model prompted with four examples lacks the dependence.
 
 The two experiments are separate. They do not show that the late reads explain the simultaneous exchange. A smaller roughly 0.8-nat path before block 14 remains when the four later reads are replaced, and a 0.25-nat decoy-position effect remains outside those reads.
 
@@ -114,25 +114,25 @@ The primary metric is exact words@3, equal-weighted across six frozen panels. Ev
 
 | Frozen panel | Plain base | Four-shot base | Shipped adapter |
 |---|---:|---:|---:|
-| Taskmaster-1 paper panel, 634 rows | 0.16% | 8.31% | 64.20% |
+| Taskmaster-1 paper panel, 634 rows | 0.16% | 8.31% | 64.19% |
 | Vertanen AAC panel, 253 rows | 0.00% | 9.62% | 69.96% |
-| corrected Vertanen AAC panel, 253 rows | 0.00% | 10.67% | 72.33% |
+| corrected Vertanen AAC panel, 253 rows | 0.00% | 10.68% | 72.33% |
 | development panel, 500 rows | 0.20% | 0.80% | 51.33% |
-| Taskmaster-3, 503 rows | 3.25% | 10.40% | 46.59% |
+| Taskmaster-3, 503 rows | 3.25% | 10.41% | 46.58% |
 | Taskmaster-1 first 1,000 rows | 1.10% | 6.47% | 50.50% |
-| Equal-weight mean | 0.78% | 7.71% | 59.15% |
-| Micro mean | 0.93% | 7.16% | 56.09% |
+| Equal-weight mean | 0.79% | 7.72% | 59.15% |
+| Micro mean | 0.94% | 7.16% | 56.09% |
 
 Per-seed equal-weight means:
 
 | Seed | Plain base | Four-shot base | Shipped adapter | Adapter minus four-shot |
 |---:|---:|---:|---:|---:|
-| 42 | 0.79% | 7.69% | 58.94% | +51.25 points |
-| 17 | 0.74% | 7.70% | 59.37% | +51.67 points |
-| 73 | 0.82% | 7.74% | 59.14% | +51.40 points |
-| Mean | 0.78% | 7.71% | 59.15% | +51.44 points |
+| 42 | 0.79% | 7.70% | 58.94% | +51.25 points |
+| 17 | 0.74% | 7.70% | 59.36% | +51.67 points |
+| 73 | 0.83% | 7.75% | 59.14% | +51.39 points |
+| Mean | 0.79% | 7.72% | 59.15% | +51.44 points |
 
-The gain over the plain base is +58.37 points. All three systems were recomputed independently from 54 row files, covering three systems, three seeds and six panels. The recomputation checked the frozen input hashes, counted valid draws from the raw samples, rebuilt the displayed ranking from each saved candidate pool and ranking contract, and compared exact@3 plus strict exact@3 with the saved summaries. All 54 summary checks matched. The comparison controls decoding and panels and does not measure fresh-item generalization.
+The gain over the plain base is +58.36 points. All three systems were recomputed independently from 54 row files, covering three systems, three seeds and six panels. The recomputation checked the frozen input hashes, counted valid draws from the raw samples, rebuilt the displayed ranking from each saved candidate pool and ranking contract, and compared exact@3 plus strict exact@3 with the saved summaries. All 54 summary checks matched. The comparison controls decoding and panels and does not measure fresh-item generalization.
 
 ### General behavior
 
@@ -140,16 +140,16 @@ The full 1,428-item general check ran at seeds 42, 17 and 73. Its arithmetic ite
 
 | Seed | Instruction drop | Length-cap excess | Worst other-category drop |
 |---:|---:|---:|---:|
-| 42 | 2.01 | +1 | 0.75 |
-| 17 | 1.34 | +4 | 0.50 |
-| 73 | 1.34 | +1 | 1.00 |
+| 42 | 2.02 | +1 | 0.75 |
+| 17 | 1.35 | +4 | 0.50 |
+| 73 | 1.35 | +1 | 1.00 |
 | Mean | 1.57 | +2.00 | 0.75 |
 
 The pre-registered three-seed gate passes. The margin is thin: seeds 17 and 73 are under the evaluation runner's separate 2.0-point warning level, while seed 42 is not, with a measured drop of 2.0134 points.
 
 ### Decoder check
 
-The default public evaluation uses 128 constrained samples. A two-stage decoder uses 32 samples first and sends low-confidence rows to exact search. In a paired check on 900 calibration rows at seed 42, that two-stage decoder tied 128-sample filtering:
+The default public evaluation draws 128 raw samples and keeps the letter-valid ones. A two-stage decoder draws 32 samples first and sends low-confidence rows to exact search. In a paired check on 900 calibration rows at seed 42, that two-stage decoder was compared with 128-sample filtering:
 
 | Panel | Rows | 128-sample filtering | Two-stage exact search | Paired gain |
 |---|---:|---:|---:|---:|
@@ -157,7 +157,7 @@ The default public evaluation uses 128 constrained samples. A two-stage decoder 
 | everyday | 350 | 66.86% | 66.00% | -0.86 |
 | short | 400 | 60.75% | 61.00% | +0.25 |
 
-The equal-weight paired gain was -0.20 points [-1.76, +1.31]. The switch rule required at least +1.0 point with a positive lower bound, so the public command keeps 128-sample filtering. The interface implication is narrower: the two-stage path reaches the same accuracy with a quarter of the sampling guesses, at the cost of exact-search latency on the rows it selects. It is not an accuracy improvement.
+The equal-weight paired gain was -0.20 points [-1.76, +1.31]. The switch rule required at least +1.0 point with a positive lower bound, so the public command keeps 128-sample filtering. Neither interval end rules out a one-point difference, so this does not show equal accuracy. The two-stage path was not detectably worse with a quarter of the sampling guesses, at the cost of exact-search latency on the rows it selects. It is not an accuracy improvement.
 
 ## 6. Usefulness
 
@@ -175,13 +175,13 @@ The motor-action simulation charges initials, suggestion requests, selections, c
 
 Actions, display cost and latency need separate readings. On actions, the hybrid saves 45.38% strict and 54.76% normalized. On display cost, it reads 8.08 slates per sentence strict and 5.71 normalized, against 14.26 for the keyboard. The simulation records slate reads; displayed-word reading cost remains unmeasured. On latency, the earlier paired decoder analysis expected 0.67 to 0.77 seconds per sentence for sample-first escalation and 1.66 to 1.76 seconds for exact search on every row; those are server-side decoder measurements; batch-one laptop latency remains unmeasured.
 
-Reading cost changes the ordering. When one slate read costs `r` motor actions, the hybrid's overall strict crossover against the keyboard is `r = 0.207` [0.094, 0.333]. On long turns it is `r = 1.056` [0.694, 1.530]. At zero reading cost the keyboard is cheaper in mean strict cost overall, 26.1 against 27.4 action units, even though the hybrid has the better row-normalized saving.
+As a mixed-accounting sensitivity only (strict hybrid against the normalized keyboard), reading cost changes the ordering. When one slate read costs `r` motor actions, the hybrid's overall strict crossover against the keyboard is `r = 0.207` [0.094, 0.333]. On long turns it is `r = 1.056` [0.694, 1.530]. At zero reading cost the keyboard is cheaper in mean strict cost overall, 26.1 against 27.4 action units, even though the hybrid has the better row-normalized saving.
 
-The keyboard still wins strict long-turn motor actions: it saves 51.47% [50.91, 52.02] and reads 21.76 slates, against the hybrid's 43.47% [41.14, 45.84] and 14.94 reads. The keyboard comparison is normalized-surface accounting, and the simulation uses an oracle-driven user and keyboard after fallback, so these are controlled motor-action estimates; user-study timings remain unmeasured.
+On long turns the normalized keyboard saves 51.47% [50.91, 52.02] and reads 21.76 slates, against the strict hybrid's 43.47% [41.14, 45.84] and 14.94 reads; a strict keyboard baseline was not measured. The keyboard comparison is normalized-surface accounting, and the simulation uses an oracle-driven user and keyboard after fallback, so these are controlled motor-action estimates; user-study timings remain unmeasured.
 
 ### Memory and corrections
 
-Private memory is prompt evidence supplied by the user; it does not change model weights. On 100 synthetic name rows, exact@3 rose from 7% without memory to 54% with memory under the 32-draw constrained sampled decoder. On 50 control rows that need no remembered name, top-three success went from 26 to 29 when memory was added: 4 controls gained and 1 lost its correct answer (row tm2d-000008-t05-clean), so memory can displace a correct guess. These rows are narrow and synthetic, but they show that useful personalization does not require deep search.
+Private memory is prompt evidence supplied by the user; it does not change model weights. On 100 synthetic name rows, exact@3 rose from 7% without memory to 54% with memory with 32 raw draws followed by letter filtering. On 50 control rows that need no remembered name, top-three success went from 26 to 29 when memory was added: 4 controls gained and 1 lost its correct answer (row tm2d-000008-t05-clean), so memory can displace a correct guess. These rows are narrow and synthetic, but they show that useful personalization does not require deep search.
 
 The correction loop treats accepted words as locked and changes only the disputed part. In exact-search correction tests, final success was 44 of 50 AAC dialogue rows after a 36-of-50 first screen and 40 of 50 development rows after a 22-of-50 first screen, using at most two correction searches. The measured runs had zero regressions, zero locked-word violations and zero typed-letter violations. The user model is simulated and the panels are small.
 
@@ -202,9 +202,9 @@ The zero counts are not a proof for every future input. They are measured eviden
 ## 7. Negative results
 
 - The two-stage exact-search decoder did not beat 128-sample filtering on the paired validation check. It remains useful only as a latency and interaction design.
-- The predictive keyboard still wins strict long-turn motor actions. A sentence system is not uniformly better than a good word keyboard.
+- On long turns the normalized predictive keyboard saves more motor actions (51.47%) than the strict hybrid (43.47%); a strict keyboard baseline was not measured. A sentence system is not uniformly better than a good word keyboard.
 - A larger teacher model was tested for distillation and dropped because it could not reliably obey the first-letter constraint; on long rows only 0.7% of its guesses were letter-valid.
-- Training with letter-breaking tokens masked out of the probability distribution was cut during design review before any training run. The concern was that masking removes the normalization pressure that keeps raw samples letter-valid. The tested alternative trained against actual letter-breaking draws and missed its registered ship gate.
+- Training with letter-breaking tokens masked out of the probability distribution was cut during design review before any training run. The concern was that masking removes the normalization pressure that keeps raw samples letter-valid. The tested alternative used sample failures to choose a gold-word training weight and missed its registered ship gate.
 - A standalone one-word editor path was dropped before training. The miss anatomy was tested directly through token weighting instead, so no editor result is claimed.
 - Pinning earlier same-speaker phrases produced zero exact repeats in 3,024 validation rows and only three partial-match rows. The phrase shelf remains an interface feature.
 - The offline laptop path is not measured. A 6-bit export exists, but there is no laptop accuracy or latency measurement on the shipped adapter.
@@ -236,7 +236,7 @@ The four registered comparisons were tested in a fixed order, each counting only
 
 All four comparisons pass. S2 and S4 are deliberately lopsided. Only the adapter's first raw draw counts, and a draw that breaks the typed letters is a miss. A base system is credited if any of its letter-valid draws matches the intended words, and invalid draws are never replaced. That is an upper bound for any selector working on the base model's fixed pool; it does not measure a working reranker, runtime or conversation speed. Every seed is positive on all four comparisons. In a sensitivity analysis on the 100 stand-alone turns alone, all four lower bounds also stay above zero; S4 there is +6.00 points, 95% interval [2.00, 10.34].
 
-The fresh top-3 rate, 42.05%, is lower than the frozen-panel mean of 59.15%. Stand-alone fresh turns score 95 of 300 cases (31.66%) and paired turns 122 of 216 (56.48%). On the 168 fresh turns that are neither exact matches nor near-duplicates of the training text by the evaluation's matching rule, the adapter scores 211 of 504 cases (41.86%), close to the 44.23% the frozen panels give on unseen, non-near-duplicate wording.
+The fresh top-3 rate, 42.05%, is lower than the frozen-panel mean of 59.15%. Stand-alone fresh turns score 95 of 300 cases (31.66%) and paired turns 122 of 216 (56.48%). On the 168 fresh turns that are neither exact matches nor near-duplicates of the training text by the evaluation's matching rule, the adapter scores 211 of 504 cases (41.86%), close to the 44.22% the frozen panels give on unseen, non-near-duplicate wording.
 
 A separate diagnostic on the 36 pairs scores both supplied replies under each conversation history instead of generating. The preference changed in the expected direction in 50 of 72 directional checks for the adapter and 30 of 72 for the four-example base model. The adapter responds to the conversation, but this is a scoring diagnostic, not a generation result, and its 72 checks come from 36 pairs.
 
@@ -244,7 +244,7 @@ Limits: one person wrote all 172 turns, so phrasing and topics reflect one write
 
 ### From-scratch reproduction
 
-On one H100, the training command `bash submission/reproduce.sh` completed from scratch from launcher revision `80da7abc`, with the public dataset revision `ab1aa9571719e15153a97bf4495f39bbeb0f8613` supplied through `INITIALS_DATA_REVISION`; the publication step later writes that revision into the script as its default. The script and recipe files matched this branch before that pinning. The container had no Git metadata, so the commit is the one the launcher reported. The rerun billed 14,265 seconds, about 238 minutes: 131 seconds of data preparation, 13,068 seconds of first-stage training, 1,056 seconds of repair training and 10 more billed seconds outside those phases. The training-file hashes, the 13,252 and 1,024 optimizer-step counts, the adapter restore check and the adapter configuration hash all matched the shipped run.
+On one H100, the training command `bash submission/reproduce.sh` completed from scratch from launcher revision `80da7abc`, with the public dataset revision `ab1aa9571719e15153a97bf4495f39bbeb0f8613` supplied through `INITIALS_DATA_REVISION`; the published script now pins that same revision by default. The wrapper script and recipe files matched this branch before that pinning; the training-chain script it calls was changed afterwards by a tested merge, so the rerun does not cover its final bytes. The container had no Git metadata, so the commit is the one the launcher reported. The rerun billed 14,265 seconds, about 238 minutes: 131 seconds of data preparation, 13,068 seconds of first-stage training, 1,056 seconds of repair training and 10 more billed seconds outside those phases. The training-file hashes, the 13,252 and 1,024 optimizer-step counts, the adapter restore check and the adapter configuration hash all matched the shipped run.
 
 The resulting weights differ. The reproduced adapter has SHA-256 `9685d9eb93f922978dc21dfeaf5d5c71b294b646463e94a53c8ab41c6ac03fc4`; the shipped adapter has `7e8c17b0174984f89546de06d92321bf6c29f2ef606317065b1d6a0250cd8560`. Deterministic execution was not demonstrated: the recipes fix seed 42 and data seed 42 but do not switch on deterministic GPU kernels. Across the 205 adapted weight matrices, the median cosine similarity between the two LoRA updates is 0.924 (minimum 0.647). Over all matrices together, the Frobenius norm of the difference between the two updates is 36% of the shipped update's norm, while the two updates have almost the same total norm (ratio 0.999). These numbers describe the weights, not accuracy.
 

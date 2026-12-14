@@ -24,7 +24,7 @@ The headline metric is exact words@3 equal-weighted across the six frozen panels
 
 On a sealed fresh set of 172 new turns, evaluated once, exact words@3 is 42.05 percent for the adapter, 1.36 percent for the four-shot base and 0.78 percent for the four-shot base with regex decoding for the initials. The adapter's first raw draw alone, 11.04 percent, is above the share of turns where any letter-valid base draw contained the intended sentence: 1.36 and 4.66 percent. All four registered comparisons passed. One person wrote the set, and there was no user study. Adapter rates here are rounded down and base rates up; the manifest holds the exact values.
 
-The measurement conditions are seeds 42, 17 and 73; 128 draws; temperature 1.0; top-p 1.0; filter decoding; sequence-probability ranking; plain prompts for the plain base and adapter; a four-example prompt for the four-shot base; thinking disabled.
+Frozen comparisons use seeds 42, 17 and 73; 128 draws; temperature 1.0; top-p 1.0; filter decoding; sequence-probability ranking; plain prompts for the plain base and adapter; a four-example prompt for the four-shot base; thinking disabled.
 
 ## How to reproduce
 
@@ -32,7 +32,7 @@ The measurement conditions are seeds 42, 17 and 73; 128 draws; temperature 1.0; 
 bash submission/reproduce.sh
 ```
 
-The command trains on one H100. It downloads the complete public dataset through `submission/reproduce.sh` at the immutable revision pinned there. A from-scratch rerun on one H100 took 238 minutes; its data, step, restore and configuration checks passed, and its weights differ from the shipped adapter. The rebuilt adapter scores 58.88 percent on the six frozen panels at the same three seeds, inside the pre-registered warning bands.
+The command trains on one H100. It downloads the complete public dataset through `submission/reproduce.sh` at the immutable revision pinned there. A from-scratch rerun on one H100 took 238 minutes; its data, step, restore and configuration checks passed, and its weights differ from the shipped adapter. The rebuilt adapter scores 58.88 percent on the six frozen panels at the same three seeds, inside the pre-registered warning bands; that check started after its planned launch cutoff.
 
 The evaluation command is:
 
