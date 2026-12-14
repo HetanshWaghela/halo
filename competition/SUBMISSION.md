@@ -53,4 +53,4 @@ The adapter is a research text-prediction component, not a complete communicatio
 
 ## Acknowledgment
 
-- Rules read and accepted by: __ENTRANT_ACK_HANDLE__ on __ENTRANT_ACK_DATE__
+- Rules read and accepted by: HetanshWaghela on 2026-12-14
