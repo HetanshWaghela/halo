@@ -36,7 +36,7 @@ PYTHON_BIN=${PYTHON_BIN:-python3}
 WORK=${INITIALS_REPRODUCE_ROOT:-/tmp/initials-reproduce-checkpoint-1024}
 CHAIN_OUT=$WORK/chain
 DATA_REPO=${INITIALS_DATA_REPO:-hetanshwaghela/initials-data}
-DATA_REVISION=${INITIALS_DATA_REVISION:-__PUBLIC_DATASET_REVISION__}
+DATA_REVISION=${INITIALS_DATA_REVISION:-ab1aa9571719e15153a97bf4495f39bbeb0f8613}
 DATA_BASE_URL="https://huggingface.co/datasets/$DATA_REPO/resolve/$DATA_REVISION"
 REPLAY_URL="$DATA_BASE_URL/replay/general-sd.jsonl"
 BASE_URL="https://huggingface.co/nvidia/NVIDIA-Nemotron-3.5-Bolt-E2B-BF16/resolve/a72c56a64fbff24246ca8ffb44e7e445c1d08631"
@@ -50,10 +50,6 @@ fi
 ORIGINAL_WEIGHT_SHA256=$ARTIFACT_WEIGHT_SHA256
 CONFIG_SHA256=$ARTIFACT_CONFIG_SHA256
 
-if [ "$DATA_REVISION" = "__PUBLIC_DATASET_REVISION__" ]; then
-  echo "INITIALS_DATA_REVISION is still the publication placeholder; set it to the immutable public dataset commit" >&2
-  exit 2
-fi
 if ! [[ "$DATA_REVISION" =~ ^[0-9a-f]{40}$ ]]; then
   echo "INITIALS_DATA_REVISION must be a 40-character lowercase immutable public dataset commit, not a branch or tag" >&2
   exit 2

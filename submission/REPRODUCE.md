@@ -4,7 +4,7 @@
 
 This reproduction plan covers one artifact, checkpoint 1,024 from the instruction-repair stage. The data preparation path has been checked on CPU with the exact staged input bytes. The full one-H100 first-stage plus repair-stage training chain was rerun from a clean checkout; the result is below.
 
-The complete training dataset is staged locally, including the 200,000-row first-stage `train.jsonl`. The immutable public dataset revision remains the explicit publication substitution value `__PUBLIC_DATASET_REVISION__` in this branch until `submission/pin_publication.sh` fills it.
+The complete training dataset is staged locally, including the 200,000-row first-stage `train.jsonl`. The immutable public dataset revision is `ab1aa9571719e15153a97bf4495f39bbeb0f8613`, pinned into `submission/reproduce.sh` as its default.
 
 The First Lost Word experiment missed its pre-registered ship gate, and the two later training candidates failed confirmation, so checkpoint 1,024 remains the measured artifact. Its identity and hashes are centralized in `submission/final-artifact.conf`.
 
@@ -59,7 +59,7 @@ From a clean checkout of the submission branch on the public Halo image that mat
 bash submission/reproduce.sh
 ```
 
-The script's default `__PUBLIC_DATASET_REVISION__` placeholder must be replaced with the immutable public dataset commit before publication.
+The script's default dataset revision is the immutable public dataset commit `ab1aa9571719e15153a97bf4495f39bbeb0f8613`.
 
 `INITIALS_REPRODUCE_ROOT` chooses the work directory. The default is `/tmp/initials-reproduce-checkpoint-1024`. Outputs stay outside the repository. The command needs no private token after the dataset and base model files are public. `INITIALS_DATA_REVISION`, `INITIALS_TAIL_ARTIFACT_DIR` and `INITIALS_PARENT_DATA_DIR` are audit overrides only; the final script must not depend on them.
 
@@ -94,7 +94,7 @@ In file and variable names, `tail` means the instruction-repair stage that produ
 | existing self-distilled replay | 12,030 | `af40d15af19bb5617cd05d499eabdfa25990bdae9564b2520d4631c2eaab1232` |
 | assembled repair mixture | 16,384 | `cf82ed9b80b9c53e9235dd9b55013e2e0b133e19e1d5d29890488bc57cc7bf73` |
 
-The existing replay bytes are already public at dataset commit `14ad8d3ead15a3655a5fbe29ddbdead893006747`, which is why the pre-publication CPU check can use that revision. The final reproduction uses the same replay bytes through the complete dataset commit; that commit must replace `__PUBLIC_DATASET_REVISION__` before publication.
+The existing replay bytes are already public at dataset commit `14ad8d3ead15a3655a5fbe29ddbdead893006747`, which is why the pre-publication CPU check can use that revision. The final reproduction uses the same replay bytes through the complete dataset commit `ab1aa9571719e15153a97bf4495f39bbeb0f8613`, the script's default.
 
 ## Recipe and code pins
 
@@ -152,7 +152,7 @@ bash submission/eval_public.sh MODEL_OR_ADAPTER 42
 bash submission/eval_public.sh nvidia/NVIDIA-Nemotron-3.5-Bolt-E2B-BF16 42 instructed
 ```
 
-The first command is the plain base row. The second command evaluates a local adapter directory or, after publication, the final public adapter repository. The third command is the four-shot instructed base row. Replace 42 with 17 and 73 for the other seeds. The planned adapter repository is `hetanshwaghela/initials-nemotron-e2b-firstletters-lora`; `submission/pin_publication.sh` fills that repository and its immutable revision after upload.
+The first command is the plain base row. The second command evaluates a local adapter directory or the public adapter repository. The third command is the four-shot instructed base row. Replace 42 with 17 and 73 for the other seeds. The adapter repository is `hetanshwaghela/initials-nemotron-e2b-firstletters-lora`, pinned in `submission/eval_public.sh` at revision `88212fb6c2ea6ac55213c10bf23adeaa0b8972e9`.
 
 The frozen-panel hashes are:
 

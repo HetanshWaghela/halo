@@ -279,7 +279,7 @@ Modal ran every GPU stage of the shipped chain on H100 capacity. The run log rec
 | Cue-position mechanism study | 899 | about $1.07 | Preregistered; completed inside its amended launch window with no phase cut |
 | Sealed fresh evaluation, one permitted attempt | 2,150 | about $2.56 | 75-minute cap; the single attempt was recorded before generation and checked before any number was read |
 | From-scratch rerun of the training command | 14,265 | about $17.00 | 300-minute cap; completed, the data, step, restore and configuration checks passed, and the weights differ (Section 8) |
-| Frozen-panel check of the rebuilt adapter | 2,795 | about $3.33 | 65-minute cap; launched three minutes after its planned start cutoff, with unchanged thresholds; inside both warning bands |
+| Frozen-panel check of the rebuilt adapter | 2,795 | about $3.33 | 65-minute cap; launched at 06:24 IST, after its planned 06:15 IST cutoff, with unchanged thresholds; inside both warning bands |
 
 The shipped training chain itself billed 11,555 Modal seconds: 10,603 for the first stage and 952 for the repair stage. The frozen adapter evaluation grid billed 4,023 seconds and the base comparison 4,375 seconds.
 

@@ -32,7 +32,7 @@ The measurement conditions are seeds 42, 17 and 73; 128 draws; temperature 1.0; 
 bash submission/reproduce.sh
 ```
 
-The command trains on one H100. It downloads the complete public dataset through `submission/reproduce.sh` at the immutable revision recorded there after publication. A from-scratch rerun on one H100 took 238 minutes; its data, step, restore and configuration checks passed, and its weights differ from the shipped adapter. The rebuilt adapter scores 58.88 percent on the six frozen panels at the same three seeds, inside the pre-registered warning bands.
+The command trains on one H100. It downloads the complete public dataset through `submission/reproduce.sh` at the immutable revision pinned there. A from-scratch rerun on one H100 took 238 minutes; its data, step, restore and configuration checks passed, and its weights differ from the shipped adapter. The rebuilt adapter scores 58.88 percent on the six frozen panels at the same three seeds, inside the pre-registered warning bands.
 
 The evaluation command is:
 
@@ -40,7 +40,7 @@ The evaluation command is:
 bash submission/eval_public.sh MODEL_OR_ADAPTER SEED
 ```
 
-Use seeds 42, 17 and 73. Passing the base model identifier evaluates the plain base row. Appending `instructed` evaluates the four-shot base row. The planned adapter repository is `hetanshwaghela/initials-nemotron-e2b-firstletters-lora`; `submission/pin_publication.sh` fills that repository and its immutable revision after upload.
+Use seeds 42, 17 and 73. Passing the base model identifier evaluates the plain base row. Appending `instructed` evaluates the four-shot base row. The adapter repository is `hetanshwaghela/initials-nemotron-e2b-firstletters-lora`, pinned in `submission/eval_public.sh` at revision `88212fb6c2ea6ac55213c10bf23adeaa0b8972e9`.
 
 ## What it builds on
 

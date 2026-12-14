@@ -26,10 +26,7 @@ class ManifestPointsTest(unittest.TestCase):
         self.assertEqual(11, sum("four-shot base reference" in row["label"] for row in points))
         self.assertEqual(
             2,
-            sum(
-                row["label"].startswith("frozen panel tm1 mean over the first 1,000 rows;")
-                for row in points
-            ),
+            sum(row["label"].startswith("frozen panel tm1 mean over the first 1,000 rows;") for row in points),
         )
 
     def test_known_measured_values(self):
@@ -49,7 +46,21 @@ class ManifestPointsTest(unittest.TestCase):
         root = Path(__file__).resolve().parents[3]
         manifest = YAML(typ="safe").load((root / "competition/submission.yaml").read_text(encoding="utf-8"))
         points = build_points(receipt())
-        self.assertEqual(points, manifest["result"]["points"])
+        self.assertEqual(points, manifest["result"]["points"][: len(points)])
+        extra = manifest["result"]["points"][len(points) :]
+        self.assertEqual(17, len(extra))
+        self.assertTrue(
+            all(
+                row["label"].startswith(
+                    (
+                        "sealed fresh set",
+                        "diagnostic, not exact@3: sealed fresh set",
+                        "adapter rebuilt by the from-scratch rerun",
+                    )
+                )
+                for row in extra
+            )
+        )
         self.assertEqual(points[0]["baseline"], manifest["result"]["baseline"])
         self.assertEqual(points[0]["value"], manifest["result"]["value"])
 

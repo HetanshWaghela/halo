@@ -166,7 +166,10 @@ class CleanRerunTest(unittest.TestCase):
         self.assertIn("40-character lowercase immutable public adapter commit", eval_text)
 
         reproduce_text = (ROOT / "submission" / "reproduce.sh").read_text(encoding="utf-8")
-        self.assertIn("__PUBLIC_DATASET_REVISION__", reproduce_text)
+        self.assertIn(
+            "DATA_REVISION=${INITIALS_DATA_REVISION:-ab1aa9571719e15153a97bf4495f39bbeb0f8613}", reproduce_text
+        )
+        self.assertNotIn("__PUBLIC_DATASET_REVISION__", reproduce_text)
         self.assertNotIn("INITIALS_DATA_REVISION:-main", reproduce_text)
         self.assertIn('REPLAY_URL="$DATA_BASE_URL/replay/general-sd.jsonl"', reproduce_text)
         self.assertIn("not a branch or tag", reproduce_text)
