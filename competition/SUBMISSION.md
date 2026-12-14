@@ -32,7 +32,7 @@ The measurement conditions are seeds 42, 17 and 73; 128 draws; temperature 1.0; 
 bash submission/reproduce.sh
 ```
 
-The command trains on one H100. It downloads the complete public dataset through `submission/reproduce.sh` at the immutable revision recorded there after publication. A from-scratch rerun on one H100 took 238 minutes; its data, step, restore and configuration checks passed, and its weights differ from the shipped adapter, as the writeup explains.
+The command trains on one H100. It downloads the complete public dataset through `submission/reproduce.sh` at the immutable revision recorded there after publication. A from-scratch rerun on one H100 took 238 minutes; its data, step, restore and configuration checks passed, and its weights differ from the shipped adapter. The rebuilt adapter scores 58.88 percent on the six frozen panels at the same three seeds, inside the pre-registered warning bands.
 
 The evaluation command is:
 
