@@ -44,6 +44,17 @@ class SubmissionNumbersTest(unittest.TestCase):
             self.assertEqual([], violations(submission_path, manifest_path))
             self.assertTrue(covered(uses["0.78"], manifest_numbers(manifest_path)))
 
+    def test_conservatively_rounded_prose_is_covered_within_one_unit(self):
+        manifest = "result:\n  baseline: 0.7841520453166038\n  points:\n    - {label: x, baseline: 7.711301362340593, value: 11.046511627906977}\n"
+        with tempfile.TemporaryDirectory() as directory:
+            submission_path, manifest_path = self.write_pair(
+                directory, manifest, "Base 0.79 and 7.72 percent; adapter 11.04 percent.\n"
+            )
+            self.assertEqual([], violations(submission_path, manifest_path))
+        with tempfile.TemporaryDirectory() as directory:
+            submission_path, manifest_path = self.write_pair(directory, manifest, "Base 7.73 percent.\n")
+            self.assertEqual(["7.73"], [row.text for row in violations(submission_path, manifest_path)])
+
     def test_ignores_dates_versions_list_numbering_hashes_and_zero_allowlist(self):
         text = (
             "1. On Dec 13, 2026 at 11:59 PM, v1.3.0 and hopper-1.3.0 are versions.\n"

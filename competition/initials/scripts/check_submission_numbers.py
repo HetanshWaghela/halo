@@ -18,16 +18,16 @@ DEFAULT_SUBMISSION = REPO_ROOT / "competition" / "SUBMISSION.md"
 MASK_PATTERNS = (
     re.compile(r"\b[0-9a-f]{40}\b"),
     re.compile(r"\b20\d\d-\d\d-\d\d(?:[T ][0-9:.]+Z?)?\b"),
-    re.compile(r"\b(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)[a-z]*\s+\d{1,2}(?:,\s*(?:19|20)\d\d)?\b", re.IGNORECASE),
+    re.compile(
+        r"\b(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)[a-z]*\s+\d{1,2}(?:,\s*(?:19|20)\d\d)?\b", re.IGNORECASE
+    ),
     re.compile(r"\b\d{1,2}:\d{2}(?::\d{2})?\s*(?:AM|PM|UTC|PT|IST)?\b", re.IGNORECASE),
     re.compile(r"\bv?\d+(?:\.\d+){2,}(?:[-+][A-Za-z0-9.]+)*\b"),
     re.compile(r"\b[A-Za-z][A-Za-z0-9]*(?:-[A-Za-z0-9]+)*-\d+(?:\.\d+)+\b"),
     re.compile(r"(?m)^\s*(?:[-*]\s+)?\d+[.)](?=\s)"),
     re.compile(r"\b(?:exact(?:_words)?@|top-)\d+\b", re.IGNORECASE),
 )
-NUMBER_RE = re.compile(
-    r"(?<![\w])(?P<sign>[+-]?)(?P<body>(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?)(?P<percent>%?)"
-)
+NUMBER_RE = re.compile(r"(?<![\w])(?P<sign>[+-]?)(?P<body>(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?)(?P<percent>%?)")
 YEAR_RE = re.compile(r"^(?:19|20)\d\d$")
 ALLOWLIST = frozenset({"3.5"})
 
@@ -122,12 +122,13 @@ def manifest_numbers(path: Path) -> set[Decimal]:
 
 
 def covered(use: NumberUse, manifest_values: set[Decimal]) -> bool:
+    """True when the prose number is within one unit of its last shown place, so directed rounding stays covered."""
     if use.value in manifest_values:
         return True
     if use.decimal_places == 0:
         return False
-    tolerance = Decimal(1).scaleb(-use.decimal_places) / 2
-    return any(abs(value - use.value) <= tolerance for value in manifest_values)
+    unit = Decimal(1).scaleb(-use.decimal_places)
+    return any(abs(value - use.value) < unit for value in manifest_values)
 
 
 def violations(submission_path: Path, manifest_path: Path) -> list[NumberUse]:
