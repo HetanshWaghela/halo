@@ -13,7 +13,7 @@ tags:
 
 This model is for the White Circle Halo Competition and was trained with Halo. Public writeup: [First-letter typing with Nemotron](https://huggingface.co/spaces/hetanshwaghela/initials-aac-writeup).
 
-Nemotron 3.5 Bolt E2B with this adapter recovers the intended sentence in three suggestions 59.15% of the time on the frozen panels, where even perfect selection from the letter-valid subset of 128 raw guesses of the four-shot base model could recover only 8.27%.
+Nemotron 3.5 Bolt E2B with this adapter recovers the intended sentence in three suggestions 59.15% of the time on the frozen panels, where even perfect selection from the letter-valid subset of 128 raw guesses of the four-shot base model could recover only 8.28%.
 
 Exact@3 means that at least one of the first three displayed sentences exactly matches the intended words after the evaluation normalization.
 

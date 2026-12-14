@@ -141,7 +141,7 @@ optimization:
 # 5. Post-training tracks                                                                         (ft-* only)
 # ------------------------------------------------------------------------------------------------------------
 finetune:
-  checkpoint: "https://huggingface.co/hetanshwaghela/initials-nemotron-e2b-firstletters-lora/tree/1b416c1e9b86498c83c5954015a2817584da7cdc"        # HuggingFace repo with your checkpoint or adapter. Private while you work;
+  checkpoint: "https://huggingface.co/hetanshwaghela/initials-nemotron-e2b-firstletters-lora/tree/fcc15519f267e443f233518626fb3de2b4e59bf9"        # HuggingFace repo with your checkpoint or adapter. Private while you work;
                         # make it public for your final submission.
   recipe: "competition/initials/recipes/initials-v3-instruction-tail.yaml"            # path of the Halo config you trained with
   command: "bash submission/reproduce.sh"           # the training command you ran. Its seed goes in result.seed.

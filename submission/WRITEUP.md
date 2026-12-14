@@ -2,7 +2,7 @@
 
 Team lead: @HetanshWaghela
 
-After post-training, Nemotron 3.5 Bolt E2B recovers the intended sentence in three suggestions 59.15% of the time on the frozen panels, where even perfect selection from the letter-valid subset of 128 raw guesses of the four-shot base model could recover only 8.27%. The same frozen comparison shows that post-training raises raw letter-valid generation from 9.62% to 74.68% before ranking.
+After post-training, Nemotron 3.5 Bolt E2B recovers the intended sentence in three suggestions 59.15% of the time on the frozen panels, where even perfect selection from the letter-valid subset of 128 raw guesses of the four-shot base model could recover only 8.28%. The same frozen comparison shows that post-training raises raw letter-valid generation from 9.62% to 74.68% before ranking.
 
 | Measurement | Plain base | Four-shot base | Shipped adapter |
 |---|---:|---:|---:|
